@@ -6,7 +6,9 @@ export type SynapseErrorCode =
   | "EXECUTION_ERROR"
   | "SHELL_ERROR"
   | "STORAGE_ERROR"
-  | "TASK_ERROR";
+  | "TASK_ERROR"
+  | "AGENT_PROVIDER_ERROR"
+  | "AGENT_LIMIT_ERROR";
 
 export class SynapseError extends Error {
   public readonly code: SynapseErrorCode;
@@ -69,5 +71,17 @@ export class StorageError extends SynapseError {
 export class TaskError extends SynapseError {
   constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
     super("TASK_ERROR", message, options);
+  }
+}
+
+export class AgentProviderError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("AGENT_PROVIDER_ERROR", message, options);
+  }
+}
+
+export class AgentLimitError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("AGENT_LIMIT_ERROR", message, options);
   }
 }

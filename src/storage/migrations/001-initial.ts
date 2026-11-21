@@ -54,4 +54,9 @@ export const MIGRATION_001_INITIAL: Migration = {
   `,
 };
 
-export const ALL_MIGRATIONS: readonly Migration[] = [MIGRATION_001_INITIAL];
+import { MIGRATION_002_AGENT_SESSIONS } from "./002-agent-sessions.js";
+
+export const ALL_MIGRATIONS: readonly Migration[] = [
+  MIGRATION_001_INITIAL,
+  MIGRATION_002_AGENT_SESSIONS,
+];

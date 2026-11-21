@@ -16,6 +16,10 @@ export const PowerShellExecutionPolicySchema = z.enum(["Bypass", "RemoteSigned",
 
 export const PermissionLevelSchema = z.enum(["AUTO", "CONDITIONAL", "HUMAN_APPROVAL", "DENIED"]);
 
+export const AgentProviderIdSchema = z.enum(["gemini"]);
+
+export const DEFAULT_AGENT_MODEL = "gemini-3.8-flash";
+
 export const DEFAULT_ALLOWED_SHELL_COMMANDS: readonly string[] = [
   "Get-Location",
   "Get-ChildItem",
@@ -88,6 +92,33 @@ export const SecurityConfigSchema = z
     approvalTimeoutMs: null,
   });
 
+export const AgentConfigSchema = z
+  .object({
+    defaultProvider: AgentProviderIdSchema.default("gemini"),
+    defaultModel: z.string().min(1).default(DEFAULT_AGENT_MODEL),
+    store: z.literal(false).default(false),
+    maxIterations: z.number().int().min(1).max(30).default(10),
+    maxToolCalls: z.number().int().min(1).max(50).default(25),
+    maxSessionTokens: z.number().int().min(1_000).max(1_000_000).default(100_000),
+    maxContextChars: z.number().int().min(4_000).max(500_000).default(64_000),
+    maxToolResultChars: z.number().int().min(512).max(100_000).default(16_000),
+    requestTimeoutMs: z.number().int().min(1_000).max(300_000).default(60_000),
+    maxRetries: z.number().int().min(0).max(5).default(2),
+  })
+  .strict()
+  .default({
+    defaultProvider: "gemini",
+    defaultModel: DEFAULT_AGENT_MODEL,
+    store: false,
+    maxIterations: 10,
+    maxToolCalls: 25,
+    maxSessionTokens: 100_000,
+    maxContextChars: 64_000,
+    maxToolResultChars: 16_000,
+    requestTimeoutMs: 60_000,
+    maxRetries: 2,
+  });
+
 export const SynapseConfigInputSchema = z
   .object({
     workspaceDir: z.string().min(1).optional(),
@@ -96,6 +127,7 @@ export const SynapseConfigInputSchema = z
     logging: LoggingConfigSchema.optional(),
     shell: ShellConfigSchema.optional(),
     security: SecurityConfigSchema.optional(),
+    agent: AgentConfigSchema.optional(),
   })
   .strict();
 
@@ -107,10 +139,13 @@ export const SynapseConfigSchema = z
     logging: LoggingConfigSchema,
     shell: ShellConfigSchema,
     security: SecurityConfigSchema,
+    agent: AgentConfigSchema,
   })
   .strict();
 
 export type LogLevel = z.infer<typeof LogLevelSchema>;
 export type PreferredShell = z.infer<typeof PreferredShellSchema>;
+export type AgentProviderId = z.infer<typeof AgentProviderIdSchema>;
+export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 export type SynapseConfig = z.infer<typeof SynapseConfigSchema>;
 export type SynapseConfigInput = z.input<typeof SynapseConfigInputSchema>;

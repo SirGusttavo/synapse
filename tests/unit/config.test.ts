@@ -128,4 +128,24 @@ describe("loadConfig", () => {
 
     expect(() => loadConfig({ workspaceDir: ws, processEnv: {} })).toThrow(ConfigError);
   });
+
+  it("loads default agent config with gemini-3.8-flash and store=false, and resolves GEMINI_API_KEY without exposing it in config", async () => {
+    const { DEFAULT_AGENT_MODEL, resolveGeminiApiKey } = await import("../../src/config/index.js");
+    const ws = createTempWorkspace();
+    fs.writeFileSync(
+      path.join(ws, ".env"),
+      "GEMINI_API_KEY=AIzaSyTestKey123456789012345678\nSYNAPSE_AGENT_MODEL=gemini-3.8-flash\n",
+      "utf8",
+    );
+
+    const { config } = loadConfig({ workspaceDir: ws, processEnv: {} });
+    expect(DEFAULT_AGENT_MODEL).toBe("gemini-3.8-flash");
+    expect(config.agent.defaultModel).toBe("gemini-3.8-flash");
+    expect(config.agent.store).toBe(false);
+    expect(JSON.stringify(config)).not.toContain("AIzaSyTestKey123456789012345678");
+
+    const apiKey = resolveGeminiApiKey(ws, {});
+    expect(apiKey).toBe("AIzaSyTestKey123456789012345678");
+    expect(process.env.GEMINI_API_KEY).toBeUndefined();
+  });
 });

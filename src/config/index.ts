@@ -4,8 +4,14 @@ export {
   type LoadConfigOptions,
   type LoadedConfigResult,
   loadConfig,
+  resolveGeminiApiKey,
 } from "./loader.js";
 export {
+  type AgentConfig,
+  AgentConfigSchema,
+  type AgentProviderId,
+  AgentProviderIdSchema,
+  DEFAULT_AGENT_MODEL,
   DEFAULT_ALLOWED_SHELL_COMMANDS,
   LoggingConfigSchema,
   type LogLevel,
