@@ -18,6 +18,7 @@ export {
 } from "./providers/gemini.provider.js";
 export { ToolSchemaConverter, toApiFunctionName } from "./schema-converter.js";
 export {
+  canonicalizeArgsJson,
   type DispatchedToolCallOutcome,
   ToolCallDispatcher,
   type ToolCallDispatcherOptions,

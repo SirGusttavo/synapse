@@ -34,12 +34,31 @@ function truncateString(text: string, maxChars: number): { text: string; truncat
   };
 }
 
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item));
+  }
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    sorted[key] = canonicalizeValue(record[key]);
+  }
+  return sorted;
+}
+
+export function canonicalizeArgsJson(rawArguments: unknown): string {
+  return JSON.stringify(canonicalizeValue(redactValue(rawArguments)));
+}
+
 /**
  * Enforces the mandatory security chain for all model tool calls:
  * GeminiProvider -> AgentLoop -> ToolCallDispatcher -> TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine.
  *
- * Also enforces persistent deduplication and blocks automatic re-execution of
- * interrupted tool calls whose outcome is INDETERMINATE.
+ * Also enforces persistent deduplication with strict payload binding (tool name + canonical arguments)
+ * and blocks automatic re-execution of interrupted tool calls whose outcome is INDETERMINATE.
  */
 export class ToolCallDispatcher {
   private readonly sessionRepository: ISessionRepository;
@@ -64,10 +83,35 @@ export class ToolCallDispatcher {
     signal?: AbortSignal;
   }): Promise<DispatchedToolCallOutcome> {
     const { sessionId, call, workingDirectory, actor, signal } = params;
+    const sanitizedArgsJson = canonicalizeArgsJson(call.rawArguments);
 
-    // 1. Check persistent deduplication & indeterminate execution guard
+    // 1. Check persistent deduplication, payload identity binding & indeterminate execution guard
     const existing = this.sessionRepository.findToolCall(sessionId, call.callId);
     if (existing) {
+      // Reject call_id reuse if tool name or canonical arguments differ from original call
+      if (
+        existing.apiFunctionName !== call.apiFunctionName ||
+        existing.sanitizedArgsJson !== sanitizedArgsJson
+      ) {
+        const mismatchPayload = {
+          status: "call_id_payload_mismatch",
+          error: `Rejected tool call: call_id '${redactText(call.callId)}' was already used in this session with a different tool name or arguments.`,
+        };
+        return {
+          functionResultStep: {
+            type: "function_result",
+            call_id: call.callId,
+            name: call.apiFunctionName,
+            is_error: true,
+            result: mismatchPayload,
+          },
+          internalToolName: null,
+          taskId: null,
+          status: "FAILED",
+          deduplicated: false,
+        };
+      }
+
       if (existing.status === "IN_PROGRESS" || existing.status === "INDETERMINATE") {
         if (existing.status === "IN_PROGRESS") {
           this.sessionRepository.updateToolCall({
@@ -119,7 +163,6 @@ export class ToolCallDispatcher {
     const internalToolName = this.schemaConverter.resolveInternalToolName(call.apiFunctionName);
     const tool = internalToolName ? this.toolRegistry.get(internalToolName) : undefined;
     const now = new Date().toISOString();
-    const sanitizedArgsJson = JSON.stringify(redactValue(call.rawArguments));
 
     if (!internalToolName || !tool) {
       const errorPayload = {
@@ -269,19 +312,27 @@ export class ToolCallDispatcher {
         status: "indeterminate",
         error: `Execution interrupted unexpectedly: ${errMsg}`,
       };
-      this.sessionRepository.updateToolCall({
-        sessionId,
-        callId: call.callId,
-        taskId: null,
-        toolName: internalToolName,
-        apiFunctionName: call.apiFunctionName,
-        sanitizedArgsJson,
-        status: "INDETERMINATE",
-        isError: true,
-        sanitizedResultJson: JSON.stringify(indeterminatePayload),
-        createdAt: now,
-        updatedAt: new Date().toISOString(),
-      });
+      try {
+        this.sessionRepository.updateToolCall({
+          sessionId,
+          callId: call.callId,
+          taskId: null,
+          toolName: internalToolName,
+          apiFunctionName: call.apiFunctionName,
+          sanitizedArgsJson,
+          status: "INDETERMINATE",
+          isError: true,
+          sanitizedResultJson: JSON.stringify(indeterminatePayload),
+          createdAt: now,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch {
+        try {
+          this.sessionRepository.markInProgressToolCallsIndeterminate(sessionId);
+        } catch {
+          // Row remains IN_PROGRESS in SQLite, which also blocks automatic re-execution
+        }
+      }
       throw error;
     }
 
@@ -324,19 +375,29 @@ export class ToolCallDispatcher {
             : {}),
         };
 
-    this.sessionRepository.updateToolCall({
-      sessionId,
-      callId: call.callId,
-      taskId: outcome.task.id,
-      toolName: internalToolName,
-      apiFunctionName: call.apiFunctionName,
-      sanitizedArgsJson,
-      status: persistenceStatus,
-      isError,
-      sanitizedResultJson: JSON.stringify(sanitizedResultPayload),
-      createdAt: now,
-      updatedAt: new Date().toISOString(),
-    });
+    try {
+      this.sessionRepository.updateToolCall({
+        sessionId,
+        callId: call.callId,
+        taskId: outcome.task.id,
+        toolName: internalToolName,
+        apiFunctionName: call.apiFunctionName,
+        sanitizedArgsJson,
+        status: persistenceStatus,
+        isError,
+        sanitizedResultJson: JSON.stringify(sanitizedResultPayload),
+        createdAt: now,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (persistenceError) {
+      // Side effect already executed; lock row as INDETERMINATE (or leave IN_PROGRESS) so it is never re-run
+      try {
+        this.sessionRepository.markInProgressToolCallsIndeterminate(sessionId);
+      } catch {
+        // Row remains IN_PROGRESS, which also prevents automatic re-execution
+      }
+      throw persistenceError;
+    }
 
     return {
       functionResultStep: {

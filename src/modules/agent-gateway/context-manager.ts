@@ -178,6 +178,86 @@ export class ContextManager {
   }
 
   /**
+   * Reconciles any cycle that was interrupted after persisting `function_call` steps
+   * but before all matching `function_result` steps were persisted.
+   * Recovers completed tool results from `agent_tool_calls` when available, or synthesizes
+   * an explicit `indeterminate` error result so stateless protocol invariants are preserved.
+   */
+  public reconcileInterruptedCycles(sessionId: string): number {
+    const allRecords = this.sessionRepository.listSessionSteps(sessionId);
+    if (allRecords.length === 0) {
+      return 0;
+    }
+
+    const cyclesMap = new Map<number, AgentStepRecord[]>();
+    for (const rec of allRecords) {
+      let list = cyclesMap.get(rec.cycleId);
+      if (!list) {
+        list = [];
+        cyclesMap.set(rec.cycleId, list);
+      }
+      list.push(rec);
+    }
+
+    let repairedCount = 0;
+    for (const [cycleId, records] of cyclesMap.entries()) {
+      const functionCalls: Array<{ id: string; name: string }> = [];
+      const answeredCallIds = new Set<string>();
+
+      for (const rec of records) {
+        const parsed = JSON.parse(rec.payloadJson) as AgentProtocolStep;
+        if (parsed.type === "function_call") {
+          functionCalls.push({ id: parsed.id, name: parsed.name });
+        } else if (parsed.type === "function_result") {
+          answeredCallIds.add(parsed.call_id);
+        }
+      }
+
+      const missingResults: FunctionResultProtocolStep[] = [];
+      for (const call of functionCalls) {
+        if (answeredCallIds.has(call.id)) {
+          continue;
+        }
+
+        const persistedCall = this.sessionRepository.findToolCall(sessionId, call.id);
+        if (
+          persistedCall &&
+          persistedCall.status !== "IN_PROGRESS" &&
+          persistedCall.status !== "INDETERMINATE" &&
+          persistedCall.sanitizedResultJson !== null
+        ) {
+          missingResults.push({
+            type: "function_result",
+            call_id: call.id,
+            name: call.name,
+            is_error: persistedCall.isError,
+            result: JSON.parse(persistedCall.sanitizedResultJson) as Record<string, unknown>,
+          });
+        } else {
+          missingResults.push({
+            type: "function_result",
+            call_id: call.id,
+            name: call.name,
+            is_error: true,
+            result: {
+              status: "indeterminate",
+              error:
+                "Tool call was interrupted before completion and locked against automatic re-execution.",
+            },
+          });
+        }
+      }
+
+      if (missingResults.length > 0) {
+        this.appendFunctionResults(sessionId, cycleId, missingResults);
+        repairedCount += missingResults.length;
+      }
+    }
+
+    return repairedCount;
+  }
+
+  /**
    * Builds the stateless `input` step array for the Interactions API while enforcing
    * a character budget. Truncates only at whole-cycle (`cycleId`) boundaries so that
    * `thought`, `function_call` and `function_result` sequences are never orphaned.

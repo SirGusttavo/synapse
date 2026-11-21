@@ -68,8 +68,8 @@ export class AgentLoop {
 
   private getOrCreateSession(params: {
     sessionId?: string;
-    providerId: string;
-    model: string;
+    providerId?: string;
+    model?: string;
   }): AgentSessionRecord {
     if (params.sessionId) {
       const existing = this.sessionRepository.findSessionById(params.sessionId);
@@ -80,10 +80,13 @@ export class AgentLoop {
       }
       // Lock any lingering IN_PROGRESS tool calls from interrupted runs into INDETERMINATE
       this.sessionRepository.markInProgressToolCallsIndeterminate(existing.id);
+      // Reconcile any orphaned function_call steps in interrupted cycles before starting a new cycle
+      this.contextManager.reconcileInterruptedCycles(existing.id);
 
       const reactivated: AgentSessionRecord = {
         ...existing,
-        model: params.model,
+        provider: params.providerId ?? existing.provider,
+        model: params.model ?? existing.model,
         status: "ACTIVE",
         updatedAt: new Date().toISOString(),
       };
@@ -94,8 +97,8 @@ export class AgentLoop {
     const now = new Date().toISOString();
     const created: AgentSessionRecord = {
       id: crypto.randomUUID(),
-      provider: params.providerId,
-      model: params.model,
+      provider: params.providerId ?? this.agentConfig.defaultProvider,
+      model: params.model ?? this.agentConfig.defaultModel,
       workspaceDir: this.workspaceDir,
       status: "ACTIVE",
       totalInputTokens: 0,
@@ -112,8 +115,6 @@ export class AgentLoop {
   }
 
   public async run(options: RunAgentPromptOptions): Promise<AgentLoopResult> {
-    const providerId = options.providerId ?? this.agentConfig.defaultProvider;
-    const model = options.model ?? this.agentConfig.defaultModel;
     const maxIterations = options.maxIterations ?? this.agentConfig.maxIterations;
     const workingDirectory = options.workingDirectory ?? this.workspaceDir;
     const systemInstruction =
@@ -121,9 +122,11 @@ export class AgentLoop {
 
     let session = this.getOrCreateSession({
       sessionId: options.sessionId,
-      providerId,
-      model,
+      providerId: options.providerId,
+      model: options.model,
     });
+    const providerId = session.provider;
+    const model = session.model;
 
     const updateSessionState = (
       patch: Partial<AgentSessionRecord> & { status?: AgentSessionStatus },
@@ -157,18 +160,33 @@ export class AgentLoop {
           });
         }
 
-        if (session.totalTokens >= this.agentConfig.maxSessionTokens) {
-          updateSessionState({ status: "LIMIT_EXCEEDED" });
-          throw new AgentLimitError(
-            `Session token budget exceeded (${session.totalTokens} >= ${this.agentConfig.maxSessionTokens})`,
-            { details: { sessionId: session.id, totalTokens: session.totalTokens } },
-          );
-        }
-
         const contextWindow = this.contextManager.buildContextWindow(
           session.id,
           this.agentConfig.maxContextChars,
         );
+
+        // Conservative pre-request input token estimate (~4 chars/token) to prevent obvious budget overruns before calling API
+        const estimatedInputTokens = Math.max(
+          1,
+          Math.ceil((contextWindow.estimatedChars + systemInstruction.length) / 4),
+        );
+        if (
+          session.totalTokens >= this.agentConfig.maxSessionTokens ||
+          session.totalTokens + estimatedInputTokens > this.agentConfig.maxSessionTokens
+        ) {
+          updateSessionState({ status: "LIMIT_EXCEEDED" });
+          throw new AgentLimitError(
+            `Session token budget exceeded (${session.totalTokens} used + ~${estimatedInputTokens} estimated input > ${this.agentConfig.maxSessionTokens})`,
+            {
+              details: {
+                sessionId: session.id,
+                totalTokens: session.totalTokens,
+                estimatedInputTokens,
+                maxSessionTokens: this.agentConfig.maxSessionTokens,
+              },
+            },
+          );
+        }
 
         const turnResponse = await this.gateway.generateInteraction(
           {
@@ -200,6 +218,13 @@ export class AgentLoop {
         this.contextManager.appendProtocolSteps(session.id, cycleId, turnResponse.outputSteps);
 
         if (turnResponse.toolCalls.length === 0) {
+          if (session.totalTokens > this.agentConfig.maxSessionTokens) {
+            updateSessionState({ status: "LIMIT_EXCEEDED" });
+            throw new AgentLimitError(
+              `Session token budget exceeded after interaction (${session.totalTokens} > ${this.agentConfig.maxSessionTokens})`,
+              { details: { sessionId: session.id, totalTokens: session.totalTokens } },
+            );
+          }
           updateSessionState({ status: "COMPLETED" });
           return {
             session,
@@ -210,12 +235,37 @@ export class AgentLoop {
           };
         }
 
+        // Post-turn circuit breaker before executing tool calls if token budget was reached
+        if (session.totalTokens >= this.agentConfig.maxSessionTokens) {
+          this.contextManager.reconcileInterruptedCycles(session.id);
+          updateSessionState({ status: "LIMIT_EXCEEDED" });
+          throw new AgentLimitError(
+            `Session token budget exceeded (${session.totalTokens} >= ${this.agentConfig.maxSessionTokens})`,
+            { details: { sessionId: session.id, totalTokens: session.totalTokens } },
+          );
+        }
+
         // Process all returned function calls sequentially, respecting WorkspaceLock and maxToolCalls
         const functionResults: FunctionResultProtocolStep[] = [];
         const actor = `agent:${providerId}:${model}`;
 
         for (const call of turnResponse.toolCalls) {
+          if (options.signal?.aborted) {
+            if (functionResults.length > 0) {
+              this.contextManager.appendFunctionResults(session.id, cycleId, functionResults);
+            }
+            this.contextManager.reconcileInterruptedCycles(session.id);
+            updateSessionState({ status: "ABORTED" });
+            throw new AgentProviderError("Agent execution aborted by signal", {
+              details: { sessionId: session.id },
+            });
+          }
+
           if (session.toolCallCount >= this.agentConfig.maxToolCalls) {
+            if (functionResults.length > 0) {
+              this.contextManager.appendFunctionResults(session.id, cycleId, functionResults);
+            }
+            this.contextManager.reconcileInterruptedCycles(session.id);
             updateSessionState({ status: "LIMIT_EXCEEDED" });
             throw new AgentLimitError(
               `Session tool call limit exceeded (${session.toolCallCount} >= ${this.agentConfig.maxToolCalls})`,
@@ -243,6 +293,15 @@ export class AgentLoop {
             toolName: dispatchOutcome.internalToolName ?? call.apiFunctionName,
             outcome: dispatchOutcome,
           });
+
+          if (options.signal?.aborted) {
+            this.contextManager.appendFunctionResults(session.id, cycleId, functionResults);
+            this.contextManager.reconcileInterruptedCycles(session.id);
+            updateSessionState({ status: "ABORTED" });
+            throw new AgentProviderError("Agent execution aborted by signal", {
+              details: { sessionId: session.id },
+            });
+          }
         }
 
         // Persist all matching function_result steps in the same cycle before next stateless turn
@@ -254,8 +313,14 @@ export class AgentLoop {
         details: { sessionId: session.id, maxIterations },
       });
     } catch (error) {
+      try {
+        this.sessionRepository.markInProgressToolCallsIndeterminate(session.id);
+        this.contextManager.reconcileInterruptedCycles(session.id);
+      } catch {
+        // Best-effort cleanup on unexpected error
+      }
       if (session.status === "ACTIVE") {
-        updateSessionState({ status: "FAILED" });
+        updateSessionState({ status: options.signal?.aborted ? "ABORTED" : "FAILED" });
       }
       throw error;
     }

@@ -314,16 +314,234 @@ describe("Integration — AgentLoop multi-turn stateless function calling", () =
     }
   });
 
-  // Live Gemini API test: strictly opt-in via SYNAPSE_LIVE_GEMINI_TESTS=1
+  it("preserves custom model/provider on session resumption and reconciles interrupted function_call cycles automatically", async () => {
+    const ws = createTempDir();
+    const sentModels: string[] = [];
+    const sentInputs: unknown[] = [];
+
+    const mockClient: GeminiInteractionsClient = {
+      async create(params) {
+        sentModels.push(String(params.model));
+        sentInputs.push(params.input);
+        return {
+          id: `res-${sentModels.length}`,
+          status: "completed",
+          output_text: `Turn ${sentModels.length} complete`,
+          steps: [
+            {
+              type: "model_output",
+              content: [{ type: "text", text: `Turn ${sentModels.length} complete` }],
+            },
+          ],
+          usage: {
+            total_input_tokens: 40,
+            total_output_tokens: 15,
+            total_thought_tokens: 5,
+            total_tokens: 60,
+          },
+        };
+      },
+    };
+
+    const { db, sessionRepository, contextManager, agentLoop } = createAgentTestHarness(
+      ws,
+      mockClient,
+    );
+
+    try {
+      // 1. First run creates session with explicit non-default model "gemini-3.8-pro"
+      const firstRun = await agentLoop.run({
+        prompt: "Start session with pro model",
+        model: "gemini-3.8-pro",
+      });
+      expect(firstRun.session.model).toBe("gemini-3.8-pro");
+      expect(firstRun.session.provider).toBe("gemini");
+
+      // 2. Simulate an interrupted cycle (Cycle 2) where 2 function_call steps were persisted,
+      //    call-ok completed in agent_tool_calls, call-hung remained IN_PROGRESS, and process crashed before function_result steps were appended!
+      const c2 = contextManager.startNewCycleWithUserInput(
+        firstRun.session.id,
+        "Run two tools and crash",
+      );
+      contextManager.appendProtocolSteps(firstRun.session.id, c2, [
+        { type: "thought", signature: "sig-interrupted-c2==" },
+        { type: "function_call", id: "call-ok", name: "file__list", arguments: { path: "." } },
+        {
+          type: "function_call",
+          id: "call-hung",
+          name: "file__create",
+          arguments: { path: "x.txt", content: "y" },
+        },
+      ]);
+      const now = new Date().toISOString();
+      sessionRepository.createToolCall({
+        sessionId: firstRun.session.id,
+        callId: "call-ok",
+        taskId: "t-ok",
+        toolName: "file.list",
+        apiFunctionName: "file__list",
+        sanitizedArgsJson: '{"path":"."}',
+        status: "COMPLETED",
+        isError: false,
+        sanitizedResultJson: JSON.stringify({ status: "completed", stdout: "file1.txt" }),
+        createdAt: now,
+        updatedAt: now,
+      });
+      sessionRepository.createToolCall({
+        sessionId: firstRun.session.id,
+        callId: "call-hung",
+        taskId: null,
+        toolName: "file.create",
+        apiFunctionName: "file__create",
+        sanitizedArgsJson: '{"content":"y","path":"x.txt"}',
+        status: "IN_PROGRESS",
+        isError: false,
+        sanitizedResultJson: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // 3. Resume session WITHOUT passing model or providerId -> must preserve "gemini-3.8-pro" and reconcile Cycle 2!
+      const secondRun = await agentLoop.run({
+        sessionId: firstRun.session.id,
+        prompt: "Resume after crash",
+      });
+
+      expect(secondRun.session.model).toBe("gemini-3.8-pro");
+      expect(secondRun.session.provider).toBe("gemini");
+      expect(sentModels).toEqual(["gemini-3.8-pro", "gemini-3.8-pro"]);
+      expect(secondRun.session.totalTokens).toBe(120);
+
+      // Verify Cycle 2 was repaired with both function_result steps before Cycle 3's user_input
+      const secondTurnSteps = sentInputs[1] as Array<Record<string, unknown>>;
+      expect(secondTurnSteps.map((s) => s.type)).toEqual([
+        "user_input",
+        "model_output",
+        "user_input",
+        "thought",
+        "function_call",
+        "function_call",
+        "function_result",
+        "function_result",
+        "user_input",
+      ]);
+      expect(secondTurnSteps[6]?.call_id).toBe("call-ok");
+      expect(secondTurnSteps[6]?.is_error).toBe(false);
+      expect(secondTurnSteps[7]?.call_id).toBe("call-hung");
+      expect(secondTurnSteps[7]?.is_error).toBe(true);
+      expect(JSON.stringify(secondTurnSteps[7]?.result)).toContain("indeterminate");
+
+      // And call-hung in agent_tool_calls is now locked as INDETERMINATE
+      expect(sessionRepository.findToolCall(firstRun.session.id, "call-hung")?.status).toBe(
+        "INDETERMINATE",
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("transitions session to ABORTED when cancelled during API request or during human approval without executing subsequent tools", async () => {
+    const ws = createTempDir();
+    fs.writeFileSync(path.join(ws, "keep.txt"), "do not delete\n", "utf8");
+
+    // Part A: Cancel during API request
+    const apiAbortController = new AbortController();
+    const slowApiClient: GeminiInteractionsClient = {
+      async create(_params, options) {
+        apiAbortController.abort();
+        if (options?.signal?.aborted) {
+          throw new Error("API request aborted");
+        }
+        return { id: "x", status: "completed", output_text: "never" };
+      },
+    };
+
+    const harnessA = createAgentTestHarness(ws, slowApiClient);
+    try {
+      await expect(
+        harnessA.agentLoop.run({
+          prompt: "Cancel during API",
+          signal: apiAbortController.signal,
+        }),
+      ).rejects.toThrow();
+
+      const sessionA = harnessA.sessionRepository.listRecentSessions(1)[0];
+      expect(sessionA?.status).toBe("ABORTED");
+    } finally {
+      harnessA.db.close();
+    }
+
+    // Part B: Cancel during Human Approval (first tool is file__delete requiring approval, second tool is file__create)
+    const approvalAbortController = new AbortController();
+    const abortingApprovalHandler: IApprovalHandler = {
+      async requestApproval(_req, _signal) {
+        approvalAbortController.abort();
+        return { approved: false, approvedBy: null, reason: "Operator cancelled" };
+      },
+    };
+
+    const twoToolsClient: GeminiInteractionsClient = {
+      async create() {
+        return {
+          id: "int-appr",
+          status: "requires_action",
+          steps: [
+            {
+              type: "function_call",
+              id: "call-del-abort",
+              name: "file__delete",
+              arguments: { path: "keep.txt" },
+            },
+            {
+              type: "function_call",
+              id: "call-never-run",
+              name: "file__create",
+              arguments: { path: "should-not-exist.txt", content: "nope" },
+            },
+          ],
+          usage: { total_input_tokens: 20, total_output_tokens: 10, total_tokens: 30 },
+        };
+      },
+    };
+
+    const harnessB = createAgentTestHarness(ws, twoToolsClient, {
+      approvalHandler: abortingApprovalHandler,
+    });
+    try {
+      await expect(
+        harnessB.agentLoop.run({
+          prompt: "Delete file and create another",
+          signal: approvalAbortController.signal,
+        }),
+      ).rejects.toThrow(/aborted by signal/);
+
+      const sessionB = harnessB.sessionRepository.listRecentSessions(1)[0];
+      expect(sessionB?.status).toBe("ABORTED");
+      expect(fs.existsSync(path.join(ws, "keep.txt"))).toBe(true);
+      expect(fs.existsSync(path.join(ws, "should-not-exist.txt"))).toBe(false);
+
+      // Verify both function_call steps in the aborted cycle were reconciled with function_result steps
+      const steps = harnessB.sessionRepository.listSessionSteps(sessionB?.id ?? "");
+      expect(steps.filter((s) => s.stepType === "function_result")).toHaveLength(2);
+    } finally {
+      harnessB.db.close();
+    }
+  });
+
+  // Live Gemini API smoke test: strictly opt-in via SYNAPSE_LIVE_GEMINI_TESTS=1
   const runLiveGemini =
     process.env.SYNAPSE_LIVE_GEMINI_TESTS === "1" &&
     Boolean(resolveGeminiApiKey(process.cwd(), process.env));
 
   it.skipIf(!runLiveGemini)(
-    "executes a live opt-in conversation with Google Gemini Interactions API",
+    "executes a live opt-in smoke test with Google Gemini Interactions API using read-only file.list",
     async () => {
       const ws = createTempDir("synapse-live-gemini-");
-      fs.writeFileSync(path.join(ws, "info.txt"), "SYNAPSE_LIVE_VERIFICATION_42\n", "utf8");
+      fs.writeFileSync(
+        path.join(ws, "synapse-smoke-42.txt"),
+        "SYNAPSE_LIVE_VERIFICATION_42\n",
+        "utf8",
+      );
 
       const apiKey = resolveGeminiApiKey(process.cwd(), process.env);
       const db = new SynapseDatabase(":memory:");
@@ -380,12 +598,13 @@ describe("Integration — AgentLoop multi-turn stateless function calling", () =
         });
 
         const res = await loop.run({
-          prompt: "Read the file info.txt using file__read and tell me its exact content.",
+          prompt:
+            "List the files in the root workspace directory using file__list and tell me the exact filename you found.",
         });
 
         expect(res.session.status).toBe("COMPLETED");
         expect(res.toolCallsExecuted).toBeGreaterThanOrEqual(1);
-        expect(res.outputText).toContain("SYNAPSE_LIVE_VERIFICATION_42");
+        expect(res.outputText).toContain("synapse-smoke-42.txt");
       } finally {
         db.close();
       }
