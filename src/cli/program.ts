@@ -3,6 +3,7 @@ import type { LogLevel } from "../config/schema.js";
 import { SynapseError } from "../core/errors.js";
 import { SynapseRuntime } from "../core/runtime.js";
 import type { OperationCategory, TaskStatus } from "../core/types.js";
+import type { IAgentProvider } from "../modules/agent-gateway/index.js";
 import type { IApprovalHandler } from "../modules/security/index.js";
 import { CliApprovalHandler } from "./prompts/cli-approval-handler.js";
 
@@ -10,6 +11,7 @@ export interface CliIo {
   stdout: (text: string) => void;
   stderr: (text: string) => void;
   approvalHandler?: IApprovalHandler;
+  agentProvider?: IAgentProvider;
 }
 
 const DEFAULT_IO: CliIo = {
@@ -121,7 +123,7 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
   program
     .name("synapse")
     .description("SYNAPSE — Universal AI Agent Execution & Orchestration Platform")
-    .version("0.2.0")
+    .version("0.3.0")
     .exitOverride();
 
   addCommonOptions(
@@ -534,6 +536,114 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
     },
   );
 
+  // --- Agent Gateway CLI subcommands ---
+  const agentCmd = program
+    .command("agent")
+    .description(
+      "Execute controlled AI agent loops via Agent Gateway (stateless Gemini Interactions API + SQLite)",
+    );
+
+  addCommonOptions(
+    agentCmd
+      .command("run")
+      .description("Run an agent prompt with function calling through TaskManager and PolicyEngine")
+      .argument("<prompt>", "User prompt or objective for the AI agent")
+      .option("-s, --session <id>", "Continue an existing agent session ID")
+      .option("-m, --model <model>", "Override AI model for this execution")
+      .option("--max-steps <count>", "Override maximum agent loop iterations"),
+  ).action(
+    async (
+      prompt: string,
+      opts: CommonToolOptions & { session?: string; model?: string; maxSteps?: string },
+    ) => {
+      const maxIterations = opts.maxSteps !== undefined ? Number(opts.maxSteps) : undefined;
+      if (maxIterations !== undefined && (!Number.isInteger(maxIterations) || maxIterations < 1)) {
+        io.stderr("Erro: --max-steps deve ser um inteiro >= 1.\n");
+        setExitCode(2);
+        return;
+      }
+
+      const runtime = SynapseRuntime.create({
+        workspaceDir: opts.workspace,
+        configPath: opts.config,
+        overrides: opts.logLevel
+          ? { logging: { level: opts.logLevel, pretty: false } }
+          : { logging: { level: "silent", pretty: false } },
+        approvalHandler:
+          io.approvalHandler ??
+          ((cfg) => new CliApprovalHandler({ timeoutMs: cfg.security.approvalTimeoutMs })),
+        agentProvider: io.agentProvider,
+      });
+
+      try {
+        const result = await runtime.runAgentPrompt({
+          prompt,
+          sessionId: opts.session,
+          model: opts.model,
+          maxIterations,
+        });
+
+        if (opts.json) {
+          io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+          return;
+        }
+
+        if (result.outputText) {
+          io.stdout(result.outputText);
+          if (!result.outputText.endsWith("\n")) {
+            io.stdout("\n");
+          }
+        }
+      } finally {
+        runtime.close();
+      }
+    },
+  );
+
+  agentCmd
+    .command("sessions")
+    .description("List persisted agent sessions from local SQLite")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("-c, --config <path>", "Path to JSON/JSONC configuration file")
+    .option("-n, --limit <count>", "Maximum sessions to return", "20")
+    .option("--json", "Output structured JSON")
+    .action((opts: { workspace?: string; config?: string; limit: string; json?: boolean }) => {
+      const limit = Number(opts.limit);
+      if (!Number.isInteger(limit) || limit < 1) {
+        io.stderr("Erro: --limit deve ser um inteiro >= 1.\n");
+        setExitCode(2);
+        return;
+      }
+
+      const runtime = SynapseRuntime.create({
+        workspaceDir: opts.workspace,
+        configPath: opts.config,
+        overrides: { logging: { level: "silent", pretty: false } },
+        agentProvider: io.agentProvider,
+      });
+
+      try {
+        const sessions = runtime.listAgentSessions(limit);
+        if (opts.json) {
+          io.stdout(`${JSON.stringify(sessions, null, 2)}\n`);
+          return;
+        }
+
+        if (sessions.length === 0) {
+          io.stdout("Nenhuma sessao de agente registrada.\n");
+          return;
+        }
+
+        for (const s of sessions) {
+          io.stdout(
+            `${s.updatedAt} | ${s.id} | ${s.status.padEnd(9)} | ${s.provider}/${s.model} | steps=${String(s.iterationCount)} | tools=${String(s.toolCallCount)} | tokens=${String(s.totalTokens)}\n`,
+          );
+        }
+      } finally {
+        runtime.close();
+      }
+    });
+
   program
     .command("status")
     .description("Inspect SYNAPSE runtime environment, shell detection and security baseline")
@@ -562,6 +672,7 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
             `  SQLite DB:       ${status.dbPath}`,
             `  Security Mode:   ${status.securityMode} (file.delete=${status.singleFileDeletePermission})`,
             `  Shell Detected:  ${status.shell.available ? `${status.shell.executable} (${status.shell.version ?? "unknown"})` : "unavailable"}`,
+            `  Agent Gateway:   ${status.agent.provider} (model=${status.agent.defaultModel}, store=${String(status.agent.store)}, apiKey=${status.agent.apiKeyConfigured ? "configured" : "missing"})`,
             `  Tools (${String(status.registeredTools.length)}):      ${status.registeredTools.join(", ")}`,
             `  Recent Tasks:    ${status.recentTasksCount}`,
           ].join("\n")}\n`,

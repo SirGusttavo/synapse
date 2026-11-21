@@ -4,6 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../../src/cli/program.js";
+import {
+  type GeminiInteractionsClient,
+  GeminiProvider,
+} from "../../src/modules/agent-gateway/index.js";
 import type { IApprovalHandler } from "../../src/modules/security/index.js";
 
 const tempDirs: string[] = [];
@@ -23,7 +27,7 @@ afterEach(() => {
   }
 });
 
-describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manager)", () => {
+describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manager, Agent Gateway)", () => {
   it("executes authorized PowerShell commands, audits in SQLite, blocks denied commands and exposes status/config", async () => {
     const ws = createTempWorkspace();
     fs.writeFileSync(
@@ -102,7 +106,7 @@ describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manag
     expect(events).toHaveLength(2);
     expect(events.map((e) => e.status).sort()).toEqual(["COMPLETED", "DENIED"]);
 
-    // 4. Inspect status via CLI (all 21 tools registered!)
+    // 4. Inspect status via CLI (all 21 tools registered + Agent Gateway default model gemini-3.8-flash!)
     let statusJson = "";
     const code4 = await runCli(["node", "synapse", "status", "-w", ws, "--json"], {
       stdout: (t) => {
@@ -114,10 +118,14 @@ describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manag
     expect(code4).toBe(0);
     const status = JSON.parse(statusJson) as {
       shell: { available: boolean };
+      agent: { provider: string; defaultModel: string; store: boolean };
       registeredTools: string[];
       singleFileDeletePermission: string;
     };
     expect(status.shell.available).toBe(true);
+    expect(status.agent.provider).toBe("gemini");
+    expect(status.agent.defaultModel).toBe("gemini-3.8-flash");
+    expect(status.agent.store).toBe(false);
     expect(status.registeredTools).toHaveLength(21);
     expect(status.registeredTools).toContain("shell.exec");
     expect(status.registeredTools).toContain("file.create");
@@ -190,5 +198,106 @@ describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manag
     // 3. file delete without approval fails closed (exit 126), with approval succeeds (exit 0)
     expect((await run(["file", "delete", "notes.txt"], false)).code).toBe(126);
     expect((await run(["file", "delete", "notes.txt"], true)).code).toBe(0);
+  });
+
+  it("executes synapse agent run with function calling and lists sessions via synapse agent sessions", async () => {
+    const ws = createTempWorkspace();
+    let callTurn = 0;
+
+    const mockClient: GeminiInteractionsClient = {
+      async create() {
+        callTurn += 1;
+        if (callTurn === 1) {
+          return {
+            id: "cli-int-1",
+            status: "requires_action",
+            outputs: [
+              {
+                type: "thought",
+                signature: "CLI_THOUGHT_SIGNATURE_DO_NOT_DISPLAY_12345==",
+                summary: [{ type: "text", text: "Private thought summary" }],
+              },
+              {
+                type: "function_call",
+                id: "call-cli-file-1",
+                name: "file__create",
+                arguments: {
+                  path: "from-agent.txt",
+                  content: "Created by SYNAPSE Agent CLI\n",
+                  overwrite: true,
+                },
+              },
+            ],
+            usage: { total_input_tokens: 45, total_output_tokens: 20, total_tokens: 65 },
+          };
+        }
+        return {
+          id: "cli-int-2",
+          status: "completed",
+          outputs: [
+            {
+              type: "text",
+              text: "Arquivo from-agent.txt criado com sucesso via Agent Gateway.",
+            },
+          ],
+          usage: { total_input_tokens: 75, total_output_tokens: 18, total_tokens: 93 },
+        };
+      },
+    };
+
+    const provider = new GeminiProvider({ client: mockClient });
+    let runOut = "";
+    let runErr = "";
+
+    const runCode = await runCli(
+      ["node", "synapse", "agent", "run", "Crie o arquivo from-agent.txt", "-w", ws],
+      {
+        stdout: (t) => {
+          runOut += t;
+        },
+        stderr: (t) => {
+          runErr += t;
+        },
+        agentProvider: provider,
+      },
+    );
+
+    expect(runCode).toBe(0);
+    expect(runErr).toBe("");
+    expect(runOut.trim()).toBe("Arquivo from-agent.txt criado com sucesso via Agent Gateway.");
+    expect(runOut).not.toContain("CLI_THOUGHT_SIGNATURE_DO_NOT_DISPLAY_12345==");
+    expect(runOut).not.toContain("Private thought summary");
+    expect(fs.readFileSync(path.join(ws, "from-agent.txt"), "utf8")).toBe(
+      "Created by SYNAPSE Agent CLI\n",
+    );
+
+    // List sessions in JSON mode
+    let sessionsOut = "";
+    const sessionsCode = await runCli(
+      ["node", "synapse", "agent", "sessions", "-w", ws, "--json"],
+      {
+        stdout: (t) => {
+          sessionsOut += t;
+        },
+        stderr: () => {},
+        agentProvider: provider,
+      },
+    );
+
+    expect(sessionsCode).toBe(0);
+    const sessions = JSON.parse(sessionsOut) as Array<{
+      id: string;
+      model: string;
+      status: string;
+      iterationCount: number;
+      toolCallCount: number;
+      totalTokens: number;
+    }>;
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.model).toBe("gemini-3.8-flash");
+    expect(sessions[0]?.status).toBe("COMPLETED");
+    expect(sessions[0]?.iterationCount).toBe(2);
+    expect(sessions[0]?.toolCallCount).toBe(1);
+    expect(sessions[0]?.totalTokens).toBe(158);
   });
 });

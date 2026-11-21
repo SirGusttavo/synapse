@@ -1,5 +1,21 @@
 import type { DestinationStream, Logger } from "pino";
-import { type LoadConfigOptions, loadConfig, type SynapseConfig } from "../config/index.js";
+import {
+  type LoadConfigOptions,
+  loadConfig,
+  resolveGeminiApiKey,
+  type SynapseConfig,
+} from "../config/index.js";
+import {
+  AgentGateway,
+  AgentLoop,
+  type AgentLoopResult,
+  ContextManager,
+  GeminiProvider,
+  type IAgentProvider,
+  type RunAgentPromptOptions,
+  ToolCallDispatcher,
+  ToolSchemaConverter,
+} from "../modules/agent-gateway/index.js";
 import { AuditService, createSynapseLogger } from "../modules/audit/index.js";
 import {
   ExecutionEngine,
@@ -22,8 +38,10 @@ import {
 } from "../modules/shell-manager/index.js";
 import { TaskManager, type TaskRunOutcome } from "../modules/task-manager/index.js";
 import {
+  type AgentSessionRecord,
   type AuditQueryFilter,
   SqliteAuditRepository,
+  SqliteSessionRepository,
   SqliteTaskRepository,
   SynapseDatabase,
 } from "../storage/index.js";
@@ -33,6 +51,7 @@ import type { AuditEventRecord, OperationCategory, TaskRecord } from "./types.js
 export interface CreateRuntimeOptions extends LoadConfigOptions {
   approvalHandler?: IApprovalHandler | ((config: SynapseConfig) => IApprovalHandler);
   processRunner?: IProcessRunner;
+  agentProvider?: IAgentProvider;
   logDestination?: DestinationStream;
   inMemoryDb?: boolean;
 }
@@ -44,6 +63,12 @@ export interface SystemStatusReport {
   securityMode: SynapseConfig["security"]["mode"];
   singleFileDeletePermission: SynapseConfig["security"]["singleFileDeletePermission"];
   shell: ShellDetectionResult;
+  agent: {
+    provider: string;
+    defaultModel: string;
+    store: boolean;
+    apiKeyConfigured: boolean;
+  };
   registeredTools: string[];
   recentTasksCount: number;
 }
@@ -59,6 +84,12 @@ export class SynapseRuntime {
   public readonly fileManager: FileManager;
   public readonly gitManager: GitManager;
   public readonly toolRegistry: ToolRegistry;
+  public readonly sessionRepository: SqliteSessionRepository;
+  public readonly schemaConverter: ToolSchemaConverter;
+  public readonly contextManager: ContextManager;
+  public readonly toolDispatcher: ToolCallDispatcher;
+  public readonly agentGateway: AgentGateway;
+  public readonly agentLoop: AgentLoop;
 
   private readonly database: SynapseDatabase;
 
@@ -74,6 +105,12 @@ export class SynapseRuntime {
     fileManager: FileManager;
     gitManager: GitManager;
     toolRegistry: ToolRegistry;
+    sessionRepository: SqliteSessionRepository;
+    schemaConverter: ToolSchemaConverter;
+    contextManager: ContextManager;
+    toolDispatcher: ToolCallDispatcher;
+    agentGateway: AgentGateway;
+    agentLoop: AgentLoop;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -86,6 +123,12 @@ export class SynapseRuntime {
     this.fileManager = params.fileManager;
     this.gitManager = params.gitManager;
     this.toolRegistry = params.toolRegistry;
+    this.sessionRepository = params.sessionRepository;
+    this.schemaConverter = params.schemaConverter;
+    this.contextManager = params.contextManager;
+    this.toolDispatcher = params.toolDispatcher;
+    this.agentGateway = params.agentGateway;
+    this.agentLoop = params.agentLoop;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -103,6 +146,7 @@ export class SynapseRuntime {
 
     const taskRepository = new SqliteTaskRepository(database.db);
     const auditRepository = new SqliteAuditRepository(database.db);
+    const sessionRepository = new SqliteSessionRepository(database.db);
 
     const auditService = new AuditService({
       repository: auditRepository,
@@ -169,6 +213,33 @@ export class SynapseRuntime {
       eventBus,
     });
 
+    const schemaConverter = new ToolSchemaConverter(toolRegistry.list());
+    const contextManager = new ContextManager(sessionRepository);
+    const toolDispatcher = new ToolCallDispatcher({
+      sessionRepository,
+      toolRegistry,
+      schemaConverter,
+      taskManager,
+      maxToolResultChars: config.agent.maxToolResultChars,
+    });
+
+    const geminiApiKey = resolveGeminiApiKey(config.workspaceDir);
+    const defaultProvider = options.agentProvider ?? new GeminiProvider({ apiKey: geminiApiKey });
+    const agentGateway = new AgentGateway({
+      defaultProvider,
+      requestTimeoutMs: config.agent.requestTimeoutMs,
+      maxRetries: config.agent.maxRetries,
+    });
+    const agentLoop = new AgentLoop({
+      sessionRepository,
+      contextManager,
+      gateway: agentGateway,
+      dispatcher: toolDispatcher,
+      schemaConverter,
+      agentConfig: config.agent,
+      workspaceDir: config.workspaceDir,
+    });
+
     return new SynapseRuntime({
       config,
       configFilePath,
@@ -181,6 +252,12 @@ export class SynapseRuntime {
       fileManager,
       gitManager,
       toolRegistry,
+      sessionRepository,
+      schemaConverter,
+      contextManager,
+      toolDispatcher,
+      agentGateway,
+      agentLoop,
     });
   }
 
@@ -234,9 +311,22 @@ export class SynapseRuntime {
     );
   }
 
+  public async runAgentPrompt(options: RunAgentPromptOptions): Promise<AgentLoopResult> {
+    return this.agentLoop.run(options);
+  }
+
+  public listAgentSessions(limit = 20): AgentSessionRecord[] {
+    return this.sessionRepository.listRecentSessions(limit);
+  }
+
+  public getAgentSession(sessionId: string): AgentSessionRecord | null {
+    return this.sessionRepository.findSessionById(sessionId);
+  }
+
   public async getSystemStatus(): Promise<SystemStatusReport> {
     const shell = await this.shellManager.detectDefault();
     const recentTasks = this.taskManager.listRecentTasks(100);
+    const apiKeyConfigured = Boolean(resolveGeminiApiKey(this.config.workspaceDir));
 
     return {
       workspaceDir: this.config.workspaceDir,
@@ -245,6 +335,12 @@ export class SynapseRuntime {
       securityMode: this.config.security.mode,
       singleFileDeletePermission: this.config.security.singleFileDeletePermission,
       shell,
+      agent: {
+        provider: this.config.agent.defaultProvider,
+        defaultModel: this.config.agent.defaultModel,
+        store: this.config.agent.store,
+        apiKeyConfigured,
+      },
       registeredTools: this.toolRegistry.list().map((tool) => tool.name),
       recentTasksCount: recentTasks.length,
     };

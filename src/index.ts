@@ -7,6 +7,7 @@ export {
   type SystemStatusReport,
 } from "./core/runtime.js";
 export * from "./core/types.js";
+export * from "./modules/agent-gateway/index.js";
 export * from "./modules/audit/index.js";
 export * from "./modules/execution-engine/index.js";
 export * from "./modules/file-manager/index.js";

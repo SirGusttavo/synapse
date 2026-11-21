@@ -32,25 +32,24 @@ Para evitar qualquer conflito entre essas diretrizes, o plano adota **Segurança
 
 ---
 
-### FASE 2 — Sistema de Arquivos e Git *(Concluída — Aguardando Revisão para Fase 3)*
-- [x] `WorkspaceLock` (RWLock justo FIFO por workspace canônico, leituras concorrentes e mutações exclusivas com suporte a `AbortSignal`).
+### FASE 2 — Sistema de Arquivos e Git *(Concluída, Auditada e Publicada)*
+- [x] `WorkspaceLock` (RWLock justo FIFO por workspace canônico no mesmo processo Node.js, leituras concorrentes e mutações exclusivas com suporte a `AbortSignal`).
 - [x] Amarração criptográfica de parâmetros (`inputDigest` SHA-256 em `AuthorizedOperation`) e revalidação pré-mutação (`PolicyEngine.revalidateAuthorized`).
-- [x] `File Manager` tipado (`file.list`, `file.read`, `file.create`, `file.edit`, `file.search`, `file.move`, `file.delete`) com escrita atômica, detecção de binários e confinamento via `WorkspaceGuard` sem depender de `shell.exec`.
+- [x] `File Manager` tipado (`file.list`, `file.read`, `file.create`, `file.edit`, `file.search`, `file.move`, `file.delete`) com escrita atômica, detecção de binários, proteção contra hardlinks/reparse points e confinamento via `WorkspaceGuard` sem depender de `shell.exec`.
 - [x] `Git Manager` tipado (`git.status`, `git.diff`, `git.log`, `git.branch`, `git.tag`, `git.init`, `git.clone`, `git.checkout`, `git.add`, `git.commit`, `git.pull`, `git.push`, `git.merge`) via `NodeProcessRunner` com `shell: false`.
-- [x] `GitPreflight` com defesa contra *option injection*, bloqueio de commit de arquivos sensíveis e contenção obrigatória de hooks (`-c core.hooksPath=.git/__synapse_disabled_hooks__`, `-c core.fsmonitor=false`, `-c protocol.ext.allow=never`).
-- [x] Subcomandos CLI `synapse file` e `synapse git` + testes de integração, concorrência e segurança aprovados no Vitest.
+- [x] `GitPreflight` com defesa contra *option injection*, bloqueio de configurações locais maliciosas (`.git/config`), bloqueio de commit de arquivos sensíveis e contenção obrigatória de hooks em diretório externo controlado pelo SYNAPSE.
+- [x] Subcomandos CLI `synapse file` e `synapse git` + testes de integração, concorrência e auditoria complementar aprovados no Vitest.
 
 ---
 
-### FASE 3 — Agent Gateway e Ciclo Agêntico
-- **Escopo técnico:**
-  - Interface `IAgentProvider` e modelos normalizados (`SynapseMessage`, `ToolDefinition`, `ToolCall`, `ToolResult`).
-  - Persistência de sessões e mensagens no SQLite.
-  - Conversor de schemas Zod para definições de ferramentas compatíveis com o provedor.
-  - Implementação do **primeiro adaptador oficial** (conforme Decisão D-01: Anthropic, OpenAI ou Google Gemini) com tratamento de erros, timeouts e retries.
-  - `AgentLoop` completo (envio ao modelo -> validação -> `Task Manager` -> `Security Layer` -> `Execution Engine` -> retorno do resultado real ao modelo -> repetição até resposta final ou `maxAgentSteps`).
-  - Comando CLI interativo de sessão com agente (`synapse chat` / `synapse run`).
-- **Critério de conclusão da Fase 3:** ciclo ponta a ponta validado com provedor mock em testes automatizados e teste real controlado com o primeiro provedor configurado, executando ferramentas locais e devolvendo resultados reais ao agente.
+### FASE 3 — Agent Gateway e Ciclo Agêntico *(Concluída Localmente — Aguardando Revisão)*
+- [x] Interface `IAgentProvider` e modelos normalizados (`AgentStep`, `AgentFunctionToolDefinition`, `AgentInteractionRequest`, `AgentInteractionResponse`).
+- [x] Persistência de sessões, etapas de protocolo e chamadas de ferramentas no SQLite (`agent_sessions`, `agent_steps`, `agent_tool_calls` via migration `002-agent-sessions`).
+- [x] `ToolSchemaConverter` convertendo schemas Zod v4 para JSON Schema compatível com o Gemini e mapeamento explícito reversível (`file.read` $\leftrightarrow$ `file__read`) com detecção de colisão.
+- [x] Implementação do **`GeminiProvider`** (`D-01`: SDK oficial `@google/genai`, **Interactions API `ai.interactions.create`** em modo stateless `store: false`, modelo padrão `gemini-3.8-flash` configurável) com classificação de erros, timeouts e retries com backoff.
+- [x] `ContextManager` com preservação integral de `thought` (incluindo `signature` opaca intocada por regex redaction), `function_call` e `function_result`, truncamento inteligente por ciclos completos e omissão estrita de `thought`/`signature` em logs e CLI.
+- [x] `ToolCallDispatcher` e `AgentLoop` completos (execução sequencial via `TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine`, deduplicação persistente, bloqueio de reexecução automática de chamadas `IN_PROGRESS`/`INDETERMINATE` e controle de tokens/iterações).
+- [x] Comandos CLI `synapse agent run` e `synapse agent sessions` + testes unitários, de integração e adversariais de segurança (com testes reais de API estritamente *opt-in* via `SYNAPSE_LIVE_GEMINI_TESTS=1`).
 
 ---
 
