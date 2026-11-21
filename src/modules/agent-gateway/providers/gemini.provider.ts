@@ -1,0 +1,306 @@
+import { GoogleGenAI, type Interactions } from "@google/genai";
+import { AgentProviderError } from "../../../core/errors.js";
+import { redactText } from "../../security/redactor.js";
+import type {
+  AgentProtocolStep,
+  IAgentProvider,
+  ProviderInteractionStatus,
+  ProviderToolCallRequest,
+  ProviderTurnRequest,
+  ProviderTurnResponse,
+  TextContentBlock,
+  TokenUsage,
+} from "../types.js";
+
+export interface GeminiInteractionsClient {
+  create(
+    params: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ): Promise<GeminiRawInteractionResponse>;
+}
+
+export interface GeminiRawInteractionResponse {
+  id: string;
+  status?: string;
+  output_text?: string;
+  steps?: unknown[];
+  outputs?: unknown[];
+  usage?: {
+    total_input_tokens?: number;
+    total_output_tokens?: number;
+    total_thought_tokens?: number;
+    total_tokens?: number;
+  };
+  errors?: Array<{ code?: number | string; message?: string }>;
+}
+
+export interface GeminiProviderOptions {
+  apiKey?: string;
+  client?: GeminiInteractionsClient;
+}
+
+function isRetryableStatusCode(code: unknown): boolean {
+  const num = typeof code === "number" ? code : Number(code);
+  return num === 408 || num === 429 || num === 500 || num === 502 || num === 503 || num === 504;
+}
+
+function classifyProviderError(error: unknown): { message: string; retryable: boolean } {
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const sanitized = redactText(rawMessage);
+
+  const statusMatch = /\b(400|401|403|404|408|429|500|502|503|504)\b/.exec(sanitized);
+  const statusFromProp =
+    typeof error === "object" && error !== null && "status" in error
+      ? (error as { status: unknown }).status
+      : undefined;
+
+  const retryable =
+    isRetryableStatusCode(statusFromProp) ||
+    (statusMatch !== null && isRetryableStatusCode(Number(statusMatch[1]))) ||
+    /rate limit|quota|timeout|timed out|econnreset|etimedout|unavailable/i.test(sanitized);
+
+  return { message: sanitized, retryable };
+}
+
+function normalizeStatus(
+  rawStatus: string | undefined,
+  hasToolCalls: boolean,
+): ProviderInteractionStatus {
+  if (hasToolCalls) {
+    return "requires_action";
+  }
+  switch (rawStatus) {
+    case "completed":
+    case "requires_action":
+    case "failed":
+    case "cancelled":
+    case "incomplete":
+    case "budget_exceeded":
+      return rawStatus;
+    default:
+      return "completed";
+  }
+}
+
+function extractTextBlocks(rawContent: unknown): TextContentBlock[] {
+  if (!Array.isArray(rawContent)) {
+    return [];
+  }
+  const blocks: TextContentBlock[] = [];
+  for (const item of rawContent) {
+    if (
+      typeof item === "object" &&
+      item !== null &&
+      (item as { type?: unknown }).type === "text" &&
+      typeof (item as { text?: unknown }).text === "string"
+    ) {
+      blocks.push({
+        type: "text",
+        text: (item as { text: string }).text,
+      });
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Google Gemini provider built on the official `@google/genai` Interactions API
+ * in stateless mode (`store: false`, no `previous_interaction_id`).
+ */
+export class GeminiProvider implements IAgentProvider {
+  public readonly id = "gemini";
+  public readonly displayName = "Google Gemini (Interactions API)";
+
+  private readonly apiKey?: string;
+  private readonly injectedClient?: GeminiInteractionsClient;
+  private sdkClient?: GeminiInteractionsClient;
+
+  constructor(options: GeminiProviderOptions = {}) {
+    this.apiKey = options.apiKey?.trim() || undefined;
+    this.injectedClient = options.client;
+  }
+
+  public isConfigured(): boolean {
+    return Boolean(this.injectedClient || this.apiKey);
+  }
+
+  private getInteractionsClient(): GeminiInteractionsClient {
+    if (this.injectedClient) {
+      return this.injectedClient;
+    }
+    if (!this.apiKey) {
+      throw new AgentProviderError(
+        "GEMINI_API_KEY is not configured. Define GEMINI_API_KEY in your local .env or environment.",
+        { details: { provider: this.id, retryable: false } },
+      );
+    }
+    if (!this.sdkClient) {
+      const genAi = new GoogleGenAI({ apiKey: this.apiKey });
+      this.sdkClient = genAi.interactions as unknown as GeminiInteractionsClient;
+    }
+    return this.sdkClient;
+  }
+
+  public async generateInteraction(request: ProviderTurnRequest): Promise<ProviderTurnResponse> {
+    const client = this.getInteractionsClient();
+
+    const params: Interactions.CreateModelInteractionParamsNonStreaming = {
+      model: request.model,
+      store: false,
+      stream: false,
+      system_instruction: request.systemInstruction,
+      input: request.steps as unknown as Interactions.InteractionsInput,
+      tools: request.tools.map((tool) => ({
+        type: "function" as const,
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      })),
+    };
+
+    let rawResponse: GeminiRawInteractionResponse;
+    try {
+      rawResponse = await client.create(params as unknown as Record<string, unknown>, {
+        signal: request.signal,
+      });
+    } catch (error) {
+      const { message, retryable } = classifyProviderError(error);
+      throw new AgentProviderError(`Gemini Interactions API request failed: ${message}`, {
+        details: { provider: this.id, model: request.model, retryable },
+        cause: error,
+      });
+    }
+
+    if (rawResponse.status === "failed" || (rawResponse.errors && rawResponse.errors.length > 0)) {
+      const errMsg =
+        rawResponse.errors?.map((e) => e.message ?? String(e.code ?? "error")).join("; ") ??
+        "Interaction returned status=failed";
+      throw new AgentProviderError(`Gemini interaction failed: ${redactText(errMsg)}`, {
+        details: { provider: this.id, model: request.model, retryable: false },
+      });
+    }
+
+    const rawSteps = Array.isArray(rawResponse.steps)
+      ? rawResponse.steps
+      : Array.isArray(rawResponse.outputs)
+        ? rawResponse.outputs
+        : [];
+
+    const outputSteps: AgentProtocolStep[] = [];
+    const toolCalls: ProviderToolCallRequest[] = [];
+    const collectedTexts: string[] = [];
+
+    for (const rawStep of rawSteps) {
+      if (typeof rawStep !== "object" || rawStep === null) {
+        continue;
+      }
+      const stepObj = rawStep as Record<string, unknown>;
+      const stepType = stepObj.type;
+
+      if (stepType === "thought") {
+        // Preserve thought step and opaque cryptographic signature verbatim (no regex redaction!)
+        outputSteps.push({
+          type: "thought",
+          ...(typeof stepObj.signature === "string" ? { signature: stepObj.signature } : {}),
+          ...(Array.isArray(stepObj.summary) ? { summary: stepObj.summary } : {}),
+        });
+        continue;
+      }
+
+      if (stepType === "function_call") {
+        const callId = typeof stepObj.id === "string" ? stepObj.id : "";
+        const apiFunctionName = typeof stepObj.name === "string" ? stepObj.name : "";
+        const rawArgs =
+          typeof stepObj.arguments === "object" &&
+          stepObj.arguments !== null &&
+          !Array.isArray(stepObj.arguments)
+            ? (stepObj.arguments as Record<string, unknown>)
+            : {};
+
+        if (!callId || !apiFunctionName) {
+          throw new AgentProviderError(
+            "Gemini returned a malformed function_call step missing id or name",
+            { details: { provider: this.id, retryable: false } },
+          );
+        }
+
+        outputSteps.push({
+          type: "function_call",
+          id: callId,
+          name: apiFunctionName,
+          arguments: rawArgs,
+        });
+
+        toolCalls.push({
+          callId,
+          apiFunctionName,
+          rawArguments: rawArgs,
+        });
+        continue;
+      }
+
+      if (stepType === "model_output") {
+        const textBlocks = extractTextBlocks(stepObj.content);
+        if (textBlocks.length > 0) {
+          outputSteps.push({
+            type: "model_output",
+            content: textBlocks,
+          });
+          for (const block of textBlocks) {
+            collectedTexts.push(block.text);
+          }
+        }
+        continue;
+      }
+
+      // Some response payloads emit direct text content block inside outputs
+      if (stepType === "text" && typeof stepObj.text === "string") {
+        const block: TextContentBlock = { type: "text", text: stepObj.text };
+        outputSteps.push({
+          type: "model_output",
+          content: [block],
+        });
+        collectedTexts.push(stepObj.text);
+      }
+    }
+
+    const outputText =
+      typeof rawResponse.output_text === "string" && rawResponse.output_text.length > 0
+        ? rawResponse.output_text
+        : collectedTexts.join("");
+
+    // If output_text was provided at top-level without an explicit model_output step, synthesize one for stateless replay
+    if (
+      outputText.length > 0 &&
+      !outputSteps.some((s) => s.type === "model_output") &&
+      toolCalls.length === 0
+    ) {
+      outputSteps.push({
+        type: "model_output",
+        content: [{ type: "text", text: outputText }],
+      });
+    }
+
+    const inputTokens = rawResponse.usage?.total_input_tokens ?? 0;
+    const outputTokens = rawResponse.usage?.total_output_tokens ?? 0;
+    const thoughtTokens = rawResponse.usage?.total_thought_tokens ?? 0;
+    const totalTokens =
+      rawResponse.usage?.total_tokens ?? inputTokens + outputTokens + thoughtTokens;
+
+    const usage: TokenUsage = {
+      inputTokens,
+      outputTokens,
+      thoughtTokens,
+      totalTokens,
+    };
+
+    return {
+      interactionId: rawResponse.id || "stateless-interaction",
+      status: normalizeStatus(rawResponse.status, toolCalls.length > 0),
+      outputText,
+      toolCalls,
+      outputSteps,
+      usage,
+    };
+  }
+}

@@ -1,0 +1,139 @@
+import { AgentProviderError } from "../../core/errors.js";
+import type { IAgentProvider, ProviderTurnRequest, ProviderTurnResponse } from "./types.js";
+
+export interface AgentGatewayOptions {
+  defaultProvider: IAgentProvider;
+  requestTimeoutMs: number;
+  maxRetries: number;
+  retryBaseDelayMs?: number;
+}
+
+function isRetryableError(error: unknown): boolean {
+  if (error instanceof AgentProviderError) {
+    return error.details?.retryable === true;
+  }
+  return false;
+}
+
+async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new AgentProviderError("Agent interaction aborted during retry backoff", {
+      details: { retryable: false },
+    });
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        new AgentProviderError("Agent interaction aborted during retry backoff", {
+          details: { retryable: false },
+        }),
+      );
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export class AgentGateway {
+  private readonly providers = new Map<string, IAgentProvider>();
+  private readonly defaultProviderId: string;
+  private readonly requestTimeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
+
+  constructor(options: AgentGatewayOptions) {
+    this.defaultProviderId = options.defaultProvider.id;
+    this.requestTimeoutMs = options.requestTimeoutMs;
+    this.maxRetries = options.maxRetries;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 300;
+    this.providers.set(options.defaultProvider.id, options.defaultProvider);
+  }
+
+  public registerProvider(provider: IAgentProvider): void {
+    this.providers.set(provider.id, provider);
+  }
+
+  public getProvider(providerId?: string): IAgentProvider {
+    const targetId = providerId ?? this.defaultProviderId;
+    const provider = this.providers.get(targetId);
+    if (!provider) {
+      throw new AgentProviderError(`Agent provider '${targetId}' is not registered`, {
+        details: { providerId: targetId, retryable: false },
+      });
+    }
+    return provider;
+  }
+
+  public async generateInteraction(
+    request: ProviderTurnRequest,
+    providerId?: string,
+  ): Promise<ProviderTurnResponse> {
+    const provider = this.getProvider(providerId);
+    let attempt = 0;
+
+    while (true) {
+      if (request.signal?.aborted) {
+        throw new AgentProviderError("Agent interaction cancelled by abort signal", {
+          details: { provider: provider.id, retryable: false },
+        });
+      }
+
+      const timeoutController = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        timeoutController.abort();
+      }, this.requestTimeoutMs);
+
+      const onExternalAbort = () => timeoutController.abort();
+      request.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+      try {
+        // Always enforce stateless mode (store: false)
+        const response = await provider.generateInteraction({
+          ...request,
+          store: false,
+          signal: timeoutController.signal,
+        });
+        return response;
+      } catch (error) {
+        const wrappedError = timedOut
+          ? new AgentProviderError(
+              `Agent interaction exceeded timeout of ${this.requestTimeoutMs}ms`,
+              {
+                details: { provider: provider.id, retryable: true },
+                cause: error,
+              },
+            )
+          : error;
+
+        if (
+          attempt < this.maxRetries &&
+          !request.signal?.aborted &&
+          isRetryableError(wrappedError)
+        ) {
+          attempt += 1;
+          const delayMs = this.retryBaseDelayMs * 2 ** (attempt - 1);
+          await sleepWithSignal(delayMs, request.signal);
+          continue;
+        }
+
+        if (wrappedError instanceof AgentProviderError) {
+          throw wrappedError;
+        }
+        const msg = wrappedError instanceof Error ? wrappedError.message : String(wrappedError);
+        throw new AgentProviderError(msg, {
+          details: { provider: provider.id, retryable: false },
+          cause: wrappedError,
+        });
+      } finally {
+        clearTimeout(timer);
+        request.signal?.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  }
+}

@@ -1,0 +1,237 @@
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import { AgentProviderError, ExecutionError } from "../../src/core/errors.js";
+import { AgentGateway } from "../../src/modules/agent-gateway/gateway.js";
+import {
+  type GeminiInteractionsClient,
+  GeminiProvider,
+} from "../../src/modules/agent-gateway/providers/gemini.provider.js";
+import { ToolSchemaConverter } from "../../src/modules/agent-gateway/schema-converter.js";
+import { NodeProcessRunner } from "../../src/modules/execution-engine/process-runner.js";
+import { createFileTools, FileManager } from "../../src/modules/file-manager/index.js";
+import { createGitTools, GitManager } from "../../src/modules/git-manager/index.js";
+import {
+  createShellExecTool,
+  PowerShellAdapter,
+  ShellManager,
+} from "../../src/modules/shell-manager/index.js";
+
+describe("ToolSchemaConverter — JSON Schema conversion & collision detection", () => {
+  it("converts all 21 SYNAPSE tools and maps names bidirectionally without unsupported keywords", () => {
+    const runner = new NodeProcessRunner();
+    const shellMgr = new ShellManager({
+      processRunner: runner,
+      defaultAdapter: new PowerShellAdapter({ processRunner: runner }),
+    });
+    const fileMgr = new FileManager({ workspaceDir: process.cwd() });
+    const gitMgr = new GitManager({ processRunner: runner, workspaceDir: process.cwd() });
+
+    const allTools = [
+      createShellExecTool(shellMgr),
+      ...createFileTools(fileMgr),
+      ...createGitTools(gitMgr),
+    ];
+
+    const converter = new ToolSchemaConverter(allTools);
+    const decls = converter.getDeclarations();
+
+    expect(decls).toHaveLength(21);
+    expect(converter.resolveApiFunctionName("file.read")).toBe("file__read");
+    expect(converter.resolveInternalToolName("file__read")).toBe("file.read");
+
+    for (const decl of decls) {
+      const serialized = JSON.stringify(decl.parameters);
+      expect(serialized).not.toContain('"$schema"');
+      expect(serialized).not.toContain('"additionalProperties"');
+      expect(serialized).not.toContain('"minLength"');
+      expect(serialized).not.toContain('"maxLength"');
+    }
+  });
+
+  it("throws ExecutionError when two internal tools collide on the same API function name", () => {
+    const schema = z.object({ a: z.string() });
+    const dummyExecute = async () => ({
+      status: "completed" as const,
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      durationMs: 1,
+    });
+
+    expect(
+      () =>
+        new ToolSchemaConverter([
+          {
+            name: "file.read",
+            description: "first",
+            category: "file",
+            defaultPermission: "AUTO",
+            inputSchema: schema,
+            execute: dummyExecute,
+          },
+          {
+            name: "file__read",
+            description: "colliding second",
+            category: "file",
+            defaultPermission: "AUTO",
+            inputSchema: schema,
+            execute: dummyExecute,
+          },
+        ]),
+    ).toThrow(ExecutionError);
+  });
+});
+
+describe("GeminiProvider — Interactions API stateless contract", () => {
+  it("sends store: false without previous_interaction_id and preserves thought signatures and multiple function calls verbatim", async () => {
+    const capturedCalls: Record<string, unknown>[] = [];
+    const opaqueSignature = "sig_Bearer_1234567890_sk-ant-1234567890abcdef==";
+
+    const mockClient: GeminiInteractionsClient = {
+      async create(params) {
+        capturedCalls.push(params);
+        return {
+          id: "inter-123",
+          status: "requires_action",
+          steps: [
+            {
+              type: "thought",
+              signature: opaqueSignature,
+              summary: [{ type: "text", text: "Internal reasoning" }],
+            },
+            {
+              type: "function_call",
+              id: "call-1",
+              name: "file__list",
+              arguments: { path: "." },
+            },
+            {
+              type: "function_call",
+              id: "call-2",
+              name: "git__status",
+              arguments: {},
+            },
+          ],
+          usage: {
+            total_input_tokens: 120,
+            total_output_tokens: 45,
+            total_thought_tokens: 35,
+            total_tokens: 200,
+          },
+        };
+      },
+    };
+
+    const provider = new GeminiProvider({ client: mockClient });
+    expect(provider.isConfigured()).toBe(true);
+
+    const response = await provider.generateInteraction({
+      model: "gemini-3.8-flash",
+      store: false,
+      systemInstruction: "You are SYNAPSE",
+      steps: [
+        {
+          type: "user_input",
+          content: [{ type: "text", text: "Check files and git status" }],
+        },
+      ],
+      tools: [],
+    });
+
+    expect(capturedCalls).toHaveLength(1);
+    expect(capturedCalls[0]?.model).toBe("gemini-3.8-flash");
+    expect(capturedCalls[0]?.store).toBe(false);
+    expect(capturedCalls[0]).not.toHaveProperty("previous_interaction_id");
+
+    expect(response.status).toBe("requires_action");
+    expect(response.toolCalls).toEqual([
+      { callId: "call-1", apiFunctionName: "file__list", rawArguments: { path: "." } },
+      { callId: "call-2", apiFunctionName: "git__status", rawArguments: {} },
+    ]);
+
+    // Opaque cryptographic signature inside thought step must be preserved byte-for-byte
+    expect(response.outputSteps[0]).toEqual({
+      type: "thought",
+      signature: opaqueSignature,
+      summary: [{ type: "text", text: "Internal reasoning" }],
+    });
+
+    expect(response.usage).toEqual({
+      inputTokens: 120,
+      outputTokens: 45,
+      thoughtTokens: 35,
+      totalTokens: 200,
+    });
+  });
+
+  it("redacts secrets from SDK exception messages before throwing AgentProviderError", async () => {
+    const failingClient: GeminiInteractionsClient = {
+      async create() {
+        throw new Error("HTTP 401 Unauthorized for key AIzaSySecretKeyValue123456789012345");
+      },
+    };
+
+    const provider = new GeminiProvider({ client: failingClient });
+
+    try {
+      await provider.generateInteraction({
+        model: "gemini-3.8-flash",
+        store: false,
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      });
+      throw new Error("Expected generateInteraction to throw");
+    } catch (error) {
+      expect(error).toBeInstanceOf(AgentProviderError);
+      expect((error as Error).message).not.toContain("AIzaSySecretKeyValue123456789012345");
+      expect((error as Error).message).toContain("[REDACTED]");
+    }
+  });
+});
+
+describe("AgentGateway — Retries and Timeouts", () => {
+  it("retries transient 429 rate-limit failures and succeeds on retry", async () => {
+    let attempts = 0;
+    const client: GeminiInteractionsClient = {
+      async create() {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("HTTP 429 Too Many Requests: rate limit exceeded");
+        }
+        return {
+          id: "inter-retry-ok",
+          status: "completed",
+          output_text: "Success after retry",
+          steps: [
+            {
+              type: "model_output",
+              content: [{ type: "text", text: "Success after retry" }],
+            },
+          ],
+          usage: { total_input_tokens: 10, total_output_tokens: 5, total_tokens: 15 },
+        };
+      },
+    };
+
+    const gateway = new AgentGateway({
+      defaultProvider: new GeminiProvider({ client }),
+      requestTimeoutMs: 5_000,
+      maxRetries: 2,
+      retryBaseDelayMs: 10,
+    });
+
+    const res = await gateway.generateInteraction({
+      model: "gemini-3.8-flash",
+      store: false,
+      systemInstruction: "sys",
+      steps: [],
+      tools: [],
+    });
+
+    expect(attempts).toBe(2);
+    expect(res.outputText).toBe("Success after retry");
+  });
+});
