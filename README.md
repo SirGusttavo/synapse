@@ -52,7 +52,8 @@ Ao configurar a credencial `GEMINI_API_KEY` no arquivo `.env` local, observe a d
 
 > **Controle de custos no SYNAPSE:** Como o SYNAPSE opera em modo stateless (`store: false`) para manter soberania local sobre o histórico no SQLite, as etapas ativas da conversa são reenviadas a cada turno. Para proteger o operador contra custos inesperados:
 > - O `ContextManager` aplica truncamento inteligente por orçamento de caracteres (`maxContextChars`), descartando ciclos antigos completos sem quebrar pares `thought` + `function_call` + `function_result`;
-> - O `AgentLoop` impõe limites rígidos por sessão (`maxIterations`, `maxToolCalls`, `maxSessionTokens`, `maxToolResultChars`);
+> - O `AgentLoop` impõe limites por sessão (`maxIterations`, `maxToolCalls`, `maxSessionTokens`, `maxToolResultChars`). Nota técnica: `maxSessionTokens` opera como um *circuit-breaker* operacional (combinando estimativa pré-requisição conservadora de tokens de entrada $\lceil \text{chars}/4 \rceil$ e contabilização pós-turno reportada pela API), e não como teto financeiro absoluto sobre os tokens de saída/raciocínio gerados pelo modelo remoto na última requisição;
+> - O `GeminiProvider` desativa o loop interno de retries do SDK (`retries: { strategy: "none" }`) e o `AgentGateway` não repete automaticamente requisições abortadas por timeout local (`retryOnTimeout: false`), evitando multiplicação silenciosa de cobranças;
 > - A suíte padrão `npm test` **nunca executa chamadas reais pagas automaticamente** (testes reais na API exigem opt-in explícito via `SYNAPSE_LIVE_GEMINI_TESTS=1`).
 
 ---

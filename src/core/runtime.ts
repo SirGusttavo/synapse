@@ -323,6 +323,10 @@ export class SynapseRuntime {
     return this.sessionRepository.findSessionById(sessionId);
   }
 
+  public deleteAgentSession(sessionId: string): boolean {
+    return this.sessionRepository.deleteSession(sessionId);
+  }
+
   public async getSystemStatus(): Promise<SystemStatusReport> {
     const shell = await this.shellManager.detectDefault();
     const recentTasks = this.taskManager.listRecentTasks(100);

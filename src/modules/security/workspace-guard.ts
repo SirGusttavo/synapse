@@ -12,6 +12,7 @@ const SENSITIVE_BASENAME_PATTERNS: readonly RegExp[] = [
   /^id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/i,
   /^\.npmrc$/i,
   /^\.netrc$/i,
+  /^synapse\.db(?:-wal|-shm|-journal)?$/i,
 ];
 
 const SENSITIVE_PATH_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".azure"]);

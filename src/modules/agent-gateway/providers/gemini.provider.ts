@@ -15,7 +15,7 @@ import type {
 export interface GeminiInteractionsClient {
   create(
     params: Record<string, unknown>,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; retries?: { strategy: "none" } },
   ): Promise<GeminiRawInteractionResponse>;
 }
 
@@ -57,7 +57,7 @@ function classifyProviderError(error: unknown): { message: string; retryable: bo
   const retryable =
     isRetryableStatusCode(statusFromProp) ||
     (statusMatch !== null && isRetryableStatusCode(Number(statusMatch[1]))) ||
-    /rate limit|quota|timeout|timed out|econnreset|etimedout|unavailable/i.test(sanitized);
+    /rate limit|quota|econnreset|econnrefused|unavailable/i.test(sanitized);
 
   return { message: sanitized, retryable };
 }
@@ -160,14 +160,22 @@ export class GeminiProvider implements IAgentProvider {
 
     let rawResponse: GeminiRawInteractionResponse;
     try {
+      // Disable @google/genai's internal 4-retry loop so AgentGateway is the sole retry controller
       rawResponse = await client.create(params as unknown as Record<string, unknown>, {
         signal: request.signal,
+        retries: { strategy: "none" },
       });
     } catch (error) {
       const { message, retryable } = classifyProviderError(error);
       throw new AgentProviderError(`Gemini Interactions API request failed: ${message}`, {
         details: { provider: this.id, model: request.model, retryable },
         cause: error,
+      });
+    }
+
+    if (!rawResponse || typeof rawResponse !== "object") {
+      throw new AgentProviderError("Gemini returned a null or non-object interaction response", {
+        details: { provider: this.id, model: request.model, retryable: false },
       });
     }
 
@@ -180,6 +188,25 @@ export class GeminiProvider implements IAgentProvider {
       });
     }
 
+    if (
+      rawResponse.status === "cancelled" ||
+      rawResponse.status === "incomplete" ||
+      rawResponse.status === "budget_exceeded" ||
+      rawResponse.status === "requires_continuation"
+    ) {
+      throw new AgentProviderError(
+        `Gemini interaction did not complete normally (status=${rawResponse.status})`,
+        {
+          details: {
+            provider: this.id,
+            model: request.model,
+            status: rawResponse.status,
+            retryable: false,
+          },
+        },
+      );
+    }
+
     const rawSteps = Array.isArray(rawResponse.steps)
       ? rawResponse.steps
       : Array.isArray(rawResponse.outputs)
@@ -188,6 +215,7 @@ export class GeminiProvider implements IAgentProvider {
 
     const outputSteps: AgentProtocolStep[] = [];
     const toolCalls: ProviderToolCallRequest[] = [];
+    const seenCallIdsInTurn = new Set<string>();
     const collectedTexts: string[] = [];
 
     for (const rawStep of rawSteps) {
@@ -208,14 +236,8 @@ export class GeminiProvider implements IAgentProvider {
       }
 
       if (stepType === "function_call") {
-        const callId = typeof stepObj.id === "string" ? stepObj.id : "";
-        const apiFunctionName = typeof stepObj.name === "string" ? stepObj.name : "";
-        const rawArgs =
-          typeof stepObj.arguments === "object" &&
-          stepObj.arguments !== null &&
-          !Array.isArray(stepObj.arguments)
-            ? (stepObj.arguments as Record<string, unknown>)
-            : {};
+        const callId = typeof stepObj.id === "string" ? stepObj.id.trim() : "";
+        const apiFunctionName = typeof stepObj.name === "string" ? stepObj.name.trim() : "";
 
         if (!callId || !apiFunctionName) {
           throw new AgentProviderError(
@@ -223,6 +245,28 @@ export class GeminiProvider implements IAgentProvider {
             { details: { provider: this.id, retryable: false } },
           );
         }
+
+        if (seenCallIdsInTurn.has(callId)) {
+          throw new AgentProviderError(
+            `Gemini returned duplicate function_call id '${redactText(callId)}' within the same interaction`,
+            { details: { provider: this.id, callId: redactText(callId), retryable: false } },
+          );
+        }
+
+        if (
+          stepObj.arguments === undefined ||
+          stepObj.arguments === null ||
+          typeof stepObj.arguments !== "object" ||
+          Array.isArray(stepObj.arguments)
+        ) {
+          throw new AgentProviderError(
+            `Gemini returned a malformed function_call step '${redactText(apiFunctionName)}' with non-object arguments`,
+            { details: { provider: this.id, callId: redactText(callId), retryable: false } },
+          );
+        }
+
+        const rawArgs = stepObj.arguments as Record<string, unknown>;
+        seenCallIdsInTurn.add(callId);
 
         outputSteps.push({
           type: "function_call",
@@ -240,6 +284,20 @@ export class GeminiProvider implements IAgentProvider {
       }
 
       if (stepType === "model_output") {
+        if (typeof stepObj.error === "object" && stepObj.error !== null) {
+          const errObj = stepObj.error as { code?: unknown; message?: unknown };
+          const msg =
+            typeof errObj.message === "string"
+              ? errObj.message
+              : `code=${String(errObj.code ?? "unknown")}`;
+          throw new AgentProviderError(
+            `Gemini model_output step reported error: ${redactText(msg)}`,
+            {
+              details: { provider: this.id, model: request.model, retryable: false },
+            },
+          );
+        }
+
         const textBlocks = extractTextBlocks(stepObj.content);
         if (textBlocks.length > 0) {
           outputSteps.push({
@@ -279,6 +337,20 @@ export class GeminiProvider implements IAgentProvider {
         type: "model_output",
         content: [{ type: "text", text: outputText }],
       });
+    }
+
+    if (rawResponse.status === "requires_action" && toolCalls.length === 0) {
+      throw new AgentProviderError(
+        "Gemini interaction returned status=requires_action without any function_call steps",
+        { details: { provider: this.id, model: request.model, retryable: false } },
+      );
+    }
+
+    if (toolCalls.length === 0 && outputSteps.length === 0 && outputText.length === 0) {
+      throw new AgentProviderError(
+        "Gemini returned an empty interaction response with no output steps, text or tool calls",
+        { details: { provider: this.id, model: request.model, retryable: false } },
+      );
     }
 
     const inputTokens = rawResponse.usage?.total_input_tokens ?? 0;

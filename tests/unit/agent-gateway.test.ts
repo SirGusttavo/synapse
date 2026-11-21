@@ -17,7 +17,7 @@ import {
 } from "../../src/modules/shell-manager/index.js";
 
 describe("ToolSchemaConverter — JSON Schema conversion & collision detection", () => {
-  it("converts all 21 SYNAPSE tools and maps names bidirectionally without unsupported keywords", () => {
+  it("converts all 21 SYNAPSE tools in input mode without forcing .default() fields as required or emitting unsupported keywords", () => {
     const runner = new NodeProcessRunner();
     const shellMgr = new ShellManager({
       processRunner: runner,
@@ -39,12 +39,20 @@ describe("ToolSchemaConverter — JSON Schema conversion & collision detection",
     expect(converter.resolveApiFunctionName("file.read")).toBe("file__read");
     expect(converter.resolveInternalToolName("file__read")).toBe("file.read");
 
+    const fileListDecl = decls.find((d) => d.name === "file__list");
+    expect(fileListDecl?.parameters.required).toBeUndefined();
+
+    const fileReadDecl = decls.find((d) => d.name === "file__read");
+    expect(fileReadDecl?.parameters.required).toEqual(["path"]);
+
     for (const decl of decls) {
       const serialized = JSON.stringify(decl.parameters);
       expect(serialized).not.toContain('"$schema"');
       expect(serialized).not.toContain('"additionalProperties"');
+      expect(serialized).not.toContain('"default"');
       expect(serialized).not.toContain('"minLength"');
       expect(serialized).not.toContain('"maxLength"');
+      expect(serialized).not.toContain(String(Number.MAX_SAFE_INTEGER));
     }
   });
 
@@ -84,14 +92,16 @@ describe("ToolSchemaConverter — JSON Schema conversion & collision detection",
   });
 });
 
-describe("GeminiProvider — Interactions API stateless contract", () => {
-  it("sends store: false without previous_interaction_id and preserves thought signatures and multiple function calls verbatim", async () => {
+describe("GeminiProvider — Interactions API stateless contract & malformed response defense", () => {
+  it("sends store: false with SDK retries disabled and preserves thought signatures and multiple function calls verbatim", async () => {
     const capturedCalls: Record<string, unknown>[] = [];
+    const capturedOptions: Array<Record<string, unknown> | undefined> = [];
     const opaqueSignature = "sig_Bearer_1234567890_sk-ant-1234567890abcdef==";
 
     const mockClient: GeminiInteractionsClient = {
-      async create(params) {
+      async create(params, options) {
         capturedCalls.push(params);
+        capturedOptions.push(options as Record<string, unknown> | undefined);
         return {
           id: "inter-123",
           status: "requires_action",
@@ -144,6 +154,7 @@ describe("GeminiProvider — Interactions API stateless contract", () => {
     expect(capturedCalls[0]?.model).toBe("gemini-3.8-flash");
     expect(capturedCalls[0]?.store).toBe(false);
     expect(capturedCalls[0]).not.toHaveProperty("previous_interaction_id");
+    expect(capturedOptions[0]?.retries).toEqual({ strategy: "none" });
 
     expect(response.status).toBe("requires_action");
     expect(response.toolCalls).toEqual([
@@ -164,6 +175,115 @@ describe("GeminiProvider — Interactions API stateless contract", () => {
       thoughtTokens: 35,
       totalTokens: 200,
     });
+  });
+
+  it("rejects incomplete, cancelled, budget_exceeded, empty and malformed function_call responses", async () => {
+    const baseReq = {
+      model: "gemini-3.8-flash",
+      store: false as const,
+      systemInstruction: "sys",
+      steps: [],
+      tools: [],
+    };
+
+    // 1. status = incomplete
+    const incompleteProvider = new GeminiProvider({
+      client: {
+        async create() {
+          return { id: "i-1", status: "incomplete", output_text: "partial" };
+        },
+      },
+    });
+    await expect(incompleteProvider.generateInteraction(baseReq)).rejects.toThrow(
+      /did not complete normally \(status=incomplete\)/,
+    );
+
+    // 2. status = requires_action without any function_call steps
+    const emptyActionProvider = new GeminiProvider({
+      client: {
+        async create() {
+          return { id: "i-2", status: "requires_action", steps: [] };
+        },
+      },
+    });
+    await expect(emptyActionProvider.generateInteraction(baseReq)).rejects.toThrow(
+      /status=requires_action without any function_call steps/,
+    );
+
+    // 3. Duplicate call_id in the same turn
+    const dupCallIdProvider = new GeminiProvider({
+      client: {
+        async create() {
+          return {
+            id: "i-3",
+            status: "requires_action",
+            steps: [
+              { type: "function_call", id: "dup-1", name: "file__list", arguments: {} },
+              { type: "function_call", id: "dup-1", name: "git__status", arguments: {} },
+            ],
+          };
+        },
+      },
+    });
+    await expect(dupCallIdProvider.generateInteraction(baseReq)).rejects.toThrow(
+      /duplicate function_call id 'dup-1'/,
+    );
+
+    // 4. Non-object arguments in function_call (e.g. array or null)
+    const badArgsProvider = new GeminiProvider({
+      client: {
+        async create() {
+          return {
+            id: "i-4",
+            status: "requires_action",
+            steps: [
+              {
+                type: "function_call",
+                id: "call-arr",
+                name: "file__list",
+                arguments: ["not-an-object"] as unknown as Record<string, unknown>,
+              },
+            ],
+          };
+        },
+      },
+    });
+    await expect(badArgsProvider.generateInteraction(baseReq)).rejects.toThrow(
+      /non-object arguments/,
+    );
+
+    // 5. model_output step with embedded error status
+    const stepErrProvider = new GeminiProvider({
+      client: {
+        async create() {
+          return {
+            id: "i-5",
+            status: "completed",
+            steps: [
+              {
+                type: "model_output",
+                error: { code: 400, message: "Blocked by safety filter" },
+              },
+            ],
+          };
+        },
+      },
+    });
+    await expect(stepErrProvider.generateInteraction(baseReq)).rejects.toThrow(
+      /model_output step reported error: Blocked by safety filter/,
+    );
+
+    // 6. Completely empty response
+    const emptyProvider = new GeminiProvider({
+      client: {
+        async create() {
+          return { id: "i-6", status: "completed", steps: [] };
+        },
+      },
+    });
+    await expect(emptyProvider.generateInteraction(baseReq)).rejects.toThrow(
+      /empty interaction response/,
+    );
   });
 
   it("redacts secrets from SDK exception messages before throwing AgentProviderError", async () => {
@@ -192,7 +312,7 @@ describe("GeminiProvider — Interactions API stateless contract", () => {
   });
 });
 
-describe("AgentGateway — Retries and Timeouts", () => {
+describe("AgentGateway — Retries, Timeouts and Cost Protection", () => {
   it("retries transient 429 rate-limit failures and succeeds on retry", async () => {
     let attempts = 0;
     const client: GeminiInteractionsClient = {
@@ -233,5 +353,42 @@ describe("AgentGateway — Retries and Timeouts", () => {
 
     expect(attempts).toBe(2);
     expect(res.outputText).toBe("Success after retry");
+  });
+
+  it("does NOT automatically retry on local requestTimeoutMs by default to prevent duplicate token charges", async () => {
+    let attempts = 0;
+    const slowClient: GeminiInteractionsClient = {
+      async create(_params, options) {
+        attempts += 1;
+        await new Promise<void>((_resolve, reject) => {
+          options?.signal?.addEventListener(
+            "abort",
+            () => reject(new Error("Request aborted by timeout")),
+            { once: true },
+          );
+        });
+        return { id: "never", status: "completed", output_text: "never" };
+      },
+    };
+
+    const gateway = new AgentGateway({
+      defaultProvider: new GeminiProvider({ client: slowClient }),
+      requestTimeoutMs: 40,
+      maxRetries: 3,
+      retryBaseDelayMs: 10,
+    });
+
+    await expect(
+      gateway.generateInteraction({
+        model: "gemini-3.8-flash",
+        store: false,
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toThrow(/exceeded timeout of 40ms/);
+
+    // Must only attempt ONCE (no automatic retry on client timeout)
+    expect(attempts).toBe(1);
   });
 });

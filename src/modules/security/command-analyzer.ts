@@ -37,9 +37,9 @@ const DENIED_RULES: ReadonlyArray<{ risk: string; reason: string; pattern: RegEx
   {
     risk: "credential_access",
     reason:
-      "Direct access to credentials, secrets or sensitive environment variables is blocked by default",
+      "Direct access to credentials, secrets, internal state database or sensitive environment variables is blocked by default",
     pattern:
-      /(?:Get-ChildItem|Get-Item|Get-Content|gci|gi|gc|cat|type|ls|dir)\s+env:|\[(?:System\.)?Environment\]::GetEnvironmentVariable(?:s)?\b|(?:\$env:(?:[A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Za-z0-9_]*))|\bcmdkey\s+\/list\b|(?:^|[\s"'\\/])(?:\.env(?!\.example|\.sample|\.template)|id_rsa|id_ed25519)(?:$|[\s"'])/i,
+      /(?:Get-ChildItem|Get-Item|Get-Content|gci|gi|gc|cat|type|ls|dir)\s+env:|\[(?:System\.)?Environment\]::GetEnvironmentVariable(?:s)?\b|(?:\$env:(?:[A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Za-z0-9_]*))|\bcmdkey\s+\/list\b|(?:^|[\s"'\\/])(?:\.env(?!\.example|\.sample|\.template)|id_rsa|id_ed25519|synapse\.db(?:-wal|-shm|-journal)?)(?:$|[\s"'])/i,
   },
 ];
 

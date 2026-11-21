@@ -6,6 +6,7 @@ export interface AgentGatewayOptions {
   requestTimeoutMs: number;
   maxRetries: number;
   retryBaseDelayMs?: number;
+  retryOnTimeout?: boolean;
 }
 
 function isRetryableError(error: unknown): boolean {
@@ -44,12 +45,14 @@ export class AgentGateway {
   private readonly requestTimeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
+  private readonly retryOnTimeout: boolean;
 
   constructor(options: AgentGatewayOptions) {
     this.defaultProviderId = options.defaultProvider.id;
     this.requestTimeoutMs = options.requestTimeoutMs;
     this.maxRetries = options.maxRetries;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 300;
+    this.retryOnTimeout = options.retryOnTimeout ?? false;
     this.providers.set(options.defaultProvider.id, options.defaultProvider);
   }
 
@@ -105,7 +108,11 @@ export class AgentGateway {
           ? new AgentProviderError(
               `Agent interaction exceeded timeout of ${this.requestTimeoutMs}ms`,
               {
-                details: { provider: provider.id, retryable: true },
+                details: {
+                  provider: provider.id,
+                  timedOut: true,
+                  retryable: this.retryOnTimeout,
+                },
                 cause: error,
               },
             )

@@ -14,16 +14,38 @@ export class SynapseDatabase {
 
     try {
       if (dbPath !== ":memory:") {
-        fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+        const dir = path.dirname(dbPath);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        try {
+          fs.chmodSync(dir, 0o700);
+        } catch {
+          // Best-effort on platforms with ACL inheritance
+        }
       }
       this.db = new DatabaseSync(dbPath);
       this.configurePragmas();
       this.runMigrations(migrations);
+      this.restrictDatabaseFilePermissions();
     } catch (error) {
       throw new StorageError(`Failed to initialize SQLite database at ${dbPath}`, {
         details: { dbPath },
         cause: error,
       });
+    }
+  }
+
+  private restrictDatabaseFilePermissions(): void {
+    if (this.dbPath === ":memory:") {
+      return;
+    }
+    for (const candidate of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
+      try {
+        if (fs.existsSync(candidate)) {
+          fs.chmodSync(candidate, 0o600);
+        }
+      } catch {
+        // Best-effort on platforms where POSIX mode bits are mapped via NTFS ACLs
+      }
     }
   }
 

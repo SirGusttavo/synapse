@@ -63,9 +63,11 @@ export interface ISessionRepository {
   updateSession(session: AgentSessionRecord): void;
   findSessionById(id: string): AgentSessionRecord | null;
   listRecentSessions(limit?: number): AgentSessionRecord[];
+  deleteSession(id: string): boolean;
   appendSteps(steps: readonly AgentStepRecord[]): void;
   listSessionSteps(sessionId: string): AgentStepRecord[];
   findToolCall(sessionId: string, callId: string): AgentToolCallRecord | null;
+  listSessionToolCalls(sessionId: string): AgentToolCallRecord[];
   createToolCall(record: AgentToolCallRecord): void;
   updateToolCall(record: AgentToolCallRecord): void;
   markInProgressToolCallsIndeterminate(sessionId: string): number;
@@ -204,6 +206,7 @@ export class SqliteSessionRepository implements ISessionRepository {
       this.db
         .prepare(
           `UPDATE agent_sessions SET
+            provider = ?,
             model = ?,
             status = ?,
             total_input_tokens = ?,
@@ -216,6 +219,7 @@ export class SqliteSessionRepository implements ISessionRepository {
           WHERE id = ?`,
         )
         .run(
+          session.provider,
           session.model,
           session.status,
           session.totalInputTokens,
@@ -257,6 +261,18 @@ export class SqliteSessionRepository implements ISessionRepository {
       return rows.map(mapRowToSession);
     } catch (error) {
       throw new StorageError("Failed to list agent sessions", { cause: error });
+    }
+  }
+
+  public deleteSession(id: string): boolean {
+    try {
+      const res = this.db.prepare("DELETE FROM agent_sessions WHERE id = ?").run(id);
+      return Number(res.changes) > 0;
+    } catch (error) {
+      throw new StorageError(`Failed to delete agent session ${id}`, {
+        details: { sessionId: id },
+        cause: error,
+      });
     }
   }
 
@@ -315,6 +331,20 @@ export class SqliteSessionRepository implements ISessionRepository {
     } catch (error) {
       throw new StorageError(`Failed to query tool call ${callId} in session ${sessionId}`, {
         details: { sessionId, callId },
+        cause: error,
+      });
+    }
+  }
+
+  public listSessionToolCalls(sessionId: string): AgentToolCallRecord[] {
+    try {
+      const rows = this.db
+        .prepare("SELECT * FROM agent_tool_calls WHERE session_id = ? ORDER BY created_at ASC")
+        .all(sessionId) as unknown as ToolCallRow[];
+      return rows.map(mapRowToToolCall);
+    } catch (error) {
+      throw new StorageError(`Failed to list tool calls for session ${sessionId}`, {
+        details: { sessionId },
         cause: error,
       });
     }

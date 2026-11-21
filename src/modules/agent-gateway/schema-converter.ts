@@ -9,6 +9,7 @@ import type { ProviderToolDeclaration } from "./types.js";
 const UNSUPPORTED_SCHEMA_KEYS = new Set([
   "$schema",
   "additionalProperties",
+  "default",
   "minLength",
   "maxLength",
   "minProperties",
@@ -32,6 +33,13 @@ function sanitizeJsonSchemaNode(node: unknown): unknown {
 
   for (const [key, value] of Object.entries(record)) {
     if (UNSUPPORTED_SCHEMA_KEYS.has(key)) {
+      continue;
+    }
+    // Strip synthetic Number.MAX_SAFE_INTEGER bounds emitted by Zod v4 .int()
+    if (
+      (key === "maximum" && value === Number.MAX_SAFE_INTEGER) ||
+      (key === "minimum" && value === -Number.MAX_SAFE_INTEGER)
+    ) {
       continue;
     }
     cleaned[key] = sanitizeJsonSchemaNode(value);
@@ -78,7 +86,7 @@ export class ToolSchemaConverter {
         );
       }
 
-      const rawSchema = z.toJSONSchema(tool.inputSchema);
+      const rawSchema = z.toJSONSchema(tool.inputSchema, { io: "input" });
       const parameters = sanitizeJsonSchemaNode(rawSchema) as Record<string, unknown>;
 
       this.apiToInternal.set(apiName, tool.name);
