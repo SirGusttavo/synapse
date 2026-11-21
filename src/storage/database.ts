@@ -1,8 +1,92 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { StorageError } from "../core/errors.js";
 import { ALL_MIGRATIONS, type Migration } from "./migrations/001-initial.js";
+
+/**
+ * Windows Well-Known SIDs (locale-independent across pt-BR, en-US, etc.):
+ * - S-1-5-18: NT AUTHORITY\SYSTEM (Local System)
+ * - S-1-5-32-544: BUILTIN\Administrators (Administradores)
+ */
+const WIN_SYSTEM_SID = "*S-1-5-18";
+const WIN_ADMINS_SID = "*S-1-5-32-544";
+
+/**
+ * Enforces owner-only directory permissions:
+ * - On Windows (`win32`): strips inherited parent ACEs (`/inheritance:r`) and grants
+ *   inheritable Full Control `(OI)(CI)F` exclusively to the current user account,
+ *   `NT AUTHORITY\SYSTEM` (`*S-1-5-18`) and `BUILTIN\Administrators` (`*S-1-5-32-544`)
+ *   via `icacls.exe` (`shell: false`). All SQLite files (`synapse.db`, `-wal`, `-shm`, `-journal`)
+ *   created inside this directory automatically inherit this restricted DACL.
+ * - On POSIX (`linux`/`darwin`): applies `chmod 0o700`.
+ */
+export function enforceRestrictiveDirectoryPermissions(dirPath: string): void {
+  const resolved = path.resolve(dirPath);
+  if (process.platform === "win32") {
+    const username = os.userInfo().username;
+    execFileSync(
+      "icacls.exe",
+      [
+        resolved,
+        "/inheritance:r",
+        "/grant:r",
+        `${username}:(OI)(CI)F`,
+        `${WIN_SYSTEM_SID}:(OI)(CI)F`,
+        `${WIN_ADMINS_SID}:(OI)(CI)F`,
+      ],
+      { stdio: "ignore", windowsHide: true },
+    );
+    return;
+  }
+
+  fs.chmodSync(resolved, 0o700);
+}
+
+/**
+ * Enforces owner-only file permissions:
+ * - On Windows (`win32`): strips inherited ACEs (`/inheritance:r`) and grants Full Control `:F`
+ *   exclusively to the current user account, `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators`.
+ * - On POSIX (`linux`/`darwin`): applies `chmod 0o600`.
+ */
+export function enforceRestrictiveFilePermissions(filePath: string): void {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) {
+    return;
+  }
+
+  if (process.platform === "win32") {
+    const username = os.userInfo().username;
+    execFileSync(
+      "icacls.exe",
+      [
+        resolved,
+        "/inheritance:r",
+        "/grant:r",
+        `${username}:F`,
+        `${WIN_SYSTEM_SID}:F`,
+        `${WIN_ADMINS_SID}:F`,
+      ],
+      { stdio: "ignore", windowsHide: true },
+    );
+    return;
+  }
+
+  fs.chmodSync(resolved, 0o600);
+}
+
+function resetWindowsFileToInheritedAcl(filePath: string): void {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) {
+    return;
+  }
+  execFileSync("icacls.exe", [resolved, "/reset"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+}
 
 export class SynapseDatabase {
   public readonly db: DatabaseSync;
@@ -13,19 +97,26 @@ export class SynapseDatabase {
     this.dbPath = dbPath;
 
     try {
+      let isDedicatedStateDir = false;
+      let dbExistedBefore = false;
+
       if (dbPath !== ":memory:") {
-        const dir = path.dirname(dbPath);
+        const resolvedDbPath = path.resolve(dbPath);
+        const dir = path.dirname(resolvedDbPath);
+        const dirExistedBefore = fs.existsSync(dir);
+        dbExistedBefore = fs.existsSync(resolvedDbPath);
+        isDedicatedStateDir = !dirExistedBefore || path.basename(dir).toLowerCase() === ".synapse";
+
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        try {
-          fs.chmodSync(dir, 0o700);
-        } catch {
-          // Best-effort on platforms with ACL inheritance
+        if (isDedicatedStateDir) {
+          enforceRestrictiveDirectoryPermissions(dir);
         }
       }
+
       this.db = new DatabaseSync(dbPath);
       this.configurePragmas();
       this.runMigrations(migrations);
-      this.restrictDatabaseFilePermissions();
+      this.restrictDatabaseFilePermissions(isDedicatedStateDir, dbExistedBefore);
     } catch (error) {
       throw new StorageError(`Failed to initialize SQLite database at ${dbPath}`, {
         details: { dbPath },
@@ -34,17 +125,35 @@ export class SynapseDatabase {
     }
   }
 
-  private restrictDatabaseFilePermissions(): void {
+  private restrictDatabaseFilePermissions(
+    isDedicatedStateDir: boolean,
+    dbExistedBefore: boolean,
+  ): void {
     if (this.dbPath === ":memory:") {
       return;
     }
-    for (const candidate of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
-      try {
-        if (fs.existsSync(candidate)) {
-          fs.chmodSync(candidate, 0o600);
+
+    const candidates = [
+      this.dbPath,
+      `${this.dbPath}-wal`,
+      `${this.dbPath}-shm`,
+      `${this.dbPath}-journal`,
+    ];
+
+    for (const candidate of candidates) {
+      if (!fs.existsSync(candidate)) {
+        continue;
+      }
+
+      if (process.platform === "win32") {
+        if (!isDedicatedStateDir) {
+          enforceRestrictiveFilePermissions(candidate);
+        } else if (dbExistedBefore) {
+          // Ensure pre-existing database files drop any rogue explicit ACEs and inherit strictly from the hardened state directory
+          resetWindowsFileToInheritedAcl(candidate);
         }
-      } catch {
-        // Best-effort on platforms where POSIX mode bits are mapped via NTFS ACLs
+      } else {
+        fs.chmodSync(candidate, 0o600);
       }
     }
   }
