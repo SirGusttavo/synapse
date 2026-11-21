@@ -10,7 +10,7 @@ import {
   AgentGateway,
   AgentLoop,
   ContextManager,
-  canonicalizeArgsJson,
+  computeToolCallArgsDigest,
   type GeminiInteractionsClient,
   GeminiProvider,
   ToolCallDispatcher,
@@ -24,7 +24,7 @@ import {
 } from "../../src/modules/execution-engine/index.js";
 import { createFileTools, FileManager } from "../../src/modules/file-manager/index.js";
 import { createGitTools, GitManager } from "../../src/modules/git-manager/index.js";
-import { PolicyEngine } from "../../src/modules/security/index.js";
+import { PolicyEngine, redactText } from "../../src/modules/security/index.js";
 import {
   createShellExecTool,
   PowerShellAdapter,
@@ -226,7 +226,7 @@ describe("Phase 3 Security — Deduplication, Payload Identity, Indeterminate St
         taskId: null,
         toolName: "file.create",
         apiFunctionName: "file__create",
-        sanitizedArgsJson: canonicalizeArgsJson(crashArgs),
+        argsDigest: computeToolCallArgsDigest(crashArgs),
         status: "IN_PROGRESS",
         isError: false,
         sanitizedResultJson: null,
@@ -288,6 +288,62 @@ describe("Phase 3 Security — Deduplication, Payload Identity, Indeterminate St
       expect(retryAfterPersistFail.status).toBe("INDETERMINATE");
       expect(retryAfterPersistFail.functionResultStep.is_error).toBe(true);
       expect(execCount).toBe(2);
+
+      // 7. Two different sensitive arguments that produce the EXACT SAME text after redaction
+      //    must produce distinct SHA-256 argsDigests, reject call_id reuse, and never store plaintext secrets in SQLite!
+      const secretArgsA = {
+        path: "secret-doc.txt",
+        content: "OPENAI_API_KEY=sk-firstSecretValue1111111111",
+      };
+      const secretArgsB = {
+        path: "secret-doc.txt",
+        content: "OPENAI_API_KEY=sk-secondSecretValue222222222",
+      };
+      // Prove both collapse to the exact same string after redaction
+      expect(redactText(secretArgsA.content)).toBe("OPENAI_API_KEY=[REDACTED]");
+      expect(redactText(secretArgsB.content)).toBe("OPENAI_API_KEY=[REDACTED]");
+      expect(redactText(secretArgsA.content)).toBe(redactText(secretArgsB.content));
+
+      // First call with secretArgsA executes
+      const secretFirst = await dispatcher.dispatch({
+        sessionId: "s-dedup",
+        call: {
+          callId: "c-redaction-collision",
+          apiFunctionName: "file__create",
+          rawArguments: secretArgsA,
+        },
+        workingDirectory: ws,
+        actor: "agent:gemini:gemini-3.8-flash",
+      });
+      expect(secretFirst.status).toBe("COMPLETED");
+      expect(secretFirst.deduplicated).toBe(false);
+      expect(execCount).toBe(3);
+
+      // Inspect persisted SQLite record: must store ONLY the 64-char SHA-256 hex digest, never the plaintext secret
+      const storedSecretRecord = sessionRepo.findToolCall("s-dedup", "c-redaction-collision");
+      expect(storedSecretRecord?.argsDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(storedSecretRecord?.argsDigest).toBe(computeToolCallArgsDigest(secretArgsA));
+      expect(JSON.stringify(storedSecretRecord)).not.toContain("sk-firstSecretValue1111111111");
+      expect(JSON.stringify(storedSecretRecord)).not.toContain("secret-doc.txt");
+
+      // Second call reusing "c-redaction-collision" with secretArgsB must be REJECTED (not deduplicated!)
+      const secretSecond = await dispatcher.dispatch({
+        sessionId: "s-dedup",
+        call: {
+          callId: "c-redaction-collision",
+          apiFunctionName: "file__create",
+          rawArguments: secretArgsB,
+        },
+        workingDirectory: ws,
+        actor: "agent:gemini:gemini-3.8-flash",
+      });
+      expect(secretSecond.deduplicated).toBe(false);
+      expect(secretSecond.status).toBe("FAILED");
+      expect(secretSecond.functionResultStep.is_error).toBe(true);
+      expect(JSON.stringify(secretSecond.functionResultStep.result)).toContain(
+        "call_id_payload_mismatch",
+      );
+      expect(execCount).toBe(3);
     } finally {
       db.close();
     }

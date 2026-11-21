@@ -43,7 +43,7 @@ export const MIGRATION_002_AGENT_SESSIONS: Migration = {
       task_id TEXT,
       tool_name TEXT NOT NULL,
       api_function_name TEXT NOT NULL,
-      sanitized_args_json TEXT NOT NULL,
+      args_digest TEXT NOT NULL,
       status TEXT NOT NULL,
       is_error INTEGER NOT NULL DEFAULT 0,
       sanitized_result_json TEXT,

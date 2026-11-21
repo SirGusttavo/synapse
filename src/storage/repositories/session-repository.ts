@@ -50,7 +50,7 @@ export interface AgentToolCallRecord {
   taskId: string | null;
   toolName: string;
   apiFunctionName: string;
-  sanitizedArgsJson: string;
+  argsDigest: string;
   status: AgentToolCallPersistenceStatus;
   isError: boolean;
   sanitizedResultJson: string | null;
@@ -106,7 +106,7 @@ interface ToolCallRow {
   task_id: string | null;
   tool_name: string;
   api_function_name: string;
-  sanitized_args_json: string;
+  args_digest: string;
   status: string;
   is_error: number;
   sanitized_result_json: string | null;
@@ -152,7 +152,7 @@ function mapRowToToolCall(row: ToolCallRow): AgentToolCallRecord {
     taskId: row.task_id,
     toolName: row.tool_name,
     apiFunctionName: row.api_function_name,
-    sanitizedArgsJson: row.sanitized_args_json,
+    argsDigest: row.args_digest,
     status: row.status as AgentToolCallPersistenceStatus,
     isError: row.is_error === 1,
     sanitizedResultJson: row.sanitized_result_json,
@@ -356,7 +356,7 @@ export class SqliteSessionRepository implements ISessionRepository {
         .prepare(
           `INSERT INTO agent_tool_calls (
             session_id, call_id, task_id, tool_name, api_function_name,
-            sanitized_args_json, status, is_error, sanitized_result_json, created_at, updated_at
+            args_digest, status, is_error, sanitized_result_json, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
@@ -365,7 +365,7 @@ export class SqliteSessionRepository implements ISessionRepository {
           record.taskId,
           record.toolName,
           record.apiFunctionName,
-          record.sanitizedArgsJson,
+          record.argsDigest,
           record.status,
           record.isError ? 1 : 0,
           record.sanitizedResultJson,

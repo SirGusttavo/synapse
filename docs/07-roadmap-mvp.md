@@ -42,13 +42,13 @@ Para evitar qualquer conflito entre essas diretrizes, o plano adota **Segurança
 
 ---
 
-### FASE 3 — Agent Gateway e Ciclo Agêntico *(Concluída Localmente — Aguardando Revisão)*
+### FASE 3 — Agent Gateway e Ciclo Agêntico *(Concluída e Auditada Localmente — Aguardando Revisão)*
 - [x] Interface `IAgentProvider` e modelos normalizados (`AgentStep`, `AgentFunctionToolDefinition`, `AgentInteractionRequest`, `AgentInteractionResponse`).
-- [x] Persistência de sessões, etapas de protocolo e chamadas de ferramentas no SQLite (`agent_sessions`, `agent_steps`, `agent_tool_calls` via migration `002-agent-sessions`).
-- [x] `ToolSchemaConverter` convertendo schemas Zod v4 para JSON Schema compatível com o Gemini e mapeamento explícito reversível (`file.read` $\leftrightarrow$ `file__read`) com detecção de colisão.
-- [x] Implementação do **`GeminiProvider`** (`D-01`: SDK oficial `@google/genai`, **Interactions API `ai.interactions.create`** em modo stateless `store: false`, modelo padrão `gemini-3.8-flash` configurável) com classificação de erros, timeouts e retries com backoff.
-- [x] `ContextManager` com preservação integral de `thought` (incluindo `signature` opaca intocada por regex redaction), `function_call` e `function_result`, truncamento inteligente por ciclos completos e omissão estrita de `thought`/`signature` em logs e CLI.
-- [x] `ToolCallDispatcher` e `AgentLoop` completos (execução sequencial via `TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine`, deduplicação persistente, bloqueio de reexecução automática de chamadas `IN_PROGRESS`/`INDETERMINATE` e controle de tokens/iterações).
+- [x] Persistência de sessões, etapas de protocolo e chamadas de ferramentas no SQLite (`agent_sessions`, `agent_steps`, `agent_tool_calls` via migration `002-agent-sessions`), com endurecimento de DACLs NTFS no Windows via `icacls.exe` (`/inheritance:r /grant:r` restrito ao proprietário, `SYSTEM` e `Administrators` com herança `(OI)(CI)F` para `synapse.db`, `-wal`, `-shm` e `-journal`).
+- [x] `ToolSchemaConverter` convertendo schemas Zod v4 (`io: "input"`) para JSON Schema compatível com o Gemini e mapeamento explícito reversível (`file.read` $\leftrightarrow$ `file__read`) com detecção de colisão.
+- [x] Implementação do **`GeminiProvider`** (`D-01`: SDK oficial `@google/genai`, **Interactions API `ai.interactions.create`** em modo stateless `store: false`, modelo padrão `gemini-3.8-flash` configurável) com classificação de erros, timeouts e retries controlados exclusivamente pelo `AgentGateway`.
+- [x] `ContextManager` com preservação integral de `thought` (incluindo `signature` opaca intocada por regex redaction), `function_call` e `function_result`, truncamento inteligente por ciclos completos, reconciliação de ciclos interrompidos e omissão estrita de `thought`/`signature` em logs e CLI.
+- [x] `ToolCallDispatcher` e `AgentLoop` completos (execução sequencial via `TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine`, deduplicação persistente vinculada ao digest **SHA-256 (`args_digest`)** dos argumentos originais validados e canonicalizados em memória antes da redaction, bloqueio de reexecução automática de chamadas `IN_PROGRESS`/`INDETERMINATE` e controle de tokens/iterações).
 - [x] Comandos CLI `synapse agent run` e `synapse agent sessions` + testes unitários, de integração e adversariais de segurança (com testes reais de API estritamente *opt-in* via `SYNAPSE_LIVE_GEMINI_TESTS=1`).
 
 ---

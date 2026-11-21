@@ -1,9 +1,10 @@
+import crypto from "node:crypto";
 import type {
   AgentToolCallPersistenceStatus,
   ISessionRepository,
 } from "../../storage/repositories/session-repository.js";
 import type { ToolRegistry } from "../execution-engine/tool-registry.js";
-import { redactText, redactValue } from "../security/redactor.js";
+import { redactText } from "../security/redactor.js";
 import type { TaskManager } from "../task-manager/manager.js";
 import type { ToolSchemaConverter } from "./schema-converter.js";
 import type { FunctionResultProtocolStep, ProviderToolCallRequest } from "./types.js";
@@ -34,7 +35,11 @@ function truncateString(text: string, maxChars: number): { text: string; truncat
   };
 }
 
-function canonicalizeValue(value: unknown): unknown {
+/**
+ * Recursively canonicalizes a JSON-compatible value by sorting object keys
+ * lexicographically without applying redaction.
+ */
+export function canonicalizeValue(value: unknown): unknown {
   if (value === null || typeof value !== "object") {
     return value;
   }
@@ -44,21 +49,34 @@ function canonicalizeValue(value: unknown): unknown {
   const record = value as Record<string, unknown>;
   const sorted: Record<string, unknown> = {};
   for (const key of Object.keys(record).sort()) {
-    sorted[key] = canonicalizeValue(record[key]);
+    const val = record[key];
+    if (val !== undefined) {
+      sorted[key] = canonicalizeValue(val);
+    }
   }
   return sorted;
 }
 
-export function canonicalizeArgsJson(rawArguments: unknown): string {
-  return JSON.stringify(canonicalizeValue(redactValue(rawArguments)));
+/**
+ * Computes the SHA-256 hex digest of recursively canonicalized arguments in memory
+ * BEFORE any redaction is applied. Only the 64-character hex digest is persisted in
+ * `agent_tool_calls.args_digest`:
+ * 1. Sensitive arguments are never stored in plaintext in the idempotency ledger.
+ * 2. Two distinct sensitive arguments that would produce the same redacted text
+ *    still produce distinct SHA-256 digests and are rejected on `call_id` collision.
+ */
+export function computeToolCallArgsDigest(argumentsValue: unknown): string {
+  const canonicalJson = JSON.stringify(canonicalizeValue(argumentsValue)) ?? "null";
+  return crypto.createHash("sha256").update(canonicalJson, "utf8").digest("hex");
 }
 
 /**
  * Enforces the mandatory security chain for all model tool calls:
  * GeminiProvider -> AgentLoop -> ToolCallDispatcher -> TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine.
  *
- * Also enforces persistent deduplication with strict payload binding (tool name + canonical arguments)
- * and blocks automatic re-execution of interrupted tool calls whose outcome is INDETERMINATE.
+ * Also enforces persistent deduplication with strict SHA-256 payload binding
+ * (tool name + canonical validated pre-redaction arguments) and blocks automatic
+ * re-execution of interrupted tool calls whose outcome is INDETERMINATE.
  */
 export class ToolCallDispatcher {
   private readonly sessionRepository: ISessionRepository;
@@ -83,16 +101,28 @@ export class ToolCallDispatcher {
     signal?: AbortSignal;
   }): Promise<DispatchedToolCallOutcome> {
     const { sessionId, call, workingDirectory, actor, signal } = params;
-    const sanitizedArgsJson = canonicalizeArgsJson(call.rawArguments);
 
-    // 1. Check persistent deduplication, payload identity binding & indeterminate execution guard
+    // 1. Resolve API function name -> internal ToolRegistry name & validate arguments with Zod in memory
+    const internalToolName = this.schemaConverter.resolveInternalToolName(call.apiFunctionName);
+    const tool = internalToolName ? this.toolRegistry.get(internalToolName) : undefined;
+    const isPlainObjectArgs =
+      typeof call.rawArguments === "object" &&
+      call.rawArguments !== null &&
+      !Array.isArray(call.rawArguments);
+
+    const zodParsed =
+      tool && isPlainObjectArgs ? tool.inputSchema.safeParse(call.rawArguments) : undefined;
+
+    // Compute SHA-256 digest in memory over the validated pre-redaction arguments (or raw arguments if validation failed)
+    const argsDigest = computeToolCallArgsDigest(
+      zodParsed?.success ? zodParsed.data : call.rawArguments,
+    );
+
+    // 2. Check persistent deduplication, SHA-256 payload identity binding & indeterminate execution guard
     const existing = this.sessionRepository.findToolCall(sessionId, call.callId);
     if (existing) {
-      // Reject call_id reuse if tool name or canonical arguments differ from original call
-      if (
-        existing.apiFunctionName !== call.apiFunctionName ||
-        existing.sanitizedArgsJson !== sanitizedArgsJson
-      ) {
+      // Reject call_id reuse if tool name or pre-redaction SHA-256 arguments digest differ from original call
+      if (existing.apiFunctionName !== call.apiFunctionName || existing.argsDigest !== argsDigest) {
         const mismatchPayload = {
           status: "call_id_payload_mismatch",
           error: `Rejected tool call: call_id '${redactText(call.callId)}' was already used in this session with a different tool name or arguments.`,
@@ -159,9 +189,6 @@ export class ToolCallDispatcher {
       }
     }
 
-    // 2. Resolve API function name -> internal ToolRegistry name
-    const internalToolName = this.schemaConverter.resolveInternalToolName(call.apiFunctionName);
-    const tool = internalToolName ? this.toolRegistry.get(internalToolName) : undefined;
     const now = new Date().toISOString();
 
     if (!internalToolName || !tool) {
@@ -175,7 +202,7 @@ export class ToolCallDispatcher {
         taskId: null,
         toolName: internalToolName ?? call.apiFunctionName,
         apiFunctionName: call.apiFunctionName,
-        sanitizedArgsJson,
+        argsDigest,
         status: "FAILED",
         isError: true,
         sanitizedResultJson: JSON.stringify(errorPayload),
@@ -198,12 +225,8 @@ export class ToolCallDispatcher {
       };
     }
 
-    // 3. Validate untrusted arguments strictly with Zod before touching TaskManager
-    if (
-      typeof call.rawArguments !== "object" ||
-      call.rawArguments === null ||
-      Array.isArray(call.rawArguments)
-    ) {
+    // 3. Enforce strict Zod argument validation before touching TaskManager
+    if (!isPlainObjectArgs) {
       const errorPayload = {
         status: "validation_error",
         error: "Tool arguments must be a JSON object",
@@ -214,7 +237,7 @@ export class ToolCallDispatcher {
         taskId: null,
         toolName: internalToolName,
         apiFunctionName: call.apiFunctionName,
-        sanitizedArgsJson,
+        argsDigest,
         status: "FAILED",
         isError: true,
         sanitizedResultJson: JSON.stringify(errorPayload),
@@ -237,9 +260,8 @@ export class ToolCallDispatcher {
       };
     }
 
-    const zodParsed = tool.inputSchema.safeParse(call.rawArguments);
-    if (!zodParsed.success) {
-      const issues = zodParsed.error.issues.map(
+    if (!zodParsed?.success) {
+      const issues = (zodParsed?.error.issues ?? []).map(
         (i) => `${i.path.join(".") || "(root)"}: ${redactText(i.message)}`,
       );
       const errorPayload = {
@@ -253,7 +275,7 @@ export class ToolCallDispatcher {
         taskId: null,
         toolName: internalToolName,
         apiFunctionName: call.apiFunctionName,
-        sanitizedArgsJson,
+        argsDigest,
         status: "FAILED",
         isError: true,
         sanitizedResultJson: JSON.stringify(errorPayload),
@@ -276,14 +298,14 @@ export class ToolCallDispatcher {
       };
     }
 
-    // 4. Persist IN_PROGRESS record before invoking TaskManager
+    // 4. Persist IN_PROGRESS record (with only the SHA-256 argsDigest) before invoking TaskManager
     this.sessionRepository.createToolCall({
       sessionId,
       callId: call.callId,
       taskId: null,
       toolName: internalToolName,
       apiFunctionName: call.apiFunctionName,
-      sanitizedArgsJson,
+      argsDigest,
       status: "IN_PROGRESS",
       isError: false,
       sanitizedResultJson: null,
@@ -319,7 +341,7 @@ export class ToolCallDispatcher {
           taskId: null,
           toolName: internalToolName,
           apiFunctionName: call.apiFunctionName,
-          sanitizedArgsJson,
+          argsDigest,
           status: "INDETERMINATE",
           isError: true,
           sanitizedResultJson: JSON.stringify(indeterminatePayload),
@@ -382,7 +404,7 @@ export class ToolCallDispatcher {
         taskId: outcome.task.id,
         toolName: internalToolName,
         apiFunctionName: call.apiFunctionName,
-        sanitizedArgsJson,
+        argsDigest,
         status: persistenceStatus,
         isError,
         sanitizedResultJson: JSON.stringify(sanitizedResultPayload),

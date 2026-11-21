@@ -17,11 +17,13 @@
 ## O que está implementado (Fases 1, 2 e 3)
 
 - **Configuração JSON/JSONC validada com Zod** (`src/config/`) com suporte a `.synapse/config.jsonc` e carregamento isolado de `.env` local (`D-02`, `D-03`).
-- **Persistência local com `node:sqlite`** (`src/storage/`) e migrations versionadas (`tasks`, `audit_events`, `agent_sessions`, `agent_steps`, `agent_tool_calls`).
+- **Persistência local com `node:sqlite` e Proteção de DACLs NTFS** (`src/storage/`):
+  - Migrations versionadas (`tasks`, `audit_events`, `agent_sessions`, `agent_steps`, `agent_tool_calls`);
+  - No Windows (`win32`), aplica DACLs NTFS estritas via `icacls.exe` (`shell: false`), removendo ACEs herdadas (`/inheritance:r`) e concedendo `(OI)(CI)F` exclusivamente à conta proprietária, `NT AUTHORITY\SYSTEM` (`*S-1-5-18`) e `BUILTIN\Administrators` (`*S-1-5-32-544`) sobre `.synapse/` e os arquivos `synapse.db`, `-wal`, `-shm` e `-journal` (mantendo `0o700`/`0o600` para ambientes POSIX).
 - **Security Baseline & Revalidação Pré-Mutação** (`src/modules/security/`):
   - `Redactor` centralizado para mascarar tokens/chaves/senhas em textos e objetos;
   - `EnvSanitizer` bloqueando propagação de segredos aos processos filhos (por chave e por padrão de valor, incluindo `GEMINI_API_KEY`);
-  - `WorkspaceGuard` impedindo escape do workspace (traversal, junctions NTFS, reparse points, hardlinks `nlink > 1`, UNC) e acesso a arquivos sensíveis (`.env`, chaves privadas) ou mutação direta de `.git/`;
+  - `WorkspaceGuard` impedindo escape do workspace (traversal, junctions NTFS, reparse points, hardlinks `nlink > 1`, UNC) e acesso a arquivos sensíveis (`.env`, chaves privadas, `.synapse/synapse.db*`) ou mutação direta de `.git/`;
   - `CommandAnalyzer` com análise estrutural de comandos, quebras de linha, subexpressões, flags e ofuscação;
   - `PolicyEngine` (*default-deny*, `D-06` com `file.delete` em `HUMAN_APPROVAL`, snapshot imutável congelado, `inputDigest` SHA-256 de uso único e `revalidateAuthorized` imediatamente antes de operações mutáveis).
 - **Concorrência Controlada (`WorkspaceLock`)** (`src/modules/task-manager/workspace-lock.ts`):
@@ -34,9 +36,9 @@
 - **Agent Gateway & Google Gemini Interactions API (`D-01`)** (`src/modules/agent-gateway/`):
   - `GeminiProvider` sobre o SDK oficial `@google/genai` utilizando a **Interactions API (`ai.interactions.create`)** em **modo stateless (`store: false`, sem `previous_interaction_id`)**;
   - Modelo padrão configurável **`gemini-3.8-flash`** (via `.synapse/config.jsonc`, `SYNAPSE_AGENT_MODEL` ou `--model`);
-  - `ToolSchemaConverter` convertendo as 21 ferramentas Zod para schemas JSON compatíveis com o Gemini e mapeamento explícito reversível (`file.read` $\leftrightarrow$ `file__read`) com detecção de colisão;
-  - `ContextManager` preservando integralmente etapas `user_input`, `thought` (incluindo `signature` criptográfica opaca intocada pelo `Redactor`), `function_call`, `function_result` e `model_output`, com truncamento inteligente atômico por ciclo completo de *function calling* e omissão total de `thought`/`signature` na CLI e nos logs;
-  - `ToolCallDispatcher` e `AgentLoop` garantindo execução sequencial obrigatória via `TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine`, deduplicação persistente (`agent_tool_calls`), bloqueio contra reexecução automática de chamadas interrompidas (`IN_PROGRESS`/`INDETERMINATE`) e tetos rigorosos (`maxIterations`, `maxToolCalls`, `maxSessionTokens`).
+  - `ToolSchemaConverter` convertendo as 21 ferramentas Zod para schemas JSON compatíveis com o Gemini (`io: "input"`) e mapeamento explícito reversível (`file.read` $\leftrightarrow$ `file__read`) com detecção de colisão;
+  - `ContextManager` preservando integralmente etapas `user_input`, `thought` (incluindo `signature` criptográfica opaca intocada pelo `Redactor`), `function_call`, `function_result` e `model_output`, com truncamento inteligente atômico por ciclo completo de *function calling*, reconciliação de ciclos interrompidos e omissão total de `thought`/`signature` na CLI e nos logs;
+  - `ToolCallDispatcher` e `AgentLoop` garantindo execução sequencial obrigatória via `TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine`, deduplicação persistente em `agent_tool_calls` vinculada ao digest **SHA-256 (`args_digest`)** dos argumentos originais validados e canonicalizados em memória antes da redaction (sem persistir argumentos sensíveis em texto puro), bloqueio contra reexecução automática de chamadas interrompidas (`IN_PROGRESS`/`INDETERMINATE`) e tetos rigorosos (`maxIterations`, `maxToolCalls`, `maxSessionTokens`).
 - **Auditoria e Logging Estruturado** (`src/modules/audit/`): Pino (JSON com redaction em `stderr`) + trilha append-only em SQLite.
 - **CLI desacoplada** (`src/cli/`) consumindo a fachada `SynapseRuntime` (`src/core/runtime.ts`).
 
