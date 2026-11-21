@@ -149,7 +149,7 @@ export class GeminiProvider implements IAgentProvider {
       store: false,
       stream: false,
       system_instruction: request.systemInstruction,
-      input: request.steps as unknown as Interactions.InteractionsInput,
+      input: request.steps as unknown as Interactions.Step[],
       tools: request.tools.map((tool) => ({
         type: "function" as const,
         name: tool.name,

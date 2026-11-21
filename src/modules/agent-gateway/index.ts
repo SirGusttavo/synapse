@@ -1,0 +1,40 @@
+export {
+  AgentLoop,
+  type AgentLoopOptions,
+  type AgentLoopResult,
+  type RunAgentPromptOptions,
+} from "./agent-loop.js";
+export {
+  buildDefaultSystemInstruction,
+  ContextManager,
+  type ContextWindowResult,
+} from "./context-manager.js";
+export { AgentGateway, type AgentGatewayOptions } from "./gateway.js";
+export {
+  type GeminiInteractionsClient,
+  GeminiProvider,
+  type GeminiProviderOptions,
+  type GeminiRawInteractionResponse,
+} from "./providers/gemini.provider.js";
+export { ToolSchemaConverter, toApiFunctionName } from "./schema-converter.js";
+export {
+  type DispatchedToolCallOutcome,
+  ToolCallDispatcher,
+  type ToolCallDispatcherOptions,
+} from "./tool-dispatcher.js";
+export type {
+  AgentProtocolStep,
+  FunctionCallProtocolStep,
+  FunctionResultProtocolStep,
+  IAgentProvider,
+  ModelOutputProtocolStep,
+  ProviderInteractionStatus,
+  ProviderToolCallRequest,
+  ProviderToolDeclaration,
+  ProviderTurnRequest,
+  ProviderTurnResponse,
+  TextContentBlock,
+  ThoughtProtocolStep,
+  TokenUsage,
+  UserInputProtocolStep,
+} from "./types.js";
