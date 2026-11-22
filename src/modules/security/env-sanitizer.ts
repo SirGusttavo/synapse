@@ -23,6 +23,8 @@ const DEFAULT_BLOCKED_ENV_PATTERNS: readonly RegExp[] = [
 ];
 
 const SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/,
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
   /\bsk-ant-[A-Za-z0-9_-]{10,}/,
   /\bsk-[A-Za-z0-9_-]{16,}/,
   /\bghp_[A-Za-z0-9]{20,}/,
