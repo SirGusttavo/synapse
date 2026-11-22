@@ -7,9 +7,11 @@ import type {
   PermissionLevel,
   TaskStatus,
 } from "../../core/types.js";
+import { isSqliteBusyError } from "../database.js";
 
 export interface AuditQueryFilter {
   limit?: number;
+  sessionId?: string;
   taskId?: string;
   status?: TaskStatus;
   operation?: string;
@@ -100,7 +102,7 @@ export class SqliteAuditRepository implements IAuditRepository {
         );
     } catch (error) {
       throw new StorageError(`Failed to append audit event ${event.id}`, {
-        details: { eventId: event.id, taskId: event.taskId },
+        details: { eventId: event.id, taskId: event.taskId, sqliteBusy: isSqliteBusyError(error) },
         cause: error,
       });
     }
@@ -111,6 +113,10 @@ export class SqliteAuditRepository implements IAuditRepository {
       const clauses: string[] = [];
       const params: SQLInputValue[] = [];
 
+      if (filter.sessionId) {
+        clauses.push("session_id = ?");
+        params.push(filter.sessionId);
+      }
       if (filter.taskId) {
         clauses.push("task_id = ?");
         params.push(filter.taskId);
@@ -134,7 +140,10 @@ export class SqliteAuditRepository implements IAuditRepository {
 
       return rows.map(mapRowToAudit);
     } catch (error) {
-      throw new StorageError("Failed to query audit events", { cause: error });
+      throw new StorageError("Failed to query audit events", {
+        details: { sqliteBusy: isSqliteBusyError(error) },
+        cause: error,
+      });
     }
   }
 }

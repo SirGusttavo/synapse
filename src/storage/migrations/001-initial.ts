@@ -1,8 +1,4 @@
-export interface Migration {
-  version: number;
-  name: string;
-  sql: string;
-}
+import type { Migration } from "./types.js";
 
 export const MIGRATION_001_INITIAL: Migration = {
   version: 1,
@@ -53,10 +49,3 @@ export const MIGRATION_001_INITIAL: Migration = {
     CREATE INDEX IF NOT EXISTS idx_audit_status ON audit_events (status);
   `,
 };
-
-import { MIGRATION_002_AGENT_SESSIONS } from "./002-agent-sessions.js";
-
-export const ALL_MIGRATIONS: readonly Migration[] = [
-  MIGRATION_001_INITIAL,
-  MIGRATION_002_AGENT_SESSIONS,
-];

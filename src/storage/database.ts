@@ -4,7 +4,35 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { StorageError } from "../core/errors.js";
-import { ALL_MIGRATIONS, type Migration } from "./migrations/001-initial.js";
+import { ALL_MIGRATIONS, type Migration } from "./migrations/index.js";
+
+export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 5_000;
+
+export interface SynapseDatabaseOptions {
+  busyTimeoutMs?: number;
+}
+
+/**
+ * Detects SQLite lock contention errors (`SQLITE_BUSY` / `database is locked`).
+ * Note: `PRAGMA busy_timeout` mitigates transient write contention, but does not replace
+ * higher-level cross-process lease coordination for long-running background workers.
+ */
+export function isSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const errRecord = error as {
+    errcode?: unknown;
+    errstr?: unknown;
+    message?: unknown;
+    code?: unknown;
+  };
+  if (errRecord.errcode === 5 || errRecord.errcode === 6) {
+    return true;
+  }
+  const text = `${String(errRecord.errstr ?? "")} ${String(errRecord.code ?? "")} ${String(errRecord.message ?? "")}`;
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(text);
+}
 
 /**
  * Windows Well-Known SIDs (locale-independent across pt-BR, en-US, etc.):
@@ -91,10 +119,22 @@ function resetWindowsFileToInheritedAcl(filePath: string): void {
 export class SynapseDatabase {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
+  public readonly busyTimeoutMs: number;
   private closed = false;
 
-  constructor(dbPath: string, migrations: readonly Migration[] = ALL_MIGRATIONS) {
+  constructor(
+    dbPath: string,
+    migrations: readonly Migration[] = ALL_MIGRATIONS,
+    options: SynapseDatabaseOptions = {},
+  ) {
     this.dbPath = dbPath;
+    const requestedTimeout = options.busyTimeoutMs ?? DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
+    if (!Number.isInteger(requestedTimeout) || requestedTimeout < 0) {
+      throw new StorageError("SQLite busyTimeoutMs must be a non-negative integer", {
+        details: { dbPath, busyTimeoutMs: requestedTimeout },
+      });
+    }
+    this.busyTimeoutMs = requestedTimeout;
 
     try {
       let isDedicatedStateDir = false;
@@ -118,8 +158,11 @@ export class SynapseDatabase {
       this.runMigrations(migrations);
       this.restrictDatabaseFilePermissions(isDedicatedStateDir, dbExistedBefore);
     } catch (error) {
+      if (error instanceof StorageError) {
+        throw error;
+      }
       throw new StorageError(`Failed to initialize SQLite database at ${dbPath}`, {
-        details: { dbPath },
+        details: { dbPath, sqliteBusy: isSqliteBusyError(error) },
         cause: error,
       });
     }
@@ -159,13 +202,18 @@ export class SynapseDatabase {
   }
 
   private configurePragmas(): void {
+    // Configure busy_timeout first so WAL switch and migrations wait instead of failing immediately on transient locks
+    this.db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs};`);
     this.db.exec("PRAGMA foreign_keys = ON;");
     if (this.dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
     }
   }
 
   private runMigrations(migrations: readonly Migration[]): void {
+    const sortedMigrations = [...migrations].sort((a, b) => a.version - b.version);
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY,
@@ -183,20 +231,37 @@ export class SynapseDatabase {
       "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
     );
 
-    for (const migration of migrations) {
+    const beginSql = this.dbPath === ":memory:" ? "BEGIN" : "BEGIN IMMEDIATE";
+
+    for (const migration of sortedMigrations) {
       if (appliedVersions.has(migration.version)) {
         continue;
       }
 
-      this.db.exec("BEGIN");
+      this.db.exec(beginSql);
       try {
-        this.db.exec(migration.sql);
-        insertMigration.run(migration.version, migration.name, new Date().toISOString());
+        // Re-check inside write transaction in case a concurrent connection applied this migration first
+        const alreadyApplied = this.db
+          .prepare("SELECT 1 FROM schema_migrations WHERE version = ?")
+          .get(migration.version);
+        if (!alreadyApplied) {
+          this.db.exec(migration.sql);
+          insertMigration.run(migration.version, migration.name, new Date().toISOString());
+        }
         this.db.exec("COMMIT");
+        appliedVersions.add(migration.version);
       } catch (error) {
-        this.db.exec("ROLLBACK");
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback failure if transaction was already aborted by SQLite
+        }
         throw new StorageError(`Migration ${migration.version} (${migration.name}) failed`, {
-          details: { version: migration.version, name: migration.name },
+          details: {
+            version: migration.version,
+            name: migration.name,
+            sqliteBusy: isSqliteBusyError(error),
+          },
           cause: error,
         });
       }

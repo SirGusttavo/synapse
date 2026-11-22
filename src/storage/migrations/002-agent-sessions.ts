@@ -1,4 +1,4 @@
-import type { Migration } from "./001-initial.js";
+import type { Migration } from "./types.js";
 
 export const MIGRATION_002_AGENT_SESSIONS: Migration = {
   version: 2,

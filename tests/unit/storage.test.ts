@@ -3,8 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { StorageError } from "../../src/core/errors.js";
 import { computeToolCallArgsDigest } from "../../src/modules/agent-gateway/index.js";
 import {
+  ALL_MIGRATIONS,
+  DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+  isSqliteBusyError,
   SqliteAuditRepository,
   SqliteSessionRepository,
   SqliteTaskRepository,
@@ -256,4 +260,275 @@ describe("SynapseDatabase and repositories", () => {
       }
     },
   );
+
+  it("configures PRAGMA busy_timeout, applies ordered migrations [1, 2, 3], and creates session_id indexes", () => {
+    expect(ALL_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3]);
+
+    const database = new SynapseDatabase(":memory:");
+    try {
+      const busyRow = database.db.prepare("PRAGMA busy_timeout").get() as {
+        timeout?: number;
+        busy_timeout?: number;
+      };
+      const configuredTimeout = busyRow.timeout ?? busyRow.busy_timeout;
+      expect(configuredTimeout).toBe(DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
+      expect(database.busyTimeoutMs).toBe(5_000);
+
+      const appliedRows = database.db
+        .prepare("SELECT version, name FROM schema_migrations ORDER BY version ASC")
+        .all() as Array<{ version: number; name: string }>;
+      expect(appliedRows.map((r) => r.version)).toEqual([1, 2, 3]);
+
+      const indexRows = database.db
+        .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")
+        .all() as Array<{ name: string; tbl_name: string }>;
+      const indexNames = new Set(indexRows.map((r) => r.name));
+      expect(indexNames.has("idx_tasks_session_id")).toBe(true);
+      expect(indexNames.has("idx_audit_session_id")).toBe(true);
+    } finally {
+      database.close();
+    }
+
+    const customDb = new SynapseDatabase(":memory:", ALL_MIGRATIONS, { busyTimeoutMs: 1234 });
+    try {
+      const busyRow = customDb.db.prepare("PRAGMA busy_timeout").get() as {
+        timeout?: number;
+        busy_timeout?: number;
+      };
+      expect(busyRow.timeout ?? busyRow.busy_timeout).toBe(1234);
+    } finally {
+      customDb.close();
+    }
+  });
+
+  it("filters audit events by sessionId via AuditQueryFilter", () => {
+    const database = new SynapseDatabase(":memory:");
+    try {
+      const auditRepo = new SqliteAuditRepository(database.db);
+      const now = new Date().toISOString();
+
+      auditRepo.append({
+        id: "audit-s1",
+        timestampUtc: now,
+        sessionId: "session-alpha",
+        taskId: "task-a",
+        actor: "agent",
+        operation: "file.read",
+        category: "file",
+        sanitizedInput: "{}",
+        workingDirectory: "C:\\workspace",
+        policyLevel: "AUTO",
+        policyDecision: "AUTO",
+        approvalStatus: "not_required",
+        approvedBy: null,
+        exitCode: 0,
+        durationMs: 10,
+        status: "COMPLETED",
+        errorSummary: null,
+      });
+
+      auditRepo.append({
+        id: "audit-s2",
+        timestampUtc: now,
+        sessionId: "session-beta",
+        taskId: "task-b",
+        actor: "agent",
+        operation: "git.status",
+        category: "git",
+        sanitizedInput: "{}",
+        workingDirectory: "C:\\workspace",
+        policyLevel: "AUTO",
+        policyDecision: "AUTO",
+        approvalStatus: "not_required",
+        approvedBy: null,
+        exitCode: 0,
+        durationMs: 12,
+        status: "COMPLETED",
+        errorSummary: null,
+      });
+
+      const alphaEvents = auditRepo.query({ sessionId: "session-alpha" });
+      expect(alphaEvents).toHaveLength(1);
+      expect(alphaEvents[0]?.id).toBe("audit-s1");
+
+      const betaEvents = auditRepo.query({ sessionId: "session-beta", operation: "git.status" });
+      expect(betaEvents).toHaveLength(1);
+      expect(betaEvents[0]?.id).toBe("audit-s2");
+
+      const emptyEvents = auditRepo.query({ sessionId: "session-unknown" });
+      expect(emptyEvents).toHaveLength(0);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("reopens an existing file-backed database idempotently without losing state or re-running migrations", () => {
+    const dir = createTempDir("synapse-reopen-");
+    const dbPath = path.join(dir, ".synapse", "synapse.db");
+    const now = new Date().toISOString();
+
+    const firstOpen = new SynapseDatabase(dbPath);
+    try {
+      const taskRepo = new SqliteTaskRepository(firstOpen.db);
+      const auditRepo = new SqliteAuditRepository(firstOpen.db);
+      taskRepo.create({
+        id: "task-persist-1",
+        sessionId: "sess-persist-1",
+        actor: "cli-user",
+        toolName: "file.read",
+        category: "file",
+        workingDirectory: dir,
+        status: "COMPLETED",
+        policyLevel: "AUTO",
+        approvalStatus: "not_required",
+        exitCode: 0,
+        durationMs: 5,
+        errorSummary: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      auditRepo.append({
+        id: "audit-persist-1",
+        timestampUtc: now,
+        sessionId: "sess-persist-1",
+        taskId: "task-persist-1",
+        actor: "cli-user",
+        operation: "file.read",
+        category: "file",
+        sanitizedInput: "{}",
+        workingDirectory: dir,
+        policyLevel: "AUTO",
+        policyDecision: "AUTO",
+        approvalStatus: "not_required",
+        approvedBy: null,
+        exitCode: 0,
+        durationMs: 5,
+        status: "COMPLETED",
+        errorSummary: null,
+      });
+    } finally {
+      firstOpen.close();
+    }
+
+    const secondOpen = new SynapseDatabase(dbPath);
+    try {
+      const taskRepo = new SqliteTaskRepository(secondOpen.db);
+      const auditRepo = new SqliteAuditRepository(secondOpen.db);
+
+      expect(taskRepo.findById("task-persist-1")?.sessionId).toBe("sess-persist-1");
+      expect(auditRepo.query({ sessionId: "sess-persist-1" })).toHaveLength(1);
+
+      const migrationCount = secondOpen.db
+        .prepare("SELECT COUNT(*) as count FROM schema_migrations")
+        .get() as { count: number };
+      expect(migrationCount.count).toBe(ALL_MIGRATIONS.length);
+    } finally {
+      secondOpen.close();
+    }
+  });
+
+  it("handles concurrent connections cleanly and surfaces SQLITE_BUSY inside StorageError when write lock exceeds busy_timeout", () => {
+    const dir = createTempDir("synapse-busy-");
+    const dbPath = path.join(dir, ".synapse", "synapse.db");
+    const now = new Date().toISOString();
+
+    const db1 = new SynapseDatabase(dbPath, ALL_MIGRATIONS, { busyTimeoutMs: 500 });
+    const db2 = new SynapseDatabase(dbPath, ALL_MIGRATIONS, { busyTimeoutMs: 50 });
+
+    try {
+      const repo1 = new SqliteTaskRepository(db1.db);
+      const repo2 = new SqliteTaskRepository(db2.db);
+
+      // Interleaved writes across two open connections succeed in WAL mode
+      repo1.create({
+        id: "task-c1",
+        sessionId: null,
+        actor: "conn-1",
+        toolName: "file.read",
+        category: "file",
+        workingDirectory: dir,
+        status: "COMPLETED",
+        policyLevel: "AUTO",
+        approvalStatus: "not_required",
+        exitCode: 0,
+        durationMs: 1,
+        errorSummary: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      repo2.create({
+        id: "task-c2",
+        sessionId: null,
+        actor: "conn-2",
+        toolName: "file.read",
+        category: "file",
+        workingDirectory: dir,
+        status: "COMPLETED",
+        policyLevel: "AUTO",
+        approvalStatus: "not_required",
+        exitCode: 0,
+        durationMs: 1,
+        errorSummary: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      expect(repo1.findById("task-c2")?.actor).toBe("conn-2");
+
+      // Hold an explicit write lock on db1 so db2 exceeds its 50ms busy_timeout
+      db1.db.exec("BEGIN IMMEDIATE");
+      try {
+        let caught: unknown;
+        try {
+          repo2.create({
+            id: "task-blocked",
+            sessionId: null,
+            actor: "conn-2",
+            toolName: "file.write",
+            category: "file",
+            workingDirectory: dir,
+            status: "PENDING",
+            policyLevel: "CONDITIONAL",
+            approvalStatus: "not_required",
+            exitCode: null,
+            durationMs: null,
+            errorSummary: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+        } catch (error) {
+          caught = error;
+        }
+
+        expect(caught).toBeInstanceOf(StorageError);
+        const storageErr = caught as StorageError;
+        expect(storageErr.details?.sqliteBusy).toBe(true);
+        expect(isSqliteBusyError(storageErr.cause)).toBe(true);
+      } finally {
+        db1.db.exec("ROLLBACK");
+      }
+
+      // After lock release, db2 writes succeed again
+      repo2.create({
+        id: "task-after-unlock",
+        sessionId: null,
+        actor: "conn-2",
+        toolName: "file.write",
+        category: "file",
+        workingDirectory: dir,
+        status: "COMPLETED",
+        policyLevel: "CONDITIONAL",
+        approvalStatus: "not_required",
+        exitCode: 0,
+        durationMs: 2,
+        errorSummary: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      expect(repo1.findById("task-after-unlock")?.status).toBe("COMPLETED");
+    } finally {
+      db2.close();
+      db1.close();
+    }
+  });
 });

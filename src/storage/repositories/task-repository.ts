@@ -7,6 +7,7 @@ import type {
   TaskRecord,
   TaskStatus,
 } from "../../core/types.js";
+import { isSqliteBusyError } from "../database.js";
 
 export interface ITaskRepository {
   create(task: TaskRecord): void;
@@ -86,7 +87,7 @@ export class SqliteTaskRepository implements ITaskRepository {
         );
     } catch (error) {
       throw new StorageError(`Failed to insert task ${task.id}`, {
-        details: { taskId: task.id },
+        details: { taskId: task.id, sqliteBusy: isSqliteBusyError(error) },
         cause: error,
       });
     }
@@ -118,7 +119,7 @@ export class SqliteTaskRepository implements ITaskRepository {
         );
     } catch (error) {
       throw new StorageError(`Failed to update task ${task.id}`, {
-        details: { taskId: task.id },
+        details: { taskId: task.id, sqliteBusy: isSqliteBusyError(error) },
         cause: error,
       });
     }
@@ -132,7 +133,7 @@ export class SqliteTaskRepository implements ITaskRepository {
       return row ? mapRowToTask(row) : null;
     } catch (error) {
       throw new StorageError(`Failed to find task ${id}`, {
-        details: { taskId: id },
+        details: { taskId: id, sqliteBusy: isSqliteBusyError(error) },
         cause: error,
       });
     }
@@ -145,7 +146,10 @@ export class SqliteTaskRepository implements ITaskRepository {
         .all(limit) as unknown as TaskRow[];
       return rows.map(mapRowToTask);
     } catch (error) {
-      throw new StorageError("Failed to list recent tasks", { cause: error });
+      throw new StorageError("Failed to list recent tasks", {
+        details: { sqliteBusy: isSqliteBusyError(error) },
+        cause: error,
+      });
     }
   }
 }

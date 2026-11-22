@@ -690,6 +690,7 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
     .option("-n, --limit <count>", "Maximum events to return", "20")
     .option("--status <status>", "Filter by task status (COMPLETED, FAILED, DENIED, TIMED_OUT)")
     .option("--task <id>", "Filter by task ID")
+    .option("--session <id>", "Filter by agent session ID")
     .option("--json", "Output structured JSON")
     .action(
       (opts: {
@@ -698,6 +699,7 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
         limit: string;
         status?: TaskStatus;
         task?: string;
+        session?: string;
         json?: boolean;
       }) => {
         const limit = Number(opts.limit);
@@ -718,6 +720,7 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
             limit,
             status: opts.status,
             taskId: opts.task,
+            sessionId: opts.session,
           });
 
           if (opts.json) {

@@ -1,10 +1,18 @@
 export {
+  DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
   enforceRestrictiveDirectoryPermissions,
   enforceRestrictiveFilePermissions,
+  isSqliteBusyError,
   SynapseDatabase,
+  type SynapseDatabaseOptions,
 } from "./database.js";
-export { ALL_MIGRATIONS, MIGRATION_001_INITIAL, type Migration } from "./migrations/001-initial.js";
-export { MIGRATION_002_AGENT_SESSIONS } from "./migrations/002-agent-sessions.js";
+export {
+  ALL_MIGRATIONS,
+  MIGRATION_001_INITIAL,
+  MIGRATION_002_AGENT_SESSIONS,
+  MIGRATION_003_SESSION_INDEXES,
+  type Migration,
+} from "./migrations/index.js";
 export {
   type AuditQueryFilter,
   type IAuditRepository,

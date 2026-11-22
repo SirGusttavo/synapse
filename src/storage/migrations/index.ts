@@ -1,0 +1,15 @@
+import { MIGRATION_001_INITIAL } from "./001-initial.js";
+import { MIGRATION_002_AGENT_SESSIONS } from "./002-agent-sessions.js";
+import { MIGRATION_003_SESSION_INDEXES } from "./003-session-indexes.js";
+import type { Migration } from "./types.js";
+
+export { MIGRATION_001_INITIAL } from "./001-initial.js";
+export { MIGRATION_002_AGENT_SESSIONS } from "./002-agent-sessions.js";
+export { MIGRATION_003_SESSION_INDEXES } from "./003-session-indexes.js";
+export type { Migration } from "./types.js";
+
+export const ALL_MIGRATIONS: readonly Migration[] = [
+  MIGRATION_001_INITIAL,
+  MIGRATION_002_AGENT_SESSIONS,
+  MIGRATION_003_SESSION_INDEXES,
+];
