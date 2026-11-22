@@ -5,6 +5,8 @@ import {
   resolveGeminiApiKey,
   type SynapseConfig,
 } from "../config/index.js";
+import { SynapseEventBus } from "../kernel/events.js";
+import type { AuditEventRecord, OperationCategory, TaskRecord } from "../kernel/types.js";
 import {
   AgentGateway,
   AgentLoop,
@@ -45,8 +47,6 @@ import {
   SqliteTaskRepository,
   SynapseDatabase,
 } from "../storage/index.js";
-import { SynapseEventBus } from "./events.js";
-import type { AuditEventRecord, OperationCategory, TaskRecord } from "./types.js";
 
 export interface CreateRuntimeOptions extends LoadConfigOptions {
   approvalHandler?: IApprovalHandler | ((config: SynapseConfig) => IApprovalHandler);

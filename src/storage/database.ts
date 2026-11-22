@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { StorageError } from "../core/errors.js";
+import { StorageError } from "../kernel/errors.js";
 import { ALL_MIGRATIONS, type Migration } from "./migrations/index.js";
 
 export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 5_000;

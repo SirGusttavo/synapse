@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig, parseDotEnv, parseJsonc } from "../../src/config/index.js";
-import { ConfigError } from "../../src/core/errors.js";
+import { ConfigError } from "../../src/kernel/errors.js";
 
 const tempDirs: string[] = [];
 

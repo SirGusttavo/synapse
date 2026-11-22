@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { ExecutionError } from "../../core/errors.js";
-import type { ExecutionStatus } from "../../core/types.js";
+import { ExecutionError } from "../../kernel/errors.js";
+import type { ExecutionStatus } from "../../kernel/types.js";
 import { sanitizeEnvironment } from "../security/env-sanitizer.js";
 
 export interface ProcessRunOptions {

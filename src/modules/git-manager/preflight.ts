@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PolicyDeniedError } from "../../core/errors.js";
+import { PolicyDeniedError } from "../../kernel/errors.js";
 import type { IProcessRunner } from "../execution-engine/process-runner.js";
 import { inspectWorkspacePath, isSensitiveFilePath } from "../security/workspace-guard.js";
 

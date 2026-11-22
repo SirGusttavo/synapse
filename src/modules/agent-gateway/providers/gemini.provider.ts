@@ -1,5 +1,5 @@
 import { GoogleGenAI, type Interactions } from "@google/genai";
-import { AgentProviderError } from "../../../core/errors.js";
+import { AgentProviderError } from "../../../kernel/errors.js";
 import { redactText } from "../../security/redactor.js";
 import type {
   AgentProtocolStep,

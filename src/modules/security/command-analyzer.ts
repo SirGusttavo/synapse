@@ -1,4 +1,4 @@
-import type { PermissionLevel } from "../../core/types.js";
+import type { PermissionLevel } from "../../kernel/types.js";
 
 export interface CommandAnalysisResult {
   level: PermissionLevel;

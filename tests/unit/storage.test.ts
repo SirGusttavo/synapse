@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { StorageError } from "../../src/core/errors.js";
+import { StorageError } from "../../src/kernel/errors.js";
 import { computeToolCallArgsDigest } from "../../src/modules/agent-gateway/index.js";
 import {
   ALL_MIGRATIONS,

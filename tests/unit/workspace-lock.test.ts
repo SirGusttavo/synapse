@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { SecurityConfigSchema } from "../../src/config/index.js";
-import { PolicyDeniedError } from "../../src/core/errors.js";
+import { PolicyDeniedError } from "../../src/kernel/errors.js";
 import { AuditService, createSynapseLogger } from "../../src/modules/audit/index.js";
 import { ExecutionEngine, ToolRegistry } from "../../src/modules/execution-engine/index.js";
 import {

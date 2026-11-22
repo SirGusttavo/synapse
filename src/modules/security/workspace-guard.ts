@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { PolicyDeniedError } from "../../core/errors.js";
+import type { ResolvedWorkspacePath } from "../../kernel/contracts.js";
+import { PolicyDeniedError } from "../../kernel/errors.js";
 
 const SENSITIVE_BASENAME_PATTERNS: readonly RegExp[] = [
   /^\.env$/i,
@@ -252,16 +253,7 @@ export function assertWorkingDirectoryAllowed(
   };
 }
 
-export interface ResolvedWorkspacePath {
-  canonicalPath: string;
-  insideWorkspace: boolean;
-  isSensitive: boolean;
-  isInternalGit: boolean;
-  isSensitiveConfig: boolean;
-  isWorkspaceRoot: boolean;
-  hasReparsePoint: boolean;
-  isHardlinked: boolean;
-}
+export type { ResolvedWorkspacePath } from "../../kernel/contracts.js";
 
 export function inspectWorkspacePath(
   workspaceDir: string,

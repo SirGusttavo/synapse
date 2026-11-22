@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PolicyDeniedError, TaskError } from "../../src/core/errors.js";
+import { PolicyDeniedError, TaskError } from "../../src/kernel/errors.js";
 import { ExecutionEngine, ToolRegistry } from "../../src/modules/execution-engine/index.js";
 import type { AuthorizedOperation } from "../../src/modules/security/index.js";
 import {

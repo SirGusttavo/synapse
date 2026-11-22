@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { AgentConfig } from "../../config/schema.js";
-import { AgentLimitError, AgentProviderError } from "../../core/errors.js";
+import { AgentLimitError, AgentProviderError } from "../../kernel/errors.js";
 import type {
   AgentSessionRecord,
   AgentSessionStatus,

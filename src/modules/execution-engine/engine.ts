@@ -1,5 +1,5 @@
-import { ExecutionError, PolicyDeniedError, ValidationError } from "../../core/errors.js";
-import type { ExecutionResult, ToolExecutionContext } from "../../core/types.js";
+import { ExecutionError, PolicyDeniedError, ValidationError } from "../../kernel/errors.js";
+import type { ExecutionResult, ToolExecutionContext } from "../../kernel/types.js";
 import { redactText } from "../security/redactor.js";
 import {
   type AuthorizedOperation,

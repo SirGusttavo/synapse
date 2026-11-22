@@ -1,4 +1,4 @@
-import type { ToolDefinition } from "../../core/types.js";
+import type { ToolDefinition } from "../../kernel/types.js";
 import type { GitManager } from "./manager.js";
 import {
   GitAddInputSchema,

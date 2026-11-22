@@ -1,6 +1,6 @@
 import os from "node:os";
 import type { PreferredShell } from "../../../config/schema.js";
-import { ShellError } from "../../../core/errors.js";
+import { ShellError } from "../../../kernel/errors.js";
 import type { IProcessRunner } from "../../execution-engine/process-runner.js";
 import type { IShellAdapter, ShellDetectionResult, ShellInvocation } from "../types.js";
 

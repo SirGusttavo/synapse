@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { AgentProviderError, ExecutionError } from "../../src/core/errors.js";
+import { AgentProviderError, ExecutionError } from "../../src/kernel/errors.js";
 import { AgentGateway } from "../../src/modules/agent-gateway/gateway.js";
 import {
   type GeminiInteractionsClient,

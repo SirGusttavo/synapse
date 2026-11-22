@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { ExecutionError, PolicyDeniedError } from "../../core/errors.js";
-import type { ExecutionResult, ToolExecutionContext } from "../../core/types.js";
+import { ExecutionError, PolicyDeniedError } from "../../kernel/errors.js";
+import type { ExecutionResult, ToolExecutionContext } from "../../kernel/types.js";
 import {
   inspectWorkspacePath,
   isHardlinkedFile,

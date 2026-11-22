@@ -1,4 +1,4 @@
-import { AgentProviderError } from "../../core/errors.js";
+import { AgentProviderError } from "../../kernel/errors.js";
 import type { IAgentProvider, ProviderTurnRequest, ProviderTurnResponse } from "./types.js";
 
 export interface AgentGatewayOptions {

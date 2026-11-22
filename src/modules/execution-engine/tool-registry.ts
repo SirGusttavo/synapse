@@ -1,5 +1,5 @@
-import { ExecutionError } from "../../core/errors.js";
-import type { ToolDefinition } from "../../core/types.js";
+import { ExecutionError } from "../../kernel/errors.js";
+import type { ToolDefinition } from "../../kernel/types.js";
 
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>();

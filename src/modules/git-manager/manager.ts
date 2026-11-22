@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ExecutionResult, ToolExecutionContext } from "../../core/types.js";
+import type { ExecutionResult, ToolExecutionContext } from "../../kernel/types.js";
 import type { IProcessRunner } from "../execution-engine/process-runner.js";
 import { inspectWorkspacePath } from "../security/workspace-guard.js";
 import {

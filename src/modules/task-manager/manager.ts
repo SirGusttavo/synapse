@@ -1,12 +1,12 @@
 import crypto from "node:crypto";
-import type { SynapseEventBus } from "../../core/events.js";
+import type { SynapseEventBus } from "../../kernel/events.js";
 import type {
   ExecutionResult,
   ExecutionStatus,
   OperationRequest,
   TaskRecord,
   TaskStatus,
-} from "../../core/types.js";
+} from "../../kernel/types.js";
 import type { ITaskRepository } from "../../storage/index.js";
 import type { IAuditLogger } from "../audit/index.js";
 import type { ExecutionEngine } from "../execution-engine/index.js";

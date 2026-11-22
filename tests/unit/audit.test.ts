@@ -1,6 +1,6 @@
 import { Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { SynapseEventBus } from "../../src/core/events.js";
+import { SynapseEventBus } from "../../src/kernel/events.js";
 import { AuditService, createSynapseLogger } from "../../src/modules/audit/index.js";
 import { SqliteAuditRepository, SynapseDatabase } from "../../src/storage/index.js";
 

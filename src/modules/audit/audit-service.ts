@@ -1,13 +1,13 @@
 import crypto from "node:crypto";
 import type { Logger } from "pino";
-import type { SynapseEventBus } from "../../core/events.js";
+import type { SynapseEventBus } from "../../kernel/events.js";
 import type {
   ApprovalStatus,
   AuditEventRecord,
   OperationCategory,
   PermissionLevel,
   TaskStatus,
-} from "../../core/types.js";
+} from "../../kernel/types.js";
 import type { AuditQueryFilter, IAuditRepository } from "../../storage/index.js";
 import { redactText, redactValue } from "../security/redactor.js";
 

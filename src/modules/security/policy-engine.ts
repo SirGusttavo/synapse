@@ -1,6 +1,6 @@
 import type { SynapseConfig } from "../../config/schema.js";
-import { PolicyDeniedError } from "../../core/errors.js";
-import type { ApprovalStatus, OperationRequest, PermissionLevel } from "../../core/types.js";
+import { PolicyDeniedError } from "../../kernel/errors.js";
+import type { ApprovalStatus, OperationRequest, PermissionLevel } from "../../kernel/types.js";
 import {
   assertSafeCloneUrl,
   assertSafeGitPaths,

@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { ApprovalStatus, OperationRequest, PermissionLevel } from "../../core/types.js";
+import type { ApprovalStatus, OperationRequest, PermissionLevel } from "../../kernel/types.js";
 
 export const AUTHORIZED_OPERATION_BRAND = Symbol("synapse.authorized_operation");
 

@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { DEFAULT_ALLOWED_SHELL_COMMANDS, SecurityConfigSchema } from "../../src/config/index.js";
-import { ExecutionError, PolicyDeniedError } from "../../src/core/errors.js";
+import { ExecutionError, PolicyDeniedError } from "../../src/kernel/errors.js";
 import {
   ExecutionEngine,
   NodeProcessRunner,

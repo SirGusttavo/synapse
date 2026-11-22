@@ -1,4 +1,4 @@
-import { ConfigError } from "../core/errors.js";
+import { ConfigError } from "../kernel/errors.js";
 
 /**
  * Strips // and /* *\/ comments and trailing commas from JSONC text

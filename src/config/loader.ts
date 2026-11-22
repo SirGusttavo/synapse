@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ConfigError } from "../core/errors.js";
+import { ConfigError } from "../kernel/errors.js";
 import { loadLocalEnvFile } from "./env-loader.js";
 import { parseJsonc } from "./jsonc.js";
 import {

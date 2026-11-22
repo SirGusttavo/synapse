@@ -1,5 +1,5 @@
-import { TaskError } from "../../core/errors.js";
-import type { TaskStatus } from "../../core/types.js";
+import { TaskError } from "../../kernel/errors.js";
+import type { TaskStatus } from "../../kernel/types.js";
 
 export const VALID_TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
   PENDING: ["AWAITING_APPROVAL", "RUNNING", "DENIED", "CANCELLED", "FAILED"],

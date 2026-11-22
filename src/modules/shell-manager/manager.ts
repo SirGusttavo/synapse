@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { ShellError } from "../../core/errors.js";
-import type { ExecutionResult, ToolDefinition, ToolExecutionContext } from "../../core/types.js";
+import { ShellError } from "../../kernel/errors.js";
+import type { ExecutionResult, ToolDefinition, ToolExecutionContext } from "../../kernel/types.js";
 import type { IProcessRunner } from "../execution-engine/process-runner.js";
 import type { IShellAdapter, ShellDetectionResult } from "./types.js";
 

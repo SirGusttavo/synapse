@@ -1,10 +1,10 @@
 import { Command } from "commander";
 import type { LogLevel } from "../config/schema.js";
-import { SynapseError } from "../core/errors.js";
-import { SynapseRuntime } from "../core/runtime.js";
-import type { OperationCategory, TaskStatus } from "../core/types.js";
+import { SynapseError } from "../kernel/errors.js";
+import type { OperationCategory, TaskStatus } from "../kernel/types.js";
 import type { IAgentProvider } from "../modules/agent-gateway/index.js";
 import type { IApprovalHandler } from "../modules/security/index.js";
+import { SynapseRuntime } from "../runtime/runtime.js";
 import { CliApprovalHandler } from "./prompts/cli-approval-handler.js";
 
 export interface CliIo {

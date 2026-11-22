@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { TaskError } from "../../core/errors.js";
+import { TaskError } from "../../kernel/errors.js";
 
 export type LockMode = "read" | "write";
 

@@ -5,7 +5,7 @@ import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { AgentConfigSchema, SecurityConfigSchema } from "../../src/config/index.js";
-import { AgentLimitError, StorageError } from "../../src/core/errors.js";
+import { AgentLimitError, StorageError } from "../../src/kernel/errors.js";
 import {
   AgentGateway,
   AgentLoop,

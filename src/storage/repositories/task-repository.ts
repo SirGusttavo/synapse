@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
-import { StorageError } from "../../core/errors.js";
+import { StorageError } from "../../kernel/errors.js";
 import type {
   ApprovalStatus,
   OperationCategory,
   PermissionLevel,
   TaskRecord,
   TaskStatus,
-} from "../../core/types.js";
+} from "../../kernel/types.js";
 import { isSqliteBusyError } from "../database.js";
 
 export interface ITaskRepository {

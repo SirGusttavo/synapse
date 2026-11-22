@@ -4,13 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCliProgram } from "../../src/cli/program.js";
-import { SynapseRuntime } from "../../src/core/runtime.js";
 import {
   detectDangerousLocalConfigEntries,
   ensureControlledEmptyHooksDir,
 } from "../../src/modules/git-manager/index.js";
 import type { IApprovalHandler } from "../../src/modules/security/index.js";
 import { DEFAULT_PROCESS_WORKSPACE_LOCK } from "../../src/modules/task-manager/index.js";
+import { SynapseRuntime } from "../../src/runtime/runtime.js";
 
 const tempDirs: string[] = [];
 
