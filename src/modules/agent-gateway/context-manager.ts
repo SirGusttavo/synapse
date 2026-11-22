@@ -45,8 +45,17 @@ function sanitizeProtocolStepForStorage(step: AgentProtocolStep): AgentProtocolS
         })),
       };
 
+    case "provider_state":
+      // Preserve opaque provider state (e.g., cryptographic reasoning signatures) byte-for-byte without regex redaction
+      return {
+        type: "provider_state",
+        provider: step.provider,
+        stateType: step.stateType,
+        payload: structuredClone(step.payload),
+      };
+
     case "thought":
-      // Preserve cryptographic signature byte-for-byte without regex redaction
+      // Legacy Phase 3 thought step: preserve cryptographic signature byte-for-byte without regex redaction
       return {
         type: "thought",
         ...(step.signature !== undefined ? { signature: step.signature } : {}),

@@ -191,7 +191,6 @@ export class AgentLoop {
         const turnResponse = await this.gateway.generateInteraction(
           {
             model,
-            store: false,
             systemInstruction,
             steps: contextWindow.steps,
             tools: this.schemaConverter.getDeclarations(),

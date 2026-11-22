@@ -71,6 +71,14 @@ export class AgentGateway {
     return provider;
   }
 
+  public listProviders(): IAgentProvider[] {
+    return [...this.providers.values()];
+  }
+
+  public getProviderMetadata(providerId?: string) {
+    return this.getProvider(providerId).metadata;
+  }
+
   public async generateInteraction(
     request: ProviderTurnRequest,
     providerId?: string,
@@ -96,10 +104,8 @@ export class AgentGateway {
       request.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
       try {
-        // Always enforce stateless mode (store: false)
         const response = await provider.generateInteraction({
           ...request,
-          store: false,
           signal: timeoutController.signal,
         });
         return response;

@@ -5,6 +5,7 @@ import type {
   AgentProtocolStep,
   IAgentProvider,
   ProviderInteractionStatus,
+  ProviderMetadata,
   ProviderToolCallRequest,
   ProviderTurnRequest,
   ProviderTurnResponse,
@@ -104,12 +105,52 @@ function extractTextBlocks(rawContent: unknown): TextContentBlock[] {
 }
 
 /**
- * Google Gemini provider built on the official `@google/genai` Interactions API
- * in stateless mode (`store: false`, no `previous_interaction_id`).
+ * Translates SYNAPSE provider-agnostic protocol steps into Gemini Interactions API
+ * wire steps, unwrapping Gemini-owned `provider_state` envelopes back into native
+ * `thought` steps verbatim while safely ignoring state owned by other providers.
+ */
+function serializeStepsForGemini(steps: readonly AgentProtocolStep[]): Record<string, unknown>[] {
+  const wireSteps: Record<string, unknown>[] = [];
+
+  for (const step of steps) {
+    if (step.type === "provider_state") {
+      if (step.provider === "gemini" && step.stateType === "thought") {
+        wireSteps.push({
+          type: "thought",
+          ...step.payload,
+        });
+      }
+      // Foreign provider opaque state is intentionally skipped
+      continue;
+    }
+
+    wireSteps.push(step as unknown as Record<string, unknown>);
+  }
+
+  return wireSteps;
+}
+
+/**
+ * Google Gemini provider built on the official `@google/genai` Interactions API.
+ * Encapsulates Gemini-specific stateless protocol rules (`store: false`, no
+ * `previous_interaction_id`, and opaque `thought` signature translation via `provider_state`).
  */
 export class GeminiProvider implements IAgentProvider {
   public readonly id = "gemini";
   public readonly displayName = "Google Gemini (Interactions API)";
+  public readonly metadata: ProviderMetadata = Object.freeze({
+    id: "gemini",
+    displayName: "Google Gemini (Interactions API)",
+    locality: "cloud",
+    costClass: "medium",
+    capabilities: Object.freeze({
+      supportsToolCalling: true,
+      supportsStreaming: false,
+      supportsReasoningState: true,
+      // Model-dependent across gemini-* variants; kept null rather than fabricating a fixed limit
+      maxContextTokens: null,
+    }),
+  });
 
   private readonly apiKey?: string;
   private readonly injectedClient?: GeminiInteractionsClient;
@@ -144,12 +185,13 @@ export class GeminiProvider implements IAgentProvider {
   public async generateInteraction(request: ProviderTurnRequest): Promise<ProviderTurnResponse> {
     const client = this.getInteractionsClient();
 
+    // Stateless mode (`store: false`, no `previous_interaction_id`) is encapsulated inside GeminiProvider
     const params: Interactions.CreateModelInteractionParamsNonStreaming = {
       model: request.model,
       store: false,
       stream: false,
       system_instruction: request.systemInstruction,
-      input: request.steps as unknown as Interactions.Step[],
+      input: serializeStepsForGemini(request.steps) as unknown as Interactions.Step[],
       tools: request.tools.map((tool) => ({
         type: "function" as const,
         name: tool.name,
@@ -226,11 +268,16 @@ export class GeminiProvider implements IAgentProvider {
       const stepType = stepObj.type;
 
       if (stepType === "thought") {
-        // Preserve thought step and opaque cryptographic signature verbatim (no regex redaction!)
-        outputSteps.push({
-          type: "thought",
+        // Wrap Gemini thought + cryptographic signature inside opaque provider_state (no regex redaction!)
+        const payload: Record<string, unknown> = {
           ...(typeof stepObj.signature === "string" ? { signature: stepObj.signature } : {}),
           ...(Array.isArray(stepObj.summary) ? { summary: stepObj.summary } : {}),
+        };
+        outputSteps.push({
+          type: "provider_state",
+          provider: this.id,
+          stateType: "thought",
+          payload,
         });
         continue;
       }

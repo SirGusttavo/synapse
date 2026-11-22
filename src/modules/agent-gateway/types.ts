@@ -9,10 +9,24 @@ export interface UserInputProtocolStep {
 }
 
 /**
- * Opaque thought step returned by Gemini reasoning models in the Interactions API.
- * Must be echoed back verbatim in stateless mode (`store: false`).
- * `signature` must never be altered by regex redaction, and thoughts must never
- * be printed to the user interface or written to operational logs.
+ * Provider-agnostic opaque state step (e.g., cryptographic reasoning signatures or
+ * provider-internal continuation tokens).
+ *
+ * `ContextManager` persists `payload` verbatim without applying regex redaction so
+ * cryptographic signatures are never corrupted. Providers translate only steps matching
+ * their own `provider` identifier and ignore foreign provider state safely.
+ * Opaque provider state must never be printed to the user interface or written to operational logs.
+ */
+export interface ProviderStateProtocolStep {
+  type: "provider_state";
+  provider: string;
+  stateType: string;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * Legacy Phase 3 thought step shape retained strictly for backward-compatible reading
+ * of existing SQLite sessions. New turns from `GeminiProvider` emit `ProviderStateProtocolStep`.
  */
 export interface ThoughtProtocolStep {
   type: "thought";
@@ -42,6 +56,7 @@ export interface ModelOutputProtocolStep {
 
 export type AgentProtocolStep =
   | UserInputProtocolStep
+  | ProviderStateProtocolStep
   | ThoughtProtocolStep
   | FunctionCallProtocolStep
   | FunctionResultProtocolStep
@@ -68,12 +83,40 @@ export interface ProviderToolCallRequest {
   rawArguments: Record<string, unknown>;
 }
 
+export type ProviderLocality = "local" | "cloud" | "hybrid";
+
+export type ProviderCostClass = "free" | "low" | "medium" | "high" | "unknown";
+
+export interface ProviderCapabilities {
+  readonly supportsToolCalling: boolean;
+  readonly supportsStreaming: boolean;
+  readonly supportsReasoningState: boolean;
+  /**
+   * Known context window limit in tokens, or `null` when model-dependent / unknown.
+   * Providers must not fabricate capability limits when they are not known with certainty.
+   */
+  readonly maxContextTokens: number | null;
+}
+
+export interface ProviderMetadata {
+  readonly id: string;
+  readonly displayName: string;
+  readonly locality: ProviderLocality;
+  readonly costClass: ProviderCostClass;
+  readonly capabilities: Readonly<ProviderCapabilities>;
+}
+
+/**
+ * Provider-agnostic turn request sent by `AgentLoop` through `AgentGateway`.
+ * Provider-specific transport details (such as Gemini Interactions API `store: false`)
+ * are encapsulated inside each concrete provider implementation.
+ */
 export interface ProviderTurnRequest {
   model: string;
   systemInstruction: string;
   steps: readonly AgentProtocolStep[];
   tools: readonly ProviderToolDeclaration[];
-  store: false;
+  providerOptions?: Readonly<Record<string, unknown>>;
   signal?: AbortSignal;
 }
 
@@ -97,6 +140,7 @@ export interface ProviderTurnResponse {
 export interface IAgentProvider {
   readonly id: string;
   readonly displayName: string;
+  readonly metadata: ProviderMetadata;
   isConfigured(): boolean;
   generateInteraction(request: ProviderTurnRequest): Promise<ProviderTurnResponse>;
 }

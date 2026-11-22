@@ -5,6 +5,7 @@ export type AgentSessionStatus = "ACTIVE" | "COMPLETED" | "FAILED" | "ABORTED" |
 
 export type AgentProtocolStepType =
   | "user_input"
+  | "provider_state"
   | "thought"
   | "function_call"
   | "function_result"

@@ -16,7 +16,7 @@ export const PowerShellExecutionPolicySchema = z.enum(["Bypass", "RemoteSigned",
 
 export const PermissionLevelSchema = z.enum(["AUTO", "CONDITIONAL", "HUMAN_APPROVAL", "DENIED"]);
 
-export const AgentProviderIdSchema = z.enum(["gemini"]);
+export const AgentProviderIdSchema = z.string().min(1);
 
 export const DEFAULT_AGENT_MODEL = "gemini-3.8-flash";
 

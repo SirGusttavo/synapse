@@ -136,10 +136,15 @@ describe("GeminiProvider — Interactions API stateless contract & malformed res
 
     const provider = new GeminiProvider({ client: mockClient });
     expect(provider.isConfigured()).toBe(true);
+    expect(provider.metadata.id).toBe("gemini");
+    expect(provider.metadata.locality).toBe("cloud");
+    expect(provider.metadata.costClass).toBe("medium");
+    expect(provider.metadata.capabilities.supportsToolCalling).toBe(true);
+    expect(provider.metadata.capabilities.supportsReasoningState).toBe(true);
+    expect(provider.metadata.capabilities.maxContextTokens).toBeNull();
 
     const response = await provider.generateInteraction({
       model: "gemini-3.8-flash",
-      store: false,
       systemInstruction: "You are SYNAPSE",
       steps: [
         {
@@ -162,11 +167,15 @@ describe("GeminiProvider — Interactions API stateless contract & malformed res
       { callId: "call-2", apiFunctionName: "git__status", rawArguments: {} },
     ]);
 
-    // Opaque cryptographic signature inside thought step must be preserved byte-for-byte
+    // Opaque cryptographic signature inside Gemini thought step is encapsulated as provider_state byte-for-byte
     expect(response.outputSteps[0]).toEqual({
-      type: "thought",
-      signature: opaqueSignature,
-      summary: [{ type: "text", text: "Internal reasoning" }],
+      type: "provider_state",
+      provider: "gemini",
+      stateType: "thought",
+      payload: {
+        signature: opaqueSignature,
+        summary: [{ type: "text", text: "Internal reasoning" }],
+      },
     });
 
     expect(response.usage).toEqual({
@@ -180,7 +189,6 @@ describe("GeminiProvider — Interactions API stateless contract & malformed res
   it("rejects incomplete, cancelled, budget_exceeded, empty and malformed function_call responses", async () => {
     const baseReq = {
       model: "gemini-3.8-flash",
-      store: false as const,
       systemInstruction: "sys",
       steps: [],
       tools: [],
@@ -298,7 +306,6 @@ describe("GeminiProvider — Interactions API stateless contract & malformed res
     try {
       await provider.generateInteraction({
         model: "gemini-3.8-flash",
-        store: false,
         systemInstruction: "sys",
         steps: [],
         tools: [],
@@ -312,7 +319,7 @@ describe("GeminiProvider — Interactions API stateless contract & malformed res
   });
 });
 
-describe("AgentGateway — Retries, Timeouts and Cost Protection", () => {
+describe("AgentGateway — Retries, Timeouts, Cost Protection and Provider Agnosticism", () => {
   it("retries transient 429 rate-limit failures and succeeds on retry", async () => {
     let attempts = 0;
     const client: GeminiInteractionsClient = {
@@ -345,7 +352,6 @@ describe("AgentGateway — Retries, Timeouts and Cost Protection", () => {
 
     const res = await gateway.generateInteraction({
       model: "gemini-3.8-flash",
-      store: false,
       systemInstruction: "sys",
       steps: [],
       tools: [],
@@ -381,7 +387,6 @@ describe("AgentGateway — Retries, Timeouts and Cost Protection", () => {
     await expect(
       gateway.generateInteraction({
         model: "gemini-3.8-flash",
-        store: false,
         systemInstruction: "sys",
         steps: [],
         tools: [],
@@ -390,5 +395,125 @@ describe("AgentGateway — Retries, Timeouts and Cost Protection", () => {
 
     // Must only attempt ONCE (no automatic retry on client timeout)
     expect(attempts).toBe(1);
+  });
+
+  it("supports non-Gemini providers via provider-agnostic IAgentProvider and isolates foreign provider_state steps", async () => {
+    const sentToGemini: Array<Record<string, unknown>> = [];
+    const geminiProvider = new GeminiProvider({
+      client: {
+        async create(params) {
+          sentToGemini.push(params);
+          return {
+            id: "gem-1",
+            status: "completed",
+            output_text: "Gemini handled native state and ignored foreign state",
+            steps: [
+              {
+                type: "model_output",
+                content: [
+                  {
+                    type: "text",
+                    text: "Gemini handled native state and ignored foreign state",
+                  },
+                ],
+              },
+            ],
+            usage: { total_input_tokens: 15, total_output_tokens: 10, total_tokens: 25 },
+          };
+        },
+      },
+    });
+
+    const mockLocalProvider = {
+      id: "mock-local",
+      displayName: "Mock Local LLM",
+      metadata: {
+        id: "mock-local",
+        displayName: "Mock Local LLM",
+        locality: "local" as const,
+        costClass: "free" as const,
+        capabilities: {
+          supportsToolCalling: true,
+          supportsStreaming: false,
+          supportsReasoningState: false,
+          maxContextTokens: 32_768,
+        },
+      },
+      isConfigured: () => true,
+      async generateInteraction() {
+        return {
+          interactionId: "local-1",
+          status: "completed" as const,
+          outputText: "Handled locally without Gemini-specific fields",
+          toolCalls: [],
+          outputSteps: [
+            {
+              type: "model_output" as const,
+              content: [
+                {
+                  type: "text" as const,
+                  text: "Handled locally without Gemini-specific fields",
+                },
+              ],
+            },
+          ],
+          usage: { inputTokens: 8, outputTokens: 6, thoughtTokens: 0, totalTokens: 14 },
+        };
+      },
+    };
+
+    const gateway = new AgentGateway({
+      defaultProvider: geminiProvider,
+      requestTimeoutMs: 5_000,
+      maxRetries: 0,
+    });
+    gateway.registerProvider(mockLocalProvider);
+
+    expect(gateway.listProviders().map((p) => p.id)).toEqual(["gemini", "mock-local"]);
+    expect(gateway.getProviderMetadata("mock-local").locality).toBe("local");
+    expect(gateway.getProviderMetadata("mock-local").costClass).toBe("free");
+    expect(gateway.getProviderMetadata("mock-local").capabilities.maxContextTokens).toBe(32_768);
+
+    const localRes = await gateway.generateInteraction(
+      {
+        model: "local-coder-7b",
+        systemInstruction: "sys",
+        steps: [{ type: "user_input", content: [{ type: "text", text: "Hello local" }] }],
+        tools: [],
+      },
+      "mock-local",
+    );
+    expect(localRes.outputText).toBe("Handled locally without Gemini-specific fields");
+
+    // Gemini must unwrap its own provider_state back to thought, and skip foreign provider_state
+    await gateway.generateInteraction(
+      {
+        model: "gemini-3.8-flash",
+        systemInstruction: "sys",
+        steps: [
+          { type: "user_input", content: [{ type: "text", text: "Continue" }] },
+          {
+            type: "provider_state",
+            provider: "gemini",
+            stateType: "thought",
+            payload: { signature: "opaque_gem_sig_123==" },
+          },
+          {
+            type: "provider_state",
+            provider: "mock-local",
+            stateType: "kv_cache_hint",
+            payload: { slot: 7 },
+          },
+        ],
+        tools: [],
+      },
+      "gemini",
+    );
+
+    const wireSteps = sentToGemini[0]?.input as Array<Record<string, unknown>>;
+    expect(wireSteps).toEqual([
+      { type: "user_input", content: [{ type: "text", text: "Continue" }] },
+      { type: "thought", signature: "opaque_gem_sig_123==" },
+    ]);
   });
 });
