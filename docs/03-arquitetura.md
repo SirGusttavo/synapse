@@ -285,29 +285,37 @@ synapse/
 │   │   ├── main.ts                      # Entrypoint binario da CLI
 │   │   ├── commands/                    # Subcomandos (run, exec, audit, config, status)
 │   │   └── prompts/                     # Implementacao CLI do IApprovalHandler
-│   ├── core/                            # Tipos compartilhados, erros tipados e runtime
-│   │   ├── errors.ts                    # Hierarquia de erros (SynapseError, PolicyError, etc.)
+│   ├── kernel/                          # Contratos puros e primitivos (zero deps de modulos)
+│   │   ├── index.ts
+│   │   ├── types.ts                     # Contratos comuns (ToolDefinition, ExecutionResult)
+│   │   ├── errors.ts                    # Hierarquia tipada SynapseError
 │   │   ├── events.ts                    # Event bus tipado para observabilidade/UI futura
-│   │   ├── runtime.ts                   # Orquestrador central (composicao dos modulos)
-│   │   └── types.ts                     # Contratos comuns (ToolDefinition, ExecutionResult)
+│   │   ├── contracts.ts                 # Contratos compartilhados (WorkspacePathInspector)
+│   │   └── version.ts                   # Fonte unica de versao (SYNAPSE_VERSION)
+│   ├── runtime/                         # Composition root desacoplado do kernel
+│   │   ├── index.ts
+│   │   └── runtime.ts                   # SynapseRuntime (composicao dos modulos)
 │   ├── config/                          # Carregamento, defaults e schemas Zod de config
+│   │   ├── jsonc.ts
 │   │   ├── schema.ts
 │   │   └── loader.ts
 │   ├── storage/                         # Persistencia SQLite (node:sqlite) e migrations
-│   │   ├── database.ts                  # Conexao e executor de migrations SQL
-│   │   ├── migrations/                  # Scripts SQL versionados
+│   │   ├── database.ts                  # Conexao, PRAGMA busy_timeout, WAL e ACLs NTFS
+│   │   ├── migrations/                  # Scripts SQL versionados + index.ts centralizado
 │   │   └── repositories/                # Repositorios (sessions, tasks, audit)
 │   └── modules/
-│       ├── agent-gateway/               # Comunicacao com provedores de IA
+│       ├── agent-gateway/               # Comunicacao agnostica com provedores de IA
 │       │   ├── index.ts
-│       │   ├── types.ts                 # IAgentProvider, SynapseMessage, ToolCall
-│       │   ├── gateway.ts               # Gerenciador de provedores e sessoes
-│       │   ├── agent-loop.ts            # Ciclo de tool calling com limite de passos
-│       │   └── providers/               # Adaptadores concretos (Fase 3 / Fase 5)
+│       │   ├── types.ts                 # IAgentProvider, ProviderMetadata, provider_state
+│       │   ├── gateway.ts               # Registro de provedores, retries e timeouts
+│       │   ├── context-manager.ts       # Janela de contexto por ciclo e reconciliacao
+│       │   ├── schema-converter.ts      # Zod -> JSON Schema + mapeamento reversivel
+│       │   ├── tool-dispatcher.ts       # Idempotencia SHA-256 + preservacao de data
+│       │   ├── agent-loop.ts            # Ciclo de tool calling com tetos de sessao
+│       │   └── providers/               # Adaptadores concretos (gemini.provider.ts)
 │       ├── execution-engine/            # Despacho, timeout, processos e registry
 │       │   ├── index.ts
-│       │   ├── types.ts
-│       │   ├── engine.ts
+│       │   ├── engine.ts                # Redaction de stdout, stderr, errorMessage e data
 │       │   ├── tool-registry.ts
 │       │   └── process-runner.ts        # Controle de processos e kill tree multiplataforma
 │       ├── shell-manager/               # Adaptadores de shell isolados
@@ -315,24 +323,29 @@ synapse/
 │       │   ├── types.ts                 # IShellAdapter
 │       │   ├── manager.ts
 │       │   └── adapters/
-│       │       └── powershell.adapter.ts # Prioridade Windows (Fase 1)
-│       ├── file-manager/                # Operacoes controladas de arquivos (Fase 2)
+│       │       └── powershell.adapter.ts # Prioridade Windows
+│       ├── file-manager/                # Operacoes tipadas de arquivos
 │       │   ├── index.ts
-│       │   ├── workspace-guard.ts       # Resolucao canonica e confinamento ao workspace
 │       │   ├── manager.ts
 │       │   └── tools.ts                 # Definicoes de tools expostas ao agente
-│       ├── git-manager/                 # Operacoes Git com pre-flight checks (Fase 2)
+│       ├── git-validators/              # Validadores puros Git (depende apenas de kernel)
 │       │   ├── index.ts
-│       │   ├── preflight.ts
+│       │   └── validators.ts            # Ref, URL, local config, paths via inspector
+│       ├── git-manager/                 # Operacoes Git com pre-flight checks
+│       │   ├── index.ts
+│       │   ├── preflight.ts             # Contencao de hooks (dir externo restrito)
 │       │   ├── manager.ts
 │       │   └── tools.ts
 │       ├── security/                    # Politicas, validacao, aprovacoes e credenciais
 │       │   ├── index.ts
-│       │   ├── types.ts                 # IPolicyEngine, IApprovalHandler, PolicyDecision
-│       │   ├── policy-engine.ts
-│       │   ├── command-analyzer.ts      # Analise estruturada de argumentos e efeitos
-│       │   ├── env-sanitizer.ts         # Scrubbing de variaveis sensiveis
-│       │   └── redactor.ts              # Redaction centralizada de segredos
+│       │   ├── types.ts                 # IPolicyEngine, IApprovalHandler, inputDigest
+│       │   ├── policy-config.ts         # Schema Zod .strict() de .synapse/policy.jsonc
+│       │   ├── policy-registry.ts       # OperationPolicyRegistry + classificadores plugaveis
+│       │   ├── policy-engine.ts         # Orquestrador fail-closed e revalidacao TOCTOU
+│       │   ├── workspace-guard.ts       # Resolucao canonica, reparse points e hardlinks
+│       │   ├── command-analyzer.ts      # Analise estruturada de comandos PowerShell
+│       │   ├── env-sanitizer.ts         # Scrubbing de variaveis sensiveis (incl. PEM/JWT)
+│       │   └── redactor.ts              # Redaction centralizada (incl. PEM e JWT avulsos)
 │       ├── task-manager/                # Ciclo de vida, estados e locks de concorrencia
 │       │   ├── index.ts
 │       │   ├── state-machine.ts
@@ -342,15 +355,19 @@ synapse/
 │           ├── index.ts
 │           ├── logger.ts                # Configuracao Pino com redaction
 │           └── audit-service.ts         # Gravacao e consulta de eventos no SQLite
+├── docs/
+│   ├── adr/                             # Architecture Decision Records (ADR-001..003)
+│   ├── design/                          # Analise visual de referencias (visual-reference-analysis.md)
+│   └── 09-preparacao-etapa-2.md         # Blueprint tecnico da Etapa 2
 ├── tests/                               # Testes automatizados (Vitest)
-│   ├── unit/                            # Testes isolados por modulo (espelhando src/)
-│   ├── integration/                     # Testes com PowerShell/FS/Git em temp dirs
-│   └── security/                        # Testes adversariais (traversal, injecao, leaks)
-├── package.json                         # A ser criado na Fase 1
-├── tsconfig.json                        # A ser criado na Fase 1
-└── vitest.config.ts                     # A ser criado na Fase 1
+│   ├── unit/                            # Testes isolados por modulo
+│   ├── integration/                     # Testes com PowerShell/FS/Git/AgentLoop em temp dirs
+│   └── security/                        # Testes adversariais (traversal, injecao, leaks, policy)
+├── package.json
+├── tsconfig.json
+└── vitest.config.ts
 ```
 
 ### Convenções Estruturais
-- **Sem dependências circulares:** o grafo de dependências entre módulos deve ser estritamente acíclico (`cli` -> `core/runtime` -> `modules/*` -> `storage`/`config`).
-- **Artefatos de runtime fora do Git:** bancos SQLite locais (ex.: `.synapse/synapse.db`), logs locais e arquivos `.env` serão ignorados no `.gitignore` (a ser criado na Fase 1) para impedir commit acidental de dados sensíveis ou estado local.
+- **Grafo estritamente acíclico (verificado estaticamente — 0 ciclos de arquivo e 0 ciclos de módulo):** `cli` $\to$ `runtime` $\to$ `modules/*` $\to$ `storage` / `config` / `git-validators` $\to$ `kernel` (`src/kernel/` possui zero dependências internas de saída).
+- **Artefatos de runtime fora do Git:** bancos SQLite locais (ex.: `.synapse/synapse.db*`), logs locais e arquivos `.env` permanecem ignorados no `.gitignore` para impedir commit acidental de dados sensíveis ou estado local.

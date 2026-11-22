@@ -53,7 +53,20 @@ Para evitar qualquer conflito entre essas diretrizes, o plano adota **Segurança
 
 ---
 
-### FASE 4 — Segurança, Aprovações e Auditoria Completa
+### ETAPA 1 — Estabilização Estrutural, Desacoplamento do Kernel e Preparação para Evolução *(Concluída Localmente)*
+- [x] Análise visual e comparativa das 9 referências de produto documentada em [`docs/design/visual-reference-analysis.md`](design/visual-reference-analysis.md).
+- [x] Estabilização SQLite: `PRAGMA busy_timeout = 5000`, `ALL_MIGRATIONS` centralizado sem ciclo, migration `003-session-indexes` (`idx_tasks_session_id`, `idx_audit_session_id`), `AuditQueryFilter.sessionId` + `synapse audit --session` e testes de concorrência/`SQLITE_BUSY`.
+- [x] Separação entre `src/kernel/` (contratos puros com 0 dependências internas) e `src/runtime/` (*composition root*), eliminando o ciclo `core <-> modules/*`.
+- [x] Extração de `src/modules/git-validators/` (depende apenas de `src/kernel/`), eliminando o ciclo `security <-> git-manager`, com endurecimento de permissões do diretório externo vazio de hooks.
+- [x] Modularização do `PolicyEngine` via `OperationPolicyRegistry` e suporte a `.synapse/policy.jsonc` validado com Zod `.strict()` (*fail-closed*, precedência *most-restrictive wins*, proteção contra escalação de privilégio).
+- [x] Ampliação do `Redactor` e `EnvSanitizer` para blocos PEM de chaves privadas (multiline/truncados) e JWTs avulsos sem falsos positivos.
+- [x] Desacoplamento do contrato `IAgentProvider` (`ProviderMetadata` com `maxContextTokens: number | null`, `provider_state` opaco e encapsulamento de `store: false` no `GeminiProvider`).
+- [x] Preservação de `ExecutionResult.data` sanitizado (`redactValue`) e limitado por `maxToolResultChars` do `ExecutionEngine` até o `ToolCallDispatcher`/`AgentLoop`.
+- [x] Alinhamento de versão (`SYNAPSE_VERSION = "0.3.0"` e `package.json`), ADRs (`docs/adr/ADR-001..003`) e blueprint técnico da Etapa 2 (`docs/09-preparacao-etapa-2.md`).
+
+---
+
+### FASE 4 / ETAPA 2+ — Evolução de Produto (`ProjectRegistry`, `WorkEngine`, `MemoryStore`, `ContextBridge`) e Endurecimento Final
 - **Escopo técnico:**
   - Motor completo de política configurável (arquivo de política por workspace + política global do usuário, com precedência segura).
   - `CommandAnalyzer` aprofundado para análise estrutural de comandos PowerShell, argumentos, redirecionamentos e operações em lote.

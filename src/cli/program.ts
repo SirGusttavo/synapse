@@ -2,6 +2,7 @@ import { Command } from "commander";
 import type { LogLevel } from "../config/schema.js";
 import { SynapseError } from "../kernel/errors.js";
 import type { OperationCategory, TaskStatus } from "../kernel/types.js";
+import { SYNAPSE_VERSION } from "../kernel/version.js";
 import type { IAgentProvider } from "../modules/agent-gateway/index.js";
 import type { IApprovalHandler } from "../modules/security/index.js";
 import { SynapseRuntime } from "../runtime/runtime.js";
@@ -123,7 +124,7 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
   program
     .name("synapse")
     .description("SYNAPSE — Universal AI Agent Execution & Orchestration Platform")
-    .version("0.3.0")
+    .version(SYNAPSE_VERSION)
     .exitOverride();
 
   addCommonOptions(

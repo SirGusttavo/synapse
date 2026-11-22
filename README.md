@@ -11,36 +11,39 @@
 - **Fase 0 (Discovery e Arquitetura):** Concluída, aprovada e publicada no GitHub ([08 — Decisões Arquiteturais](docs/08-decisoes-pendentes.md)).
 - **Fase 1 (Core & Auditoria de Segurança):** Concluída, auditada e publicada no GitHub.
 - **Fase 2 (WorkspaceLock, File Manager, Git Manager & Auditoria Complementar):** Concluída, auditada e publicada no GitHub.
-- **Fase 3 (Agent Gateway & Google Gemini Interactions API):** Concluída localmente — aguardando revisão para avançar à Fase 4.
+- **Fase 3 (Agent Gateway & Google Gemini Interactions API):** Concluída e auditada localmente.
+- **Etapa 1 (Estabilização Estrutural, Desacoplamento do Kernel e Preparação para Evolução):** Concluída localmente — grafo acíclico (`src/kernel/` vs `src/runtime/` + `src/modules/git-validators/`), SQLite endurecido (`busy_timeout` + índices de sessão), `PolicyEngine` extensível com `.synapse/policy.jsonc`, `Redactor` ampliado (PEM + JWT), `IAgentProvider` agnóstico com `ProviderMetadata`/`provider_state`, preservação de `ExecutionResult.data`, análise visual e blueprint da Etapa 2.
 - **Repositório oficial:** `https://github.com/SirGusttavo/synapse.git`
 
-## O que está implementado (Fases 1, 2 e 3)
+## O que está implementado (Fases 1–3 + Etapa 1)
 
+- **Kernel Puro & Composition Root Acíclico** (`src/kernel/`, `src/runtime/`):
+  - `src/kernel/` concentra exclusivamente tipos de domínio, hierarquia de erros, `SynapseEventBus`, contratos compartilhados (`ResolvedWorkspacePath`, `WorkspacePathInspector`) e `SYNAPSE_VERSION` (`0.3.0`), sem qualquer dependência de módulos concretos;
+  - `src/runtime/` encapsula o *composition root* (`SynapseRuntime`), mantendo 0 ciclos de arquivo e 0 ciclos de módulo.
 - **Configuração JSON/JSONC validada com Zod** (`src/config/`) com suporte a `.synapse/config.jsonc` e carregamento isolado de `.env` local (`D-02`, `D-03`).
-- **Persistência local com `node:sqlite` e Proteção de DACLs NTFS** (`src/storage/`):
-  - Migrations versionadas (`tasks`, `audit_events`, `agent_sessions`, `agent_steps`, `agent_tool_calls`);
+- **Persistência local com `node:sqlite`, `busy_timeout` e Proteção de DACLs NTFS** (`src/storage/`):
+  - Migrations centralizadas em `src/storage/migrations/index.ts` (`001` inicial, `002` sessões/passos/tool calls, `003` índices `idx_tasks_session_id` e `idx_audit_session_id`), `PRAGMA busy_timeout = 5000`, `PRAGMA synchronous = NORMAL` em modo WAL, detecção explícita de `SQLITE_BUSY` em `StorageError` e filtro `AuditQueryFilter.sessionId` (`synapse audit --session <id>`);
   - No Windows (`win32`), aplica DACLs NTFS estritas via `icacls.exe` (`shell: false`), removendo ACEs herdadas (`/inheritance:r`) e concedendo `(OI)(CI)F` exclusivamente à conta proprietária, `NT AUTHORITY\SYSTEM` (`*S-1-5-18`) e `BUILTIN\Administrators` (`*S-1-5-32-544`) sobre `.synapse/` e os arquivos `synapse.db`, `-wal`, `-shm` e `-journal` (mantendo `0o700`/`0o600` para ambientes POSIX).
-- **Security Baseline & Revalidação Pré-Mutação** (`src/modules/security/`):
-  - `Redactor` centralizado para mascarar tokens/chaves/senhas em textos e objetos;
-  - `EnvSanitizer` bloqueando propagação de segredos aos processos filhos (por chave e por padrão de valor, incluindo `GEMINI_API_KEY`);
+- **Security Baseline Extensível, `.synapse/policy.jsonc` & Revalidação Pré-Mutação** (`src/modules/security/`):
+  - `Redactor` centralizado mascarando blocos PEM de chaves privadas (inclusive truncados), JWTs avulsos, Bearer tokens, chaves de API, credenciais em URLs e atribuições `key=value` sem falsos positivos;
+  - `EnvSanitizer` bloqueando propagação de segredos aos processos filhos (por chave e por padrão de valor, incluindo PEM, JWT e `GEMINI_API_KEY`);
   - `WorkspaceGuard` impedindo escape do workspace (traversal, junctions NTFS, reparse points, hardlinks `nlink > 1`, UNC) e acesso a arquivos sensíveis (`.env`, chaves privadas, `.synapse/synapse.db*`) ou mutação direta de `.git/`;
   - `CommandAnalyzer` com análise estrutural de comandos, quebras de linha, subexpressões, flags e ofuscação;
-  - `PolicyEngine` (*default-deny*, `D-06` com `file.delete` em `HUMAN_APPROVAL`, snapshot imutável congelado, `inputDigest` SHA-256 de uso único e `revalidateAuthorized` imediatamente antes de operações mutáveis).
+  - `PolicyEngine` modularizado com `OperationPolicyRegistry` (classificadores plugáveis `shell`, `file`, `git` + extensibilidade para futuras categorias), suporte a `.synapse/policy.jsonc` validado com Zod `.strict()` (*fail-closed* em caso de erro; precedência *most-restrictive wins* entre política global e do projeto; impossível enfraquecer `DENIED` ou tetos do kernel), snapshot congelado (`deepFreeze`), `inputDigest` SHA-256 de uso único e `revalidateAuthorized`.
 - **Concorrência Controlada (`WorkspaceLock`)** (`src/modules/task-manager/workspace-lock.ts`):
   - Trava Reader-Writer (RWLock) justa em ordem FIFO por caminho canônico do workspace no mesmo processo Node.js (leituras simultâneas permitidas; mutações de arquivo, Git e shell estritamente exclusivas).
 - **File Manager Tipado (7 ferramentas sem `shell.exec`)** (`src/modules/file-manager/`):
   - `file.list`, `file.read`, `file.create`, `file.edit`, `file.search`, `file.move`, `file.delete` com gravação atômica, detecção de binários, bloqueio de hardlinks externos e confinamento ao workspace.
-- **Git Manager Tipado (13 ferramentas com `shell: false` e contenção de hooks/configs)** (`src/modules/git-manager/`):
-  - `git.status`, `git.diff`, `git.log`, `git.branch`, `git.tag`, `git.init`, `git.clone`, `git.checkout`, `git.add`, `git.commit`, `git.pull`, `git.push`, `git.merge`;
-  - `GitPreflight` com defesa contra *option injection*, bloqueio de configurações locais maliciosas (`filter.*`, `core.sshCommand`, `credential.helper` local, `url.*.insteadOf`), bloqueio de stage/commit de arquivos sensíveis e diretório externo vazio controlado pelo SYNAPSE para `core.hooksPath`.
-- **Agent Gateway & Google Gemini Interactions API (`D-01`)** (`src/modules/agent-gateway/`):
-  - `GeminiProvider` sobre o SDK oficial `@google/genai` utilizando a **Interactions API (`ai.interactions.create`)** em **modo stateless (`store: false`, sem `previous_interaction_id`)**;
-  - Modelo padrão configurável **`gemini-3.8-flash`** (via `.synapse/config.jsonc`, `SYNAPSE_AGENT_MODEL` ou `--model`);
-  - `ToolSchemaConverter` convertendo as 21 ferramentas Zod para schemas JSON compatíveis com o Gemini (`io: "input"`) e mapeamento explícito reversível (`file.read` $\leftrightarrow$ `file__read`) com detecção de colisão;
-  - `ContextManager` preservando integralmente etapas `user_input`, `thought` (incluindo `signature` criptográfica opaca intocada pelo `Redactor`), `function_call`, `function_result` e `model_output`, com truncamento inteligente atômico por ciclo completo de *function calling*, reconciliação de ciclos interrompidos e omissão total de `thought`/`signature` na CLI e nos logs;
-  - `ToolCallDispatcher` e `AgentLoop` garantindo execução sequencial obrigatória via `TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine`, deduplicação persistente em `agent_tool_calls` vinculada ao digest **SHA-256 (`args_digest`)** dos argumentos originais validados e canonicalizados em memória antes da redaction (sem persistir argumentos sensíveis em texto puro), bloqueio contra reexecução automática de chamadas interrompidas (`IN_PROGRESS`/`INDETERMINATE`) e tetos rigorosos (`maxIterations`, `maxToolCalls`, `maxSessionTokens`).
+- **Validadores Git Independentes & Git Manager Tipado (13 ferramentas)** (`src/modules/git-validators/`, `src/modules/git-manager/`):
+  - `src/modules/git-validators/` isola validadores puros (`assertSafeGitRef`, `assertSafeCloneUrl`, `detectDangerousLocalConfigEntries`, `assertSafeGitPathsWithInspector`) dependendo exclusivamente de `src/kernel/`;
+  - `git.status`, `git.diff`, `git.log`, `git.branch`, `git.tag`, `git.init`, `git.clone`, `git.checkout`, `git.add`, `git.commit`, `git.pull`, `git.push`, `git.merge` com `shell: false` e diretório de hooks vazio por usuário com ACLs restritivas fora do workspace.
+- **Agent Gateway Agnóstico de Provedor & Google Gemini Interactions API (`D-01`)** (`src/modules/agent-gateway/`):
+  - Contrato `IAgentProvider` desacoplado de detalhes da Interactions API, com `ProviderMetadata` (`locality`, `costClass`, `capabilities` com `maxContextTokens: number | null`) e envelope opaco `provider_state` para estado criptográfico específico de provedor;
+  - `GeminiProvider` encapsula internamente o modo stateless (`store: false`, sem `previous_interaction_id`) sobre `@google/genai` e traduz `thought` $\leftrightarrow$ `provider_state` byte-a-byte sem regex redaction, mantendo `gemini-3.8-flash` como modelo padrão configurável;
+  - `ToolSchemaConverter` convertendo as 21 ferramentas Zod para schemas JSON compatíveis e mapeamento reversível (`file.read` $\leftrightarrow$ `file__read`) com detecção de colisão;
+  - `ExecutionEngine` + `ToolCallDispatcher` preservam `ExecutionResult.data` validado, sanitizado (`redactValue`) e limitado por `maxToolResultChars` até o `AgentLoop`, mantendo deduplicação persistente por SHA-256 (`args_digest`), proteção contra reexecução de `IN_PROGRESS`/`INDETERMINATE` e tetos de sessão (`maxIterations`, `maxToolCalls`, `maxSessionTokens`).
 - **Auditoria e Logging Estruturado** (`src/modules/audit/`): Pino (JSON com redaction em `stderr`) + trilha append-only em SQLite.
-- **CLI desacoplada** (`src/cli/`) consumindo a fachada `SynapseRuntime` (`src/core/runtime.ts`).
+- **CLI desacoplada** (`src/cli/`) consumindo a fachada `SynapseRuntime` (`src/runtime/runtime.ts`).
 
 ---
 
@@ -121,6 +124,9 @@ $env:SYNAPSE_LIVE_GEMINI_TESTS="1"; npm test
 | [06 — Riscos e Limitações](docs/06-riscos-limitacoes.md) | Riscos técnicos, operacionais, de segurança, de custos e limitações conhecidas |
 | [07 — Roadmap Técnico e Critérios do MVP](docs/07-roadmap-mvp.md) | Plano em fases (0 a 5), estratégia de segurança incremental e critérios objetivos de aceitação |
 | [08 — Decisões Arquiteturais](docs/08-decisoes-pendentes.md) | Registro das decisões aprovadas (D-01 a D-07) |
+| [09 — Preparação Arquitetural da Etapa 2](docs/09-preparacao-etapa-2.md) | Blueprint técnico e contratos de fronteira para `ProjectRegistry`, `WorkEngine`, `MemoryStore` e `ContextBridge` |
+| [Análise Visual de Referências](docs/design/visual-reference-analysis.md) | Análise individual e comparativa das 9 referências visuais e diretrizes de design do workspace |
+| [ADRs (`docs/adr/`)](docs/adr/ADR-001-kernel-runtime-separation.md) | Registros de decisão arquitetural (`ADR-001` Kernel/Runtime, `ADR-002` PolicyEngine, `ADR-003` Gateway Agnóstico) |
 
 ---
 
