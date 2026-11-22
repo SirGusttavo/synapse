@@ -29,7 +29,10 @@ import { createFileTools, FileManager } from "../modules/file-manager/index.js";
 import { createGitTools, GitManager } from "../modules/git-manager/index.js";
 import {
   type IApprovalHandler,
+  loadWorkspacePolicy,
   NonInteractiveApprovalHandler,
+  type OperationPolicyRegistry,
+  type PolicyDocument,
   PolicyEngine,
 } from "../modules/security/index.js";
 import {
@@ -54,11 +57,15 @@ export interface CreateRuntimeOptions extends LoadConfigOptions {
   agentProvider?: IAgentProvider;
   logDestination?: DestinationStream;
   inMemoryDb?: boolean;
+  globalPolicy?: PolicyDocument | null;
+  projectPolicy?: PolicyDocument | null;
+  policyRegistry?: OperationPolicyRegistry;
 }
 
 export interface SystemStatusReport {
   workspaceDir: string;
   configFilePath: string | null;
+  policyFilePath: string | null;
   dbPath: string;
   securityMode: SynapseConfig["security"]["mode"];
   singleFileDeletePermission: SynapseConfig["security"]["singleFileDeletePermission"];
@@ -76,6 +83,7 @@ export interface SystemStatusReport {
 export class SynapseRuntime {
   public readonly config: SynapseConfig;
   public readonly configFilePath: string | null;
+  public readonly policyFilePath: string | null;
   public readonly eventBus: SynapseEventBus;
   public readonly logger: Logger;
   public readonly auditService: AuditService;
@@ -96,6 +104,7 @@ export class SynapseRuntime {
   private constructor(params: {
     config: SynapseConfig;
     configFilePath: string | null;
+    policyFilePath: string | null;
     database: SynapseDatabase;
     eventBus: SynapseEventBus;
     logger: Logger;
@@ -114,6 +123,7 @@ export class SynapseRuntime {
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
+    this.policyFilePath = params.policyFilePath;
     this.database = params.database;
     this.eventBus = params.eventBus;
     this.logger = params.logger;
@@ -134,6 +144,12 @@ export class SynapseRuntime {
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
     const loaded = loadConfig(options);
     const { config, configFilePath } = loaded;
+
+    // Fail-closed: if .synapse/policy.jsonc exists and is invalid, ConfigError aborts initialization before opening resources
+    const workspacePolicyResult =
+      options.projectPolicy !== undefined
+        ? { policy: options.projectPolicy, policyFilePath: null }
+        : loadWorkspacePolicy(config.workspaceDir);
 
     const dbPath = options.inMemoryDb ? ":memory:" : config.dbPath;
     const database = new SynapseDatabase(dbPath);
@@ -163,6 +179,9 @@ export class SynapseRuntime {
       workspaceDir: config.workspaceDir,
       securityConfig: config.security,
       approvalHandler: resolvedApprovalHandler,
+      registry: options.policyRegistry,
+      globalPolicy: options.globalPolicy ?? null,
+      projectPolicy: workspacePolicyResult.policy,
     });
 
     const processRunner = options.processRunner ?? new NodeProcessRunner();
@@ -243,6 +262,7 @@ export class SynapseRuntime {
     return new SynapseRuntime({
       config,
       configFilePath,
+      policyFilePath: workspacePolicyResult.policyFilePath,
       database,
       eventBus,
       logger,
@@ -335,6 +355,7 @@ export class SynapseRuntime {
     return {
       workspaceDir: this.config.workspaceDir,
       configFilePath: this.configFilePath,
+      policyFilePath: this.policyFilePath,
       dbPath: this.database.dbPath,
       securityMode: this.config.security.mode,
       singleFileDeletePermission: this.config.security.singleFileDeletePermission,
