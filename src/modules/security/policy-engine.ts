@@ -3,9 +3,9 @@ import { PolicyDeniedError } from "../../kernel/errors.js";
 import type { ApprovalStatus, OperationRequest, PermissionLevel } from "../../kernel/types.js";
 import {
   assertSafeCloneUrl,
-  assertSafeGitPaths,
+  assertSafeGitPathsWithInspector,
   assertSafeGitRef,
-} from "../git-manager/preflight.js";
+} from "../git-validators/index.js";
 import { analyzeShellCommand } from "./command-analyzer.js";
 import { redactValue } from "./redactor.js";
 import {
@@ -421,10 +421,16 @@ export class PolicyEngine implements IPolicyEngine {
           }
           if (Array.isArray(input.paths)) {
             const paths = input.paths.filter((p): p is string => typeof p === "string");
-            assertSafeGitPaths(this.workspaceDir, canonicalWorkingDirectory, paths, {
-              allowOutsideWorkspace: this.securityConfig.allowOutsideWorkspace,
-              forbidSensitive: true,
-            });
+            assertSafeGitPathsWithInspector(
+              this.workspaceDir,
+              canonicalWorkingDirectory,
+              paths,
+              {
+                allowOutsideWorkspace: this.securityConfig.allowOutsideWorkspace,
+                forbidSensitive: true,
+              },
+              inspectWorkspacePath,
+            );
           }
           return {
             level: "AUTO",
@@ -599,10 +605,16 @@ export class PolicyEngine implements IPolicyEngine {
               detectedRisks: ["invalid_git_paths"],
             };
           }
-          assertSafeGitPaths(this.workspaceDir, canonicalWorkingDirectory, paths, {
-            allowOutsideWorkspace: this.securityConfig.allowOutsideWorkspace,
-            forbidSensitive: true,
-          });
+          assertSafeGitPathsWithInspector(
+            this.workspaceDir,
+            canonicalWorkingDirectory,
+            paths,
+            {
+              allowOutsideWorkspace: this.securityConfig.allowOutsideWorkspace,
+              forbidSensitive: true,
+            },
+            inspectWorkspacePath,
+          );
           return {
             level: "CONDITIONAL",
             reasons: ["Staging files with git.add requires conditional validation"],
