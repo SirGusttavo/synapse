@@ -4,7 +4,7 @@ import type {
   ISessionRepository,
 } from "../../storage/repositories/session-repository.js";
 import type { ToolRegistry } from "../execution-engine/tool-registry.js";
-import { redactText } from "../security/redactor.js";
+import { redactText, redactValue } from "../security/redactor.js";
 import type { TaskManager } from "../task-manager/manager.js";
 import type { ToolSchemaConverter } from "./schema-converter.js";
 import type { FunctionResultProtocolStep, ProviderToolCallRequest } from "./types.js";
@@ -23,6 +23,7 @@ export interface DispatchedToolCallOutcome {
   taskId: string | null;
   status: AgentToolCallPersistenceStatus;
   deduplicated: boolean;
+  structuredData?: Record<string, unknown>;
 }
 
 function truncateString(text: string, maxChars: number): { text: string; truncated: boolean } {
@@ -32,6 +33,51 @@ function truncateString(text: string, maxChars: number): { text: string; truncat
   return {
     text: `${text.slice(0, maxChars)}\n...[TRUNCATED_FOR_CONTEXT_BUDGET]`,
     truncated: true,
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validates, recursively redacts and bounds `ExecutionResult.data` against `maxChars`
+ * before persisting in SQLite or returning to the model in `function_result.result.data`.
+ */
+function sanitizeAndBoundStructuredData(
+  rawData: unknown,
+  maxChars: number,
+): { data?: Record<string, unknown>; dataTruncated: boolean } {
+  if (!isPlainRecord(rawData)) {
+    return { dataTruncated: false };
+  }
+
+  const redacted = redactValue(rawData);
+  if (!isPlainRecord(redacted)) {
+    return { dataTruncated: false };
+  }
+
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(redacted) ?? "{}";
+  } catch {
+    return {
+      data: { _error: "Unserializable structured tool data omitted" },
+      dataTruncated: true,
+    };
+  }
+
+  if (serialized.length <= maxChars) {
+    return { data: redacted, dataTruncated: false };
+  }
+
+  return {
+    data: {
+      _truncated: true,
+      originalChars: serialized.length,
+      preview: `${serialized.slice(0, maxChars)}...[TRUNCATED_FOR_CONTEXT_BUDGET]`,
+    },
+    dataTruncated: true,
   };
 }
 
@@ -173,6 +219,9 @@ export class ToolCallDispatcher {
 
       if (existing.sanitizedResultJson !== null) {
         const cachedResult = JSON.parse(existing.sanitizedResultJson) as Record<string, unknown>;
+        const cachedStructuredData = isPlainRecord(cachedResult.data)
+          ? cachedResult.data
+          : undefined;
         return {
           functionResultStep: {
             type: "function_result",
@@ -185,6 +234,7 @@ export class ToolCallDispatcher {
           taskId: existing.taskId,
           status: existing.status,
           deduplicated: true,
+          ...(cachedStructuredData !== undefined ? { structuredData: cachedStructuredData } : {}),
         };
       }
     }
@@ -371,6 +421,9 @@ export class ToolCallDispatcher {
       redactText(outcome.result?.stderr ?? ""),
       this.maxToolResultChars,
     );
+    const boundedData = isDenied
+      ? { data: undefined, dataTruncated: false }
+      : sanitizeAndBoundStructuredData(outcome.result?.data, this.maxToolResultChars);
 
     const sanitizedResultPayload: Record<string, unknown> = isDenied
       ? {
@@ -391,7 +444,10 @@ export class ToolCallDispatcher {
             Boolean(outcome.result?.stdoutTruncated) ||
             Boolean(outcome.result?.stderrTruncated) ||
             stdoutClipped.truncated ||
-            stderrClipped.truncated,
+            stderrClipped.truncated ||
+            boundedData.dataTruncated,
+          ...(boundedData.data !== undefined ? { data: boundedData.data } : {}),
+          ...(boundedData.dataTruncated ? { dataTruncated: true } : {}),
           ...(outcome.result?.errorMessage
             ? { errorMessage: redactText(outcome.result.errorMessage) }
             : {}),
@@ -433,6 +489,7 @@ export class ToolCallDispatcher {
       taskId: outcome.task.id,
       status: persistenceStatus,
       deduplicated: false,
+      ...(boundedData.data !== undefined ? { structuredData: boundedData.data } : {}),
     };
   }
 }

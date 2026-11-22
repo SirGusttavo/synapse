@@ -1,6 +1,6 @@
 import { ExecutionError, PolicyDeniedError, ValidationError } from "../../kernel/errors.js";
 import type { ExecutionResult, ToolExecutionContext } from "../../kernel/types.js";
-import { redactText } from "../security/redactor.js";
+import { redactText, redactValue } from "../security/redactor.js";
 import {
   type AuthorizedOperation,
   computeAuthorizationDigest,
@@ -90,12 +90,17 @@ export class ExecutionEngine {
     };
 
     const rawResult = await tool.execute(parsed.data, context);
+    const sanitizedData =
+      rawResult.data && typeof rawResult.data === "object" && !Array.isArray(rawResult.data)
+        ? (redactValue(rawResult.data) as Record<string, unknown>)
+        : undefined;
 
-    // Ensure captured outputs and errors are always redacted before leaving ExecutionEngine
+    // Ensure captured outputs, structured data and errors are always redacted before leaving ExecutionEngine
     return {
       ...rawResult,
       stdout: redactText(rawResult.stdout),
       stderr: redactText(rawResult.stderr),
+      ...(sanitizedData !== undefined ? { data: sanitizedData } : { data: undefined }),
       errorMessage: rawResult.errorMessage ? redactText(rawResult.errorMessage) : undefined,
     };
   }
