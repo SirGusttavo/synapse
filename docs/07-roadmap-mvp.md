@@ -66,15 +66,27 @@ Para evitar qualquer conflito entre essas diretrizes, o plano adota **Segurança
 
 ---
 
-### FASE 4 / ETAPA 2+ — Evolução de Produto (`ProjectRegistry`, `WorkEngine`, `MemoryStore`, `ContextBridge`) e Endurecimento Final
-- **Escopo técnico:**
-  - Motor completo de política configurável (arquivo de política por workspace + política global do usuário, com precedência segura).
-  - `CommandAnalyzer` aprofundado para análise estrutural de comandos PowerShell, argumentos, redirecionamentos e operações em lote.
-  - `ApprovalBroker` completo com prompt CLI rico (exibindo risco, caminho canônico, comando exato, impacto e opção aprovar/negar com motivo).
-  - Reforço da proteção de credenciais (integração opcional com cofre de credenciais conforme Decisão D-03 + verificação anti-leak em `stdout`/`stderr`/logs/SQLite).
-  - Consulta e filtragem completa da trilha de auditoria via CLI (`synapse audit --session ... --status ...`).
-  - Suíte dedicada `tests/security/` (testes adversariais de path traversal, symlink escape, command injection, vazamento de env, flags destrutivas Git, recusa de aprovação e limites de recursos).
-- **Critério de conclusão da Fase 4:** todos os critérios de aceitação do MVP atendidos e validados por testes automatizados e demonstração real.
+### ETAPA 2 — Work Management & Context Architecture *(Concluída Localmente com Projetos Sintéticos Isolados)*
+- [x] `ProjectRegistry` + Migration `004-projects` com validação de diretório canônico, rejeição de symlinks/UNC, `.synapse/policy.jsonc` *fail-closed*, redaction e isolamento entre projetos.
+- [x] `WorkRepository` + Migration `005-work-management` (`work_items`, `work_tasks`, `work_task_attempts`, `work_events`) com máquinas de estado fechadas, transações `BEGIN IMMEDIATE`, controle otimista CAS (`version`), validação de dependências e eventos/tentativas idempotentes.
+- [x] `Planner` agnóstico de provedor (`IPlanStrategy`, `DeterministicPlanStrategy` offline, validação estrita `WorkPlanSchema` + detecção de ciclos DAG via DFS, proteção contra chamadas de rede sem opt-in).
+- [x] `MemoryStore` + Migration `006-memory-store` (8 categorias por projeto, origem `OBSERVED`/`INFERRED`/`USER_PROVIDED`, redaction pré-persistência, invalidação lógica e exportação Markdown).
+- [x] `ContextBridge` com `RelevancePriorityRecencyStrategy`, orçamento estrito `maxChars`, exclusão de fontes sensíveis e rastreabilidade de seções incluídas/truncadas.
+- [x] `WorkEngine` + `ProjectExecutionScopeFactory` reutilizando `AgentLoop -> ToolCallDispatcher -> TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine` em escopo isolado por projeto, sem fallback pago.
+- [x] `WorkRecoveryService` para recuperação pós-queda sem reexecução automática de tarefas com efeitos colaterais ou tool calls `INDETERMINATE`, com reconciliação humana explícita e teste integrado obrigatório de reinicialização em SQLite em disco.
+- [x] Subcomandos CLI `synapse project` (`add`, `list`, `show`, `archive`) e `synapse work` (`create`, `list`, `show`, `plan`, `status`, `run`, `pause`, `resume`, `reconcile`, `cancel`, `history`) + docs `10`–`12` e ADRs `004`–`006`.
+- [ ] Integração e validação em projeto externo real específico (ex.: THE CUBE) — *pendente de acesso explícito ao diretório e contexto em etapa posterior*.
+
+---
+
+### FASE 4 / ETAPA 3+ — Endurecimento Adicional, Novos Provedores Locais e Validação em Projetos Reais
+- **Escopo técnico planejado (ainda não implementado):**
+  - Validação assistida em projetos externos reais quando disponibilizados explicitamente.
+  - `CommandAnalyzer` aprofundado para análise estrutural avançada de pipelines PowerShell e operações em lote.
+  - Integração opcional com cofre de credenciais do sistema operacional (Decisão D-03).
+  - Estratégias de planejamento assistidas por IA estritamente *opt-in* e suporte a provedores locais (ex.: adaptador OpenAI-compatible/Ollama).
+  - Coordenação de leases multi-processo para cenários com múltiplos processos simultâneos.
+- **Critério de conclusão:** validação integral com novos testes unitários, integração e segurança.
 
 ---
 

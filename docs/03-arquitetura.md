@@ -351,17 +351,25 @@ synapse/
 │       │   ├── state-machine.ts
 │       │   ├── workspace-lock.ts
 │       │   └── manager.ts
+│       ├── project-registry/            # Registro e isolamento de projetos (Etapa 2)
+│       ├── planner/                     # Estrategia deterministica + validacao Zod/DAG (Etapa 2)
+│       ├── memory-store/                # Memoria persistente por projeto com redaction (Etapa 2)
+│       ├── context-bridge/              # Selecao e orcamento rastreavel de contexto (Etapa 2)
+│       ├── work-engine/                 # Orquestracao, relatorios e recuperacao pos-queda (Etapa 2)
 │       └── audit/                       # Trilha de auditoria e logs estruturados
 │           ├── index.ts
 │           ├── logger.ts                # Configuracao Pino com redaction
 │           └── audit-service.ts         # Gravacao e consulta de eventos no SQLite
 ├── docs/
-│   ├── adr/                             # Architecture Decision Records (ADR-001..003)
+│   ├── adr/                             # Architecture Decision Records (ADR-001..006)
 │   ├── design/                          # Analise visual de referencias (visual-reference-analysis.md)
-│   └── 09-preparacao-etapa-2.md         # Blueprint tecnico da Etapa 2
+│   ├── 09-preparacao-etapa-2.md         # Blueprint tecnico da Etapa 2
+│   ├── 10-work-management.md            # Gerenciamento de projetos e trabalhos + guia projetos externos
+│   ├── 11-context-architecture.md       # Arquitetura de MemoryStore e ContextBridge
+│   └── 12-work-lifecycle.md             # Maquinas de estado, CAS e recuperacao pos-queda
 ├── tests/                               # Testes automatizados (Vitest)
 │   ├── unit/                            # Testes isolados por modulo
-│   ├── integration/                     # Testes com PowerShell/FS/Git/AgentLoop em temp dirs
+│   ├── integration/                     # Testes com PowerShell/FS/Git/AgentLoop/Recovery/CLI em temp dirs
 │   └── security/                        # Testes adversariais (traversal, injecao, leaks, policy)
 ├── package.json
 ├── tsconfig.json

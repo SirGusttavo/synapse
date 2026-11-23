@@ -13,17 +13,25 @@
 - **Fase 2 (WorkspaceLock, File Manager, Git Manager & Auditoria Complementar):** Concluída, auditada e publicada no GitHub.
 - **Fase 3 (Agent Gateway & Google Gemini Interactions API):** Concluída e auditada localmente.
 - **Etapa 1 (Estabilização Estrutural, Desacoplamento do Kernel e Preparação para Evolução):** Concluída localmente — grafo acíclico (`src/kernel/` vs `src/runtime/` + `src/modules/git-validators/`), SQLite endurecido (`busy_timeout` + índices de sessão), `PolicyEngine` extensível com `.synapse/policy.jsonc`, `Redactor` ampliado (PEM + JWT), `IAgentProvider` agnóstico com `ProviderMetadata`/`provider_state`, preservação de `ExecutionResult.data`, análise visual e blueprint da Etapa 2.
+- **Etapa 2 (Work Management & Context Architecture):** Concluída localmente e validada com projetos sintéticos isolados — `ProjectRegistry`, `WorkRepository` (transações `BEGIN IMMEDIATE` + CAS otimista + máquinas de estado fechadas), `Planner` determinístico offline com validação Zod/DAG, `MemoryStore` isolado por projeto (8 categorias + origem + redaction + invalidação), `ContextBridge` (seleção por relevância/prioridade/recência + orçamento rastreável), `WorkEngine` com execução isolada por projeto (`ProjectExecutionScopeFactory`), `WorkRecoveryService` (reconciliação sem reexecução cega de efeitos colaterais) e CLI `synapse project` / `synapse work`. *(Integração com projeto externo real THE CUBE permanece pendente por ausência de acesso ao repositório nesta etapa.)*
 - **Repositório oficial:** `https://github.com/SirGusttavo/synapse.git`
 
-## O que está implementado (Fases 1–3 + Etapa 1)
+## O que está implementado (Fases 1–3 + Etapas 1–2)
 
 - **Kernel Puro & Composition Root Acíclico** (`src/kernel/`, `src/runtime/`):
-  - `src/kernel/` concentra exclusivamente tipos de domínio, hierarquia de erros, `SynapseEventBus`, contratos compartilhados (`ResolvedWorkspacePath`, `WorkspacePathInspector`) e `SYNAPSE_VERSION` (`0.3.0`), sem qualquer dependência de módulos concretos;
-  - `src/runtime/` encapsula o *composition root* (`SynapseRuntime`), mantendo 0 ciclos de arquivo e 0 ciclos de módulo.
+  - `src/kernel/` concentra exclusivamente tipos de domínio (incluindo `work-types.ts`), hierarquia de erros, `SynapseEventBus`, contratos compartilhados (`ResolvedWorkspacePath`, `WorkspacePathInspector`) e `SYNAPSE_VERSION` (`0.3.0`), sem qualquer dependência de módulos concretos;
+  - `src/runtime/` encapsula o *composition root* (`SynapseRuntime`) e a fábrica de escopos isolados por projeto (`ProjectExecutionScopeFactory`), mantendo 0 ciclos de arquivo e 0 ciclos de módulo.
 - **Configuração JSON/JSONC validada com Zod** (`src/config/`) com suporte a `.synapse/config.jsonc` e carregamento isolado de `.env` local (`D-02`, `D-03`).
 - **Persistência local com `node:sqlite`, `busy_timeout` e Proteção de DACLs NTFS** (`src/storage/`):
-  - Migrations centralizadas em `src/storage/migrations/index.ts` (`001` inicial, `002` sessões/passos/tool calls, `003` índices `idx_tasks_session_id` e `idx_audit_session_id`), `PRAGMA busy_timeout = 5000`, `PRAGMA synchronous = NORMAL` em modo WAL, detecção explícita de `SQLITE_BUSY` em `StorageError` e filtro `AuditQueryFilter.sessionId` (`synapse audit --session <id>`);
+  - Migrations centralizadas em `src/storage/migrations/index.ts` (`001` inicial, `002` sessões/passos/tool calls, `003` índices de sessão, `004` `projects`, `005` `work_items`/`work_tasks`/`work_task_attempts`/`work_events`, `006` `memory_entries`), `PRAGMA busy_timeout = 5000`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = NORMAL` em modo WAL, detecção explícita de `SQLITE_BUSY` em `StorageError` e filtro `AuditQueryFilter.sessionId` (`synapse audit --session <id>`);
   - No Windows (`win32`), aplica DACLs NTFS estritas via `icacls.exe` (`shell: false`), removendo ACEs herdadas (`/inheritance:r`) e concedendo `(OI)(CI)F` exclusivamente à conta proprietária, `NT AUTHORITY\SYSTEM` (`*S-1-5-18`) e `BUILTIN\Administrators` (`*S-1-5-32-544`) sobre `.synapse/` e os arquivos `synapse.db`, `-wal`, `-shm` e `-journal` (mantendo `0o700`/`0o600` para ambientes POSIX).
+- **Gerenciamento de Projetos, Trabalhos, Memória e Contexto (Etapa 2):**
+  - `ProjectRegistry` (`src/modules/project-registry/`): cadastro, validação de diretório canônico, rejeição de symlinks/UNC, leitura *fail-closed* de `.synapse/policy.jsonc`, arquivamento e isolamento estrito entre projetos;
+  - `WorkRepository` & `WorkEngine` (`src/storage/repositories/work-repository.ts`, `src/modules/work-engine/`): ciclo `CREATE -> PLAN -> VALIDATE -> READY -> EXECUTE -> VERIFY -> COMPLETE` + `PAUSE`/`RESUME`/`BLOCK`/`FAIL`/`CANCEL`, máquinas de estado fechadas, CAS otimista (`version`), histórico de tentativas, eventos idempotentes, relatórios consolidados (`WorkReport`) e execução reutilizando `AgentLoop -> ToolCallDispatcher -> TaskManager -> PolicyEngine -> WorkspaceLock -> ExecutionEngine` por projeto;
+  - `Planner` (`src/modules/planner/`): contrato agnóstico `IPlanStrategy`, estratégia determinística offline (`DeterministicPlanStrategy`), validação estrita Zod + detecção de ciclos DAG e bloqueio por padrão de estratégias de rede;
+  - `MemoryStore` (`src/modules/memory-store/`): 8 categorias estruturadas por projeto, distinção `OBSERVED` / `INFERRED` / `USER_PROVIDED`, redaction obrigatória antes da persistência, invalidação lógica e exportação Markdown;
+  - `ContextBridge` (`src/modules/context-bridge/`): seleção por relevância/prioridade/recência, orçamento estrito `maxChars`, exclusão de fontes sensíveis, redaction defensiva e rastreabilidade de seções truncadas;
+  - `WorkRecoveryService` (`src/modules/work-engine/recovery.ts`): recuperação pós-queda sem reexecução automática de tarefas com efeitos colaterais ou tool calls `INDETERMINATE`, com reconciliação humana explícita (`reconcileTask`).
 - **Security Baseline Extensível, `.synapse/policy.jsonc` & Revalidação Pré-Mutação** (`src/modules/security/`):
   - `Redactor` centralizado mascarando blocos PEM de chaves privadas (inclusive truncados), JWTs avulsos, Bearer tokens, chaves de API, credenciais em URLs e atribuições `key=value` sem falsos positivos;
   - `EnvSanitizer` bloqueando propagação de segredos aos processos filhos (por chave e por padrão de valor, incluindo PEM, JWT e `GEMINI_API_KEY`);
@@ -124,9 +132,12 @@ $env:SYNAPSE_LIVE_GEMINI_TESTS="1"; npm test
 | [06 — Riscos e Limitações](docs/06-riscos-limitacoes.md) | Riscos técnicos, operacionais, de segurança, de custos e limitações conhecidas |
 | [07 — Roadmap Técnico e Critérios do MVP](docs/07-roadmap-mvp.md) | Plano em fases (0 a 5), estratégia de segurança incremental e critérios objetivos de aceitação |
 | [08 — Decisões Arquiteturais](docs/08-decisoes-pendentes.md) | Registro das decisões aprovadas (D-01 a D-07) |
-| [09 — Preparação Arquitetural da Etapa 2](docs/09-preparacao-etapa-2.md) | Blueprint técnico e contratos de fronteira para `ProjectRegistry`, `WorkEngine`, `MemoryStore` e `ContextBridge` |
+| [09 — Preparação Arquitetural da Etapa 2](docs/09-preparacao-etapa-2.md) | Blueprint técnico e contratos de fronteira para a Etapa 2 |
+| [10 — Gerenciamento de Projetos e Trabalhos](docs/10-work-management.md) | `ProjectRegistry`, `WorkRepository`, `Planner`, `WorkEngine`, CLI, guia para projetos externos e limites |
+| [11 — Arquitetura de Memória e Contexto](docs/11-context-architecture.md) | `MemoryStore` (8 categorias, origem, redaction, invalidação) e `ContextBridge` (seleção e orçamento) |
+| [12 — Ciclo de Vida, Concorrência e Recuperação](docs/12-work-lifecycle.md) | Máquinas de estado fechadas, CAS, idempotência e reconciliação pós-queda |
 | [Análise Visual de Referências](docs/design/visual-reference-analysis.md) | Análise individual e comparativa das 9 referências visuais e diretrizes de design do workspace |
-| [ADRs (`docs/adr/`)](docs/adr/ADR-001-kernel-runtime-separation.md) | Registros de decisão arquitetural (`ADR-001` Kernel/Runtime, `ADR-002` PolicyEngine, `ADR-003` Gateway Agnóstico) |
+| [ADRs (`docs/adr/`)](docs/adr/ADR-001-kernel-runtime-separation.md) | Registros de decisão arquitetural (`ADR-001` a `ADR-006`) |
 
 ---
 
