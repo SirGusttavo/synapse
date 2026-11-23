@@ -13,6 +13,7 @@ export {
   MIGRATION_003_SESSION_INDEXES,
   MIGRATION_004_PROJECTS,
   MIGRATION_005_WORK_MANAGEMENT,
+  MIGRATION_006_MEMORY_STORE,
   type Migration,
 } from "./migrations/index.js";
 export {
@@ -20,6 +21,11 @@ export {
   type IAuditRepository,
   SqliteAuditRepository,
 } from "./repositories/audit-repository.js";
+export {
+  type IMemoryRepository,
+  type MemoryQueryFilter,
+  SqliteMemoryRepository,
+} from "./repositories/memory-repository.js";
 export {
   type IProjectRepository,
   type ProjectListFilter,
