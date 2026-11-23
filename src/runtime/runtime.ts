@@ -332,6 +332,7 @@ export class SynapseRuntime {
     const workEngine = new WorkEngine({
       projectRegistry,
       workRepository,
+      sessionRepository,
       planner,
       memoryStore,
       contextBridge,

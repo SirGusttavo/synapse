@@ -11,6 +11,7 @@ import type {
   WorkTaskResult,
 } from "../../kernel/work-types.js";
 import {
+  type ISessionRepository,
   type IWorkRepository,
   TERMINAL_WORK_ITEM_STATUSES,
   TERMINAL_WORK_TASK_STATUSES,
@@ -21,6 +22,11 @@ import type { IMemoryStore } from "../memory-store/index.js";
 import type { IPlanner } from "../planner/index.js";
 import type { IProjectRegistry } from "../project-registry/index.js";
 import { type IApprovalHandler, redactText, redactValue } from "../security/index.js";
+import {
+  type ReconcileTaskDecision,
+  type WorkRecoveryReport,
+  WorkRecoveryService,
+} from "./recovery.js";
 import { buildWorkReport } from "./report-builder.js";
 import type {
   CreateWorkInput,
@@ -33,6 +39,7 @@ import type {
 export interface WorkEngineOptions {
   projectRegistry: IProjectRegistry;
   workRepository: IWorkRepository;
+  sessionRepository?: ISessionRepository;
   planner: IPlanner;
   memoryStore: IMemoryStore;
   contextBridge: IContextBridge;
@@ -40,6 +47,15 @@ export interface WorkEngineOptions {
   approvalHandler?: IApprovalHandler;
   eventBus?: SynapseEventBus;
   availableCapabilities?: string[];
+}
+
+export interface ResumeWorkOptions extends RunWorkOptions {
+  retryFailedTasks?: boolean;
+}
+
+export interface ResumeWorkResult {
+  snapshot: WorkStatusSnapshot;
+  recovery: WorkRecoveryReport | null;
 }
 
 export class WorkEngine {
@@ -52,6 +68,7 @@ export class WorkEngine {
   protected readonly approvalHandler?: IApprovalHandler;
   protected readonly eventBus?: SynapseEventBus;
   protected readonly availableCapabilities: string[];
+  protected readonly recoveryService: WorkRecoveryService;
 
   constructor(options: WorkEngineOptions) {
     this.projectRegistry = options.projectRegistry;
@@ -63,6 +80,11 @@ export class WorkEngine {
     this.approvalHandler = options.approvalHandler;
     this.eventBus = options.eventBus;
     this.availableCapabilities = options.availableCapabilities ?? [];
+    this.recoveryService = new WorkRecoveryService({
+      workRepository: options.workRepository,
+      sessionRepository: options.sessionRepository,
+      eventBus: options.eventBus,
+    });
   }
 
   protected recordEvent(params: {
@@ -997,6 +1019,84 @@ export class WorkEngine {
     }
 
     return this.getWorkStatus(work.id);
+  }
+
+  public recoverWork(workId: string, actor = "recovery-service"): WorkRecoveryReport {
+    return this.recoveryService.recoverWork(workId, actor);
+  }
+
+  public recoverActiveWorks(actor = "recovery-service"): WorkRecoveryReport[] {
+    return this.recoveryService.recoverAllActiveWorks(actor);
+  }
+
+  public reconcileTask(
+    workId: string,
+    taskId: string,
+    decision: ReconcileTaskDecision,
+    actor = "human-operator",
+    note = "",
+  ): WorkTaskRecord {
+    return this.recoveryService.reconcileTask(workId, taskId, decision, actor, note);
+  }
+
+  public async resumeWork(
+    workId: string,
+    options: ResumeWorkOptions = {},
+  ): Promise<ResumeWorkResult> {
+    const actor = options.actor ?? "work-engine";
+    let work = this.getWorkOrThrow(workId);
+
+    if (TERMINAL_WORK_ITEM_STATUSES.has(work.status)) {
+      throw new WorkError(`Cannot resume work '${workId}' in terminal state ${work.status}`, {
+        details: { workId, status: work.status },
+      });
+    }
+
+    const tasksBefore = this.workRepository.listTasksByWork(workId);
+    const hasRunningTasks = tasksBefore.some((t) => t.status === "RUNNING");
+    const hasRunningAttempts = this.workRepository.listRunningAttemptsByWork(workId).length > 0;
+
+    let recovery: WorkRecoveryReport | null = null;
+    if (
+      work.status === "RUNNING" ||
+      work.status === "PLANNING" ||
+      hasRunningTasks ||
+      hasRunningAttempts
+    ) {
+      recovery = this.recoveryService.recoverWork(workId, actor);
+      work = this.getWorkOrThrow(workId);
+    }
+
+    // Never auto-execute if work is BLOCKED awaiting human reconciliation or approval
+    if (work.status === "BLOCKED") {
+      return {
+        snapshot: this.getWorkStatus(work.id),
+        recovery,
+      };
+    }
+
+    if (options.retryFailedTasks) {
+      this.recoveryService.requeueRetryableFailedTasks(work.id, actor);
+      work = this.getWorkOrThrow(work.id);
+      if (work.status === "FAILED") {
+        work = this.workRepository.transitionWorkStatus({
+          workId: work.id,
+          expectedStatus: "FAILED",
+          expectedVersion: work.version,
+          nextStatus: "READY",
+        });
+      }
+    }
+
+    if (work.status !== "READY" && work.status !== "PAUSED") {
+      return {
+        snapshot: this.getWorkStatus(work.id),
+        recovery,
+      };
+    }
+
+    const snapshot = await this.runWork(work.id, options);
+    return { snapshot, recovery };
   }
 
   public getWorkStatus(workId: string): WorkStatusSnapshot {

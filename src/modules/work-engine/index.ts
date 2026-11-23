@@ -3,7 +3,20 @@ export {
   type AgentLoopTaskExecutorOptions,
   type ProjectAgentLoopResolver,
 } from "./agent-task-executor.js";
-export { WorkEngine, type WorkEngineOptions } from "./engine.js";
+export {
+  type ResumeWorkOptions,
+  type ResumeWorkResult,
+  WorkEngine,
+  type WorkEngineOptions,
+} from "./engine.js";
+export {
+  type ReconcileTaskDecision,
+  type RecoveredTaskAction,
+  type RecoveredTaskEntry,
+  type WorkRecoveryReport,
+  WorkRecoveryService,
+  type WorkRecoveryServiceOptions,
+} from "./recovery.js";
 export { buildWorkReport } from "./report-builder.js";
 export type {
   CreateWorkInput,
