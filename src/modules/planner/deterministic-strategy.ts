@@ -70,7 +70,11 @@ export class DeterministicPlanStrategy implements IPlanStrategy {
     const isUnderspecified =
       input.objective.trim().length < 20 || AMBIGUITY_MARKERS.test(combinedText);
 
-    const canWriteFiles = !isReadOnlyConstraint && hasCapability(capabilities, "file.write");
+    const canWriteFiles =
+      !isReadOnlyConstraint &&
+      (hasCapability(capabilities, "file.create") ||
+        hasCapability(capabilities, "file.edit") ||
+        hasCapability(capabilities, "file.write"));
     const canRunShell = !isReadOnlyConstraint && hasCapability(capabilities, "shell.exec");
     const canReadFiles = hasCapability(capabilities, "file.read");
     const canInspectGit = hasCapability(capabilities, "git.status");
@@ -222,7 +226,7 @@ export class DeterministicPlanStrategy implements IPlanStrategy {
         hasSideEffects: true,
         impossibleInEnvironment: mutationImpossible,
         impossibleReason,
-        suggestedTools: ["file.write"],
+        suggestedTools: ["file.create", "file.edit"],
       });
 
       approvalRequirements.push(

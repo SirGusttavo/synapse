@@ -19,6 +19,7 @@ import {
   ToolSchemaConverter,
 } from "../modules/agent-gateway/index.js";
 import { AuditService, createSynapseLogger } from "../modules/audit/index.js";
+import { ContextBridge } from "../modules/context-bridge/index.js";
 import {
   ExecutionEngine,
   type IProcessRunner,
@@ -27,6 +28,9 @@ import {
 } from "../modules/execution-engine/index.js";
 import { createFileTools, FileManager } from "../modules/file-manager/index.js";
 import { createGitTools, GitManager } from "../modules/git-manager/index.js";
+import { MemoryStore } from "../modules/memory-store/index.js";
+import { Planner } from "../modules/planner/index.js";
+import { ProjectRegistry } from "../modules/project-registry/index.js";
 import {
   type IApprovalHandler,
   loadWorkspacePolicy,
@@ -43,18 +47,28 @@ import {
 } from "../modules/shell-manager/index.js";
 import { TaskManager, type TaskRunOutcome } from "../modules/task-manager/index.js";
 import {
+  AgentLoopTaskExecutor,
+  type IWorkTaskExecutor,
+  WorkEngine,
+} from "../modules/work-engine/index.js";
+import {
   type AgentSessionRecord,
   type AuditQueryFilter,
   SqliteAuditRepository,
+  SqliteMemoryRepository,
+  SqliteProjectRepository,
   SqliteSessionRepository,
   SqliteTaskRepository,
+  SqliteWorkRepository,
   SynapseDatabase,
 } from "../storage/index.js";
+import { ProjectExecutionScopeFactory } from "./project-scope.js";
 
 export interface CreateRuntimeOptions extends LoadConfigOptions {
   approvalHandler?: IApprovalHandler | ((config: SynapseConfig) => IApprovalHandler);
   processRunner?: IProcessRunner;
   agentProvider?: IAgentProvider;
+  workTaskExecutor?: IWorkTaskExecutor;
   logDestination?: DestinationStream;
   inMemoryDb?: boolean;
   globalPolicy?: PolicyDocument | null;
@@ -98,6 +112,12 @@ export class SynapseRuntime {
   public readonly toolDispatcher: ToolCallDispatcher;
   public readonly agentGateway: AgentGateway;
   public readonly agentLoop: AgentLoop;
+  public readonly projectRegistry: ProjectRegistry;
+  public readonly workRepository: SqliteWorkRepository;
+  public readonly planner: Planner;
+  public readonly memoryStore: MemoryStore;
+  public readonly contextBridge: ContextBridge;
+  public readonly workEngine: WorkEngine;
 
   private readonly database: SynapseDatabase;
 
@@ -120,6 +140,12 @@ export class SynapseRuntime {
     toolDispatcher: ToolCallDispatcher;
     agentGateway: AgentGateway;
     agentLoop: AgentLoop;
+    projectRegistry: ProjectRegistry;
+    workRepository: SqliteWorkRepository;
+    planner: Planner;
+    memoryStore: MemoryStore;
+    contextBridge: ContextBridge;
+    workEngine: WorkEngine;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -139,6 +165,12 @@ export class SynapseRuntime {
     this.toolDispatcher = params.toolDispatcher;
     this.agentGateway = params.agentGateway;
     this.agentLoop = params.agentLoop;
+    this.projectRegistry = params.projectRegistry;
+    this.workRepository = params.workRepository;
+    this.planner = params.planner;
+    this.memoryStore = params.memoryStore;
+    this.contextBridge = params.contextBridge;
+    this.workEngine = params.workEngine;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -163,6 +195,9 @@ export class SynapseRuntime {
     const taskRepository = new SqliteTaskRepository(database.db);
     const auditRepository = new SqliteAuditRepository(database.db);
     const sessionRepository = new SqliteSessionRepository(database.db);
+    const projectRepository = new SqliteProjectRepository(database.db);
+    const workRepository = new SqliteWorkRepository(database.db);
+    const memoryRepository = new SqliteMemoryRepository(database.db);
 
     const auditService = new AuditService({
       repository: auditRepository,
@@ -259,6 +294,53 @@ export class SynapseRuntime {
       workspaceDir: config.workspaceDir,
     });
 
+    // Stage 2: Work Management & Context Architecture
+    const projectRegistry = new ProjectRegistry({
+      repository: projectRepository,
+      eventBus,
+    });
+    const planner = new Planner({ allowNetworkStrategies: false });
+    const memoryStore = new MemoryStore({ repository: memoryRepository });
+    const contextBridge = new ContextBridge({
+      projectRegistry,
+      workRepository,
+      memoryStore,
+    });
+
+    const projectScopeFactory = new ProjectExecutionScopeFactory({
+      config,
+      taskRepository,
+      sessionRepository,
+      auditService,
+      eventBus,
+      approvalHandler: resolvedApprovalHandler,
+      processRunner,
+      contextManager,
+      agentGateway,
+      globalPolicy: options.globalPolicy ?? null,
+      policyRegistry: options.policyRegistry,
+    });
+
+    const workTaskExecutor: IWorkTaskExecutor =
+      options.workTaskExecutor ??
+      new AgentLoopTaskExecutor({
+        resolveWorkspace: (projectId) => projectRegistry.resolveAuthorizedWorkspace(projectId),
+        resolveAgentLoop: (workspace) => projectScopeFactory.getOrCreateScope(workspace).agentLoop,
+        defaultProviderId: defaultProvider.id,
+      });
+
+    const workEngine = new WorkEngine({
+      projectRegistry,
+      workRepository,
+      planner,
+      memoryStore,
+      contextBridge,
+      taskExecutor: workTaskExecutor,
+      approvalHandler: resolvedApprovalHandler,
+      eventBus,
+      availableCapabilities: toolRegistry.list().map((t) => t.name),
+    });
+
     return new SynapseRuntime({
       config,
       configFilePath,
@@ -278,6 +360,12 @@ export class SynapseRuntime {
       toolDispatcher,
       agentGateway,
       agentLoop,
+      projectRegistry,
+      workRepository,
+      planner,
+      memoryStore,
+      contextBridge,
+      workEngine,
     });
   }
 

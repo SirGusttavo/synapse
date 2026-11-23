@@ -13,5 +13,6 @@ export * from "./modules/project-registry/index.js";
 export * from "./modules/security/index.js";
 export * from "./modules/shell-manager/index.js";
 export * from "./modules/task-manager/index.js";
+export * from "./modules/work-engine/index.js";
 export * from "./runtime/index.js";
 export * from "./storage/index.js";
