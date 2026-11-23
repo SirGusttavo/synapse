@@ -6,6 +6,7 @@ export * from "./modules/execution-engine/index.js";
 export * from "./modules/file-manager/index.js";
 export * from "./modules/git-manager/index.js";
 export * from "./modules/git-validators/index.js";
+export * from "./modules/project-registry/index.js";
 export * from "./modules/security/index.js";
 export * from "./modules/shell-manager/index.js";
 export * from "./modules/task-manager/index.js";
