@@ -1,9 +1,12 @@
 import type { AuditEventRecord, TaskRecord } from "./types.js";
+import type { ProjectRecord, WorkEventRecord } from "./work-types.js";
 
 export interface SynapseEventMap {
   "task:created": TaskRecord;
   "task:updated": TaskRecord;
   "audit:recorded": AuditEventRecord;
+  "project:updated": ProjectRecord;
+  "work:event": WorkEventRecord;
 }
 
 type EventListener<T> = (payload: T) => void;

@@ -11,6 +11,8 @@ export {
   MIGRATION_001_INITIAL,
   MIGRATION_002_AGENT_SESSIONS,
   MIGRATION_003_SESSION_INDEXES,
+  MIGRATION_004_PROJECTS,
+  MIGRATION_005_WORK_MANAGEMENT,
   type Migration,
 } from "./migrations/index.js";
 export {
@@ -18,6 +20,11 @@ export {
   type IAuditRepository,
   SqliteAuditRepository,
 } from "./repositories/audit-repository.js";
+export {
+  type IProjectRepository,
+  type ProjectListFilter,
+  SqliteProjectRepository,
+} from "./repositories/project-repository.js";
 export {
   type AgentProtocolStepType,
   type AgentSessionRecord,
@@ -29,3 +36,26 @@ export {
   SqliteSessionRepository,
 } from "./repositories/session-repository.js";
 export { type ITaskRepository, SqliteTaskRepository } from "./repositories/task-repository.js";
+export {
+  type AppendWorkEventResult,
+  type FinishTaskAttemptInput,
+  type IWorkRepository,
+  type SavePlanAndTasksInput,
+  SqliteWorkRepository,
+  type StartTaskAttemptInput,
+  type StartTaskAttemptOutcome,
+  type TransitionTaskStatusInput,
+  type TransitionWorkStatusInput,
+  type WorkListFilter,
+} from "./repositories/work-repository.js";
+export {
+  assertValidWorkItemTransition,
+  assertValidWorkTaskTransition,
+  isValidWorkItemTransition,
+  isValidWorkTaskTransition,
+  SATISFIED_DEPENDENCY_STATUSES,
+  TERMINAL_WORK_ITEM_STATUSES,
+  TERMINAL_WORK_TASK_STATUSES,
+  VALID_WORK_ITEM_TRANSITIONS,
+  VALID_WORK_TASK_TRANSITIONS,
+} from "./repositories/work-state-machine.js";
