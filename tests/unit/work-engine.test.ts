@@ -318,4 +318,65 @@ describe("WorkEngine orchestration through SynapseRuntime and AgentLoop", () => 
       runtime.close();
     }
   });
+
+  it("rebuilds project execution scope immediately when project .synapse/policy.jsonc is tightened on disk", async () => {
+    const runtimeWs = createTempDir("synapse-rt-pol-");
+    const projectDir = createTempDir("synapse-proj-pol-");
+    fs.writeFileSync(path.join(projectDir, "notes.txt"), "hello policy", "utf8");
+
+    const provider = createMockAgentProvider(async (req, turn) => {
+      if (turn === 1 || turn === 3) {
+        return toolCallResponse(`int-pol-${turn}`, `call-read-${turn}`, "file__read", {
+          path: "notes.txt",
+        });
+      }
+      const lastStep = req.steps[req.steps.length - 1];
+      const denied = JSON.stringify(lastStep).includes("DENIED");
+      return modelTextResponse(`int-pol-${turn}`, denied ? "POLICY_DENIED" : "POLICY_ALLOWED");
+    });
+
+    const runtime = SynapseRuntime.create({
+      workspaceDir: runtimeWs,
+      inMemoryDb: true,
+      agentProvider: provider,
+      overrides: { logging: { level: "silent", pretty: false } },
+    });
+
+    try {
+      const proj = runtime.projectRegistry.registerProject({
+        name: "Dynamic Policy Project",
+        rootPath: projectDir,
+      });
+      const work = runtime.workEngine.createWork({
+        projectId: proj.id,
+        title: "Policy reload test",
+        objective: "Read project files before and after tightening project policy.",
+      });
+      await runtime.workEngine.planWork(work.id, { constraints: ["read-only"] });
+
+      // Task 1: no project policy yet -> file.read AUTO allowed
+      const snap1 = await runtime.workEngine.runWork(work.id, {
+        providerId: "mock-local",
+        maxTasks: 1,
+      });
+      expect(snap1.tasks[0]?.result?.summary).toBe("POLICY_ALLOWED");
+
+      // Tighten project policy on disk to DENY file.read
+      fs.mkdirSync(path.join(projectDir, ".synapse"), { recursive: true });
+      fs.writeFileSync(
+        path.join(projectDir, ".synapse", "policy.jsonc"),
+        JSON.stringify({ version: 1, operations: { "file.read": "DENIED" } }),
+        "utf8",
+      );
+
+      // Task 2: cached scope must NOT reuse stale PolicyEngine; file.read is now DENIED
+      const snap2 = await runtime.workEngine.runWork(work.id, {
+        providerId: "mock-local",
+        maxTasks: 1,
+      });
+      expect(snap2.tasks[1]?.result?.summary).toBe("POLICY_DENIED");
+    } finally {
+      runtime.close();
+    }
+  });
 });

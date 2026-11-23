@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { SynapseConfig } from "../config/index.js";
 import type { SynapseEventBus } from "../kernel/events.js";
 import {
@@ -68,7 +69,11 @@ export class ProjectExecutionScopeFactory {
   }
 
   public getOrCreateScope(workspace: AuthorizedProjectWorkspace): ProjectExecutionScope {
-    const cacheKey = `${workspace.project.id}::${workspace.canonicalRootPath}`;
+    const policyDigest = crypto
+      .createHash("sha256")
+      .update(JSON.stringify(workspace.projectPolicy ?? null))
+      .digest("hex");
+    const cacheKey = `${workspace.project.id}::${workspace.canonicalRootPath}::${policyDigest}`;
     const existing = this.scopes.get(cacheKey);
     if (existing) {
       return existing;
