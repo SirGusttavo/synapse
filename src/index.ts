@@ -2,6 +2,7 @@ export * from "./config/index.js";
 export * from "./kernel/index.js";
 export * from "./modules/agent-gateway/index.js";
 export * from "./modules/audit/index.js";
+export * from "./modules/context-bridge/index.js";
 export * from "./modules/execution-engine/index.js";
 export * from "./modules/file-manager/index.js";
 export * from "./modules/git-manager/index.js";
