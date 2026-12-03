@@ -14,9 +14,10 @@
 - **Fase 3 (Agent Gateway & Google Gemini Interactions API):** Concluída e auditada localmente.
 - **Etapa 1 (Estabilização Estrutural, Desacoplamento do Kernel e Preparação para Evolução):** Concluída localmente — grafo acíclico (`src/kernel/` vs `src/runtime/` + `src/modules/git-validators/`), SQLite endurecido (`busy_timeout` + índices de sessão), `PolicyEngine` extensível com `.synapse/policy.jsonc`, `Redactor` ampliado (PEM + JWT), `IAgentProvider` agnóstico com `ProviderMetadata`/`provider_state`, preservação de `ExecutionResult.data`, análise visual e blueprint da Etapa 2.
 - **Etapa 2 (Work Management & Context Architecture):** Concluída localmente e validada com projetos sintéticos isolados — `ProjectRegistry`, `WorkRepository` (transações `BEGIN IMMEDIATE` + CAS otimista + máquinas de estado fechadas), `Planner` determinístico offline com validação Zod/DAG, `MemoryStore` isolado por projeto (8 categorias + origem + redaction + invalidação), `ContextBridge` (seleção por relevância/prioridade/recência + orçamento rastreável), `WorkEngine` com execução isolada por projeto (`ProjectExecutionScopeFactory`), `WorkRecoveryService` (reconciliação sem reexecução cega de efeitos colaterais) e CLI `synapse project` / `synapse work`. *(Integração com projeto externo real THE CUBE permanece pendente por ausência de acesso ao repositório nesta etapa.)*
+- **Etapa 3 (Operational Workspace & Local Intelligence):** Concluída localmente — Operational Workspace Web UI (`synapse ui`, 8 áreas de navegação + Command Center `Ctrl+K` + Grafo DAG SVG + Context Inspector + Kanban + Dark/Light Mode sem dependências pesadas), Local API segura em `127.0.0.1` (Host/Origin + cookie `HttpOnly; SameSite=Strict` + `X-Synapse-CSRF` + SSE em tempo real), provedores locais (`OllamaProvider` + `OpenAICompatibleProvider` + `ProviderManager` sem fallback pago), **OS Credential Vault** nativo *fail-closed* (Windows Credential Manager DPAPI via `advapi32.dll`/STDIN), `CommandAnalyzer` NL→WorkPlan com aprovação explícita, `ApprovalCenter` persistente (Migration `007`, prevenção de autoaprovação), CLI `synapse memory` (`list|search|show|add|update|invalidate|export`) e testes E2E em navegador Chromium real via CDP.
 - **Repositório oficial:** `https://github.com/SirGusttavo/synapse.git`
 
-## O que está implementado (Fases 1–3 + Etapas 1–2)
+## O que está implementado (Fases 1–3 + Etapas 1–3)
 
 - **Kernel Puro & Composition Root Acíclico** (`src/kernel/`, `src/runtime/`):
   - `src/kernel/` concentra exclusivamente tipos de domínio (incluindo `work-types.ts`), hierarquia de erros, `SynapseEventBus`, contratos compartilhados (`ResolvedWorkspacePath`, `WorkspacePathInspector`) e `SYNAPSE_VERSION` (`0.3.0`), sem qualquer dependência de módulos concretos;
@@ -50,6 +51,11 @@
   - `GeminiProvider` encapsula internamente o modo stateless (`store: false`, sem `previous_interaction_id`) sobre `@google/genai` e traduz `thought` $\leftrightarrow$ `provider_state` byte-a-byte sem regex redaction, mantendo `gemini-3.8-flash` como modelo padrão configurável;
   - `ToolSchemaConverter` convertendo as 21 ferramentas Zod para schemas JSON compatíveis e mapeamento reversível (`file.read` $\leftrightarrow$ `file__read`) com detecção de colisão;
   - `ExecutionEngine` + `ToolCallDispatcher` preservam `ExecutionResult.data` validado, sanitizado (`redactValue`) e limitado por `maxToolResultChars` até o `AgentLoop`, mantendo deduplicação persistente por SHA-256 (`args_digest`), proteção contra reexecução de `IN_PROGRESS`/`INDETERMINATE` e tetos de sessão (`maxIterations`, `maxToolCalls`, `maxSessionTokens`).
+- **Operational Workspace UI, Local API & Inteligência Local (Etapa 3):**
+  - **Workspace UI (`synapse ui`, `src/modules/workspace-ui/`):** SPA local modular com zero novas dependências (Obsidian Graphite Dark Mode + Warm Editorial Light Mode), 8 áreas (`Overview`, `Projects`, `Workspace` Lista+Kanban, `Task Planner` com grafo DAG SVG + Dual-Ledger + Context Inspector, `Memory Center`, `Activity & Audit` + Approval Center, `Providers`, `Settings & Vault`) e **Global Command Center (`Ctrl+K`)**;
+  - **Local API & SSE (`src/modules/local-api/`):** bind exclusivo em `127.0.0.1`, validação de `Host`/`Origin`, autenticação via cookie `HttpOnly; SameSite=Strict` + `X-Synapse-CSRF` (ou `Bearer`), CSP `script-src 'self'`, validação Zod `.strict()`, redaction de erros e streaming SSE em `/api/events/stream`;
+  - **Provedores Locais & OS Credential Vault:** `OllamaProvider` (inspeção real de capacidades via `/api/show`), `OpenAICompatibleProvider`, `ProviderManager` (Migration `007`, sem fallback pago) e `CredentialVault` nativo no Windows Credential Manager via `advapi32.dll`/STDIN (*fail-closed* sem plaintext em outras plataformas);
+  - **Governança & CLI de Memória:** `CommandAnalyzer` (consultas embasadas sem efeito colateral + propostas de `WorkPlan` com aprovação explícita), `ApprovalCenter` persistente (bloqueio de autoaprovação) e subcomandos `synapse memory` (`list`, `search`, `show`, `add`, `update`, `invalidate`, `export`).
 - **Auditoria e Logging Estruturado** (`src/modules/audit/`): Pino (JSON com redaction em `stderr`) + trilha append-only em SQLite.
 - **CLI desacoplada** (`src/cli/`) consumindo a fachada `SynapseRuntime` (`src/runtime/runtime.ts`).
 
@@ -71,7 +77,7 @@ Ao configurar a credencial `GEMINI_API_KEY` no arquivo `.env` local, observe a d
 
 ---
 
-## Uso Rápido (Fases 1, 2 e 3)
+## Uso Rápido (Workspace UI + CLI)
 
 Pré-requisitos: Node.js `>= 22.13.0` (validado em `v26.13.0`), Git e PowerShell no Windows.
 
@@ -80,8 +86,18 @@ Pré-requisitos: Node.js `>= 22.13.0` (validado em `v26.13.0`), Git e PowerShell
 npm install
 npm run build
 
-# Verificar status do ambiente, shell, Agent Gateway (gemini-3.8-flash) e as 21 ferramentas
+# Iniciar o Operational Workspace UI localmente (127.0.0.1:3777)
+node dist/cli/main.js ui
+node dist/cli/main.js ui --port 4789 --no-open
+
+# Verificar status do ambiente, shell, Agent Gateway e as 21 ferramentas
 node dist/cli/main.js status
+
+# Gerenciar projetos, trabalhos e memória persistente via CLI
+node dist/cli/main.js project list
+node dist/cli/main.js work list
+node dist/cli/main.js memory list --project <id-ou-nome>
+node dist/cli/main.js memory export --project <id-ou-nome> --format markdown
 
 # Executar ciclo agêntico com Google Gemini (requer GEMINI_API_KEY no .env ou ambiente)
 node dist/cli/main.js agent run "Liste os arquivos do projeto e resuma o README.md"
@@ -136,8 +152,10 @@ $env:SYNAPSE_LIVE_GEMINI_TESTS="1"; npm test
 | [10 — Gerenciamento de Projetos e Trabalhos](docs/10-work-management.md) | `ProjectRegistry`, `WorkRepository`, `Planner`, `WorkEngine`, CLI, guia para projetos externos e limites |
 | [11 — Arquitetura de Memória e Contexto](docs/11-context-architecture.md) | `MemoryStore` (8 categorias, origem, redaction, invalidação) e `ContextBridge` (seleção e orçamento) |
 | [12 — Ciclo de Vida, Concorrência e Recuperação](docs/12-work-lifecycle.md) | Máquinas de estado fechadas, CAS, idempotência e reconciliação pós-queda |
+| [13 — Operational Workspace UI & Local API](docs/13-workspace-ui-and-local-api.md) | Arquitetura da interface local (`synapse ui`), 8 áreas, DAG/Context Inspector, segurança `127.0.0.1` e SSE |
+| [14 — Provedores Locais, OS Vault, Command Analyzer & Memory CLI](docs/14-local-providers-vault-and-command-analyzer.md) | Ollama, OpenAI-compatible, Windows Credential Manager *fail-closed*, NL→WorkPlan, Approval Center e `synapse memory` |
 | [Análise Visual de Referências](docs/design/visual-reference-analysis.md) | Análise individual e comparativa das 9 referências visuais e diretrizes de design do workspace |
-| [ADRs (`docs/adr/`)](docs/adr/ADR-001-kernel-runtime-separation.md) | Registros de decisão arquitetural (`ADR-001` a `ADR-006`) |
+| [ADRs (`docs/adr/`)](docs/adr/ADR-001-kernel-runtime-separation.md) | Registros de decisão arquitetural (`ADR-001` a `ADR-009`) |
 
 ---
 

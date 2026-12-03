@@ -79,12 +79,23 @@ Para evitar qualquer conflito entre essas diretrizes, o plano adota **Segurança
 
 ---
 
-### FASE 4 / ETAPA 3+ — Endurecimento Adicional, Novos Provedores Locais e Validação em Projetos Reais
+### ETAPA 3 — Operational Workspace & Local Intelligence *(Concluída Localmente)*
+- [x] Migration `007-stage3-workspace` (`provider_configs`, `credential_registry`, `work_approvals`) + contratos Stage 3 em `src/kernel/stage3-types.ts`.
+- [x] CLI completo de memória `synapse memory` (`list`, `search`, `show`, `add`, `update`, `invalidate`, `export`) e rastreabilidade detalhada no `ContextBridge` (`selectionReasons` e `excludedItems`).
+- [x] **OS Credential Vault** (`WindowsCredentialManagerBackend` via Win32 `advapi32.dll`/STDIN com DPAPI + `UnavailableCredentialBackend` *fail-closed* sem fallback em claro).
+- [x] Provedores locais agnósticos (`OllamaProvider` com verificação real de capacidades via `/api/show`, `OpenAICompatibleProvider` e `ProviderManager`) sem fallback silencioso para APIs pagas.
+- [x] `CommandAnalyzer` determinístico (NL → intenção, risco, consultas embasadas sem efeito colateral, propostas `WorkPlan` com aprovação explícita) e `ApprovalCenter` persistente com prevenção de autoaprovação.
+- [x] Local API segura em `127.0.0.1` (`Host`/`Origin`, cookie `HttpOnly; SameSite=Strict` + `X-Synapse-CSRF`, CSP estrita, validação Zod `.strict()`, redaction e SSE `/api/events/stream`).
+- [x] **Operational Workspace UI (`synapse ui`)** com 8 áreas (`Overview`, `Projects`, `Workspace` Lista+Kanban, `Task Planner` com grafo DAG SVG + Dual-Ledger + Context Inspector, `Memory Center`, `Activity & Audit` + Approval Center, `Providers`, `Settings & Vault`), Global Command Center (`Ctrl+K`), Dark/Light Mode e suíte E2E em Chromium real via CDP.
+- [x] Documentação `docs/13`–`14` e ADRs `007`–`009`.
+
+---
+
+### FASE 4 / ETAPA 4+ — Endurecimento Multi-Plataforma e Validação em Projetos Reais
 - **Escopo técnico planejado (ainda não implementado):**
-  - Validação assistida em projetos externos reais quando disponibilizados explicitamente.
-  - `CommandAnalyzer` aprofundado para análise estrutural avançada de pipelines PowerShell e operações em lote.
-  - Integração opcional com cofre de credenciais do sistema operacional (Decisão D-03).
-  - Estratégias de planejamento assistidas por IA estritamente *opt-in* e suporte a provedores locais (ex.: adaptador OpenAI-compatible/Ollama).
+  - Validação assistida em projetos externos reais quando disponibilizados explicitamente (ex.: THE CUBE).
+  - Backends nativos de OS Credential Vault para macOS Keychain e Linux Secret Service (atualmente *fail-closed* `unavailable` fora do Windows).
+  - `CommandAnalyzer` aprofundado para análise estrutural avançada de pipelines PowerShell e operações em lote + estratégia opcional assistida por LLM local.
   - Coordenação de leases multi-processo para cenários com múltiplos processos simultâneos.
 - **Critério de conclusão:** validação integral com novos testes unitários, integração e segurança.
 
