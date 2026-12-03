@@ -15,6 +15,10 @@ export {
   MIGRATION_005_WORK_MANAGEMENT,
   MIGRATION_006_MEMORY_STORE,
   MIGRATION_007_STAGE3_WORKSPACE,
+  MIGRATION_008_AUTONOMY_SCHEDULER,
+  MIGRATION_009_RESEARCH_KNOWLEDGE,
+  MIGRATION_010_LEARNING_INTELLIGENCE,
+  MIGRATION_011_BRIEFINGS_NOTIFICATIONS,
   type Migration,
 } from "./migrations/index.js";
 export {
@@ -28,9 +32,18 @@ export {
   SqliteAuditRepository,
 } from "./repositories/audit-repository.js";
 export {
+  SqliteBriefingRepository,
+  SqliteNotificationRepository,
+} from "./repositories/briefing-repository.js";
+export {
   type ICredentialMetadataRepository,
   SqliteCredentialMetadataRepository,
 } from "./repositories/credential-metadata-repository.js";
+export {
+  SqliteKnowledgeRepository,
+  SqliteResearchRepository,
+} from "./repositories/knowledge-repository.js";
+export { SqliteLearningRepository } from "./repositories/learning-repository.js";
 export {
   type IMemoryRepository,
   type MemoryQueryFilter,
@@ -45,6 +58,11 @@ export {
   type IProviderConfigRepository,
   SqliteProviderConfigRepository,
 } from "./repositories/provider-config-repository.js";
+export {
+  SqliteLeaseRepository,
+  SqliteResourceRepository,
+  SqliteSchedulerRepository,
+} from "./repositories/scheduler-repository.js";
 export {
   type AgentProtocolStepType,
   type AgentSessionRecord,

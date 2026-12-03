@@ -5,6 +5,10 @@ import { MIGRATION_004_PROJECTS } from "./004-projects.js";
 import { MIGRATION_005_WORK_MANAGEMENT } from "./005-work-management.js";
 import { MIGRATION_006_MEMORY_STORE } from "./006-memory-store.js";
 import { MIGRATION_007_STAGE3_WORKSPACE } from "./007-stage3-workspace.js";
+import { MIGRATION_008_AUTONOMY_SCHEDULER } from "./008-autonomy-scheduler.js";
+import { MIGRATION_009_RESEARCH_KNOWLEDGE } from "./009-research-knowledge.js";
+import { MIGRATION_010_LEARNING_INTELLIGENCE } from "./010-learning-intelligence.js";
+import { MIGRATION_011_BRIEFINGS_NOTIFICATIONS } from "./011-briefings-notifications.js";
 import type { Migration } from "./types.js";
 
 export { MIGRATION_001_INITIAL } from "./001-initial.js";
@@ -14,6 +18,10 @@ export { MIGRATION_004_PROJECTS } from "./004-projects.js";
 export { MIGRATION_005_WORK_MANAGEMENT } from "./005-work-management.js";
 export { MIGRATION_006_MEMORY_STORE } from "./006-memory-store.js";
 export { MIGRATION_007_STAGE3_WORKSPACE } from "./007-stage3-workspace.js";
+export { MIGRATION_008_AUTONOMY_SCHEDULER } from "./008-autonomy-scheduler.js";
+export { MIGRATION_009_RESEARCH_KNOWLEDGE } from "./009-research-knowledge.js";
+export { MIGRATION_010_LEARNING_INTELLIGENCE } from "./010-learning-intelligence.js";
+export { MIGRATION_011_BRIEFINGS_NOTIFICATIONS } from "./011-briefings-notifications.js";
 export type { Migration } from "./types.js";
 
 export const ALL_MIGRATIONS: readonly Migration[] = [
@@ -24,4 +32,8 @@ export const ALL_MIGRATIONS: readonly Migration[] = [
   MIGRATION_005_WORK_MANAGEMENT,
   MIGRATION_006_MEMORY_STORE,
   MIGRATION_007_STAGE3_WORKSPACE,
+  MIGRATION_008_AUTONOMY_SCHEDULER,
+  MIGRATION_009_RESEARCH_KNOWLEDGE,
+  MIGRATION_010_LEARNING_INTELLIGENCE,
+  MIGRATION_011_BRIEFINGS_NOTIFICATIONS,
 ];

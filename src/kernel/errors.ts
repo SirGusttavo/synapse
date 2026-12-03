@@ -15,7 +15,13 @@ export type SynapseErrorCode =
   | "MEMORY_ERROR"
   | "VAULT_ERROR"
   | "COMMAND_ANALYZER_ERROR"
-  | "LOCAL_API_ERROR";
+  | "LOCAL_API_ERROR"
+  | "DAEMON_ERROR"
+  | "SCHEDULER_ERROR"
+  | "RESEARCH_ERROR"
+  | "KNOWLEDGE_ERROR"
+  | "LEARNING_ERROR"
+  | "RESOURCE_LIMIT_ERROR";
 
 export class SynapseError extends Error {
   public readonly code: SynapseErrorCode;
@@ -139,5 +145,41 @@ export class LocalApiError extends SynapseError {
   ) {
     super("LOCAL_API_ERROR", message, options);
     this.httpStatus = httpStatus;
+  }
+}
+
+export class DaemonError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("DAEMON_ERROR", message, options);
+  }
+}
+
+export class SchedulerError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("SCHEDULER_ERROR", message, options);
+  }
+}
+
+export class ResearchError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("RESEARCH_ERROR", message, options);
+  }
+}
+
+export class KnowledgeError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("KNOWLEDGE_ERROR", message, options);
+  }
+}
+
+export class LearningError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("LEARNING_ERROR", message, options);
+  }
+}
+
+export class ResourceLimitError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("RESOURCE_LIMIT_ERROR", message, options);
   }
 }

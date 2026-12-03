@@ -3,6 +3,15 @@ import type {
   ProviderConfigRecord,
   WorkApprovalRecord,
 } from "./stage3-types.js";
+import type {
+  DaemonStateRecord,
+  DailyBriefingRecord,
+  DiscoveredItemRecord,
+  KnowledgeItemRecord,
+  LearningGoalRecord,
+  NotificationRecord,
+  ScheduleRecord,
+} from "./stage4-types.js";
 import type { AuditEventRecord, TaskRecord } from "./types.js";
 import type { MemoryEntryRecord, ProjectRecord, WorkEventRecord } from "./work-types.js";
 
@@ -16,6 +25,13 @@ export interface SynapseEventMap {
   "provider:updated": ProviderConfigRecord;
   "approval:updated": WorkApprovalRecord;
   "execution:progress": ExecutionProgressEvent;
+  "daemon:updated": DaemonStateRecord;
+  "schedule:updated": ScheduleRecord;
+  "research:discovered": DiscoveredItemRecord;
+  "knowledge:updated": KnowledgeItemRecord;
+  "learning:updated": LearningGoalRecord;
+  "briefing:created": DailyBriefingRecord;
+  "notification:created": NotificationRecord;
 }
 
 type EventListener<T> = (payload: T) => void;
