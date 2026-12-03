@@ -274,8 +274,8 @@ export class SynapseDaemon {
  * Helper for CLI `synapse daemon start|stop|status|logs` managing a detached background
  * `synapse daemon run` process without silently installing OS services.
  */
-export class DaemonProcessController {
-  public static startDetached(options: {
+export const DaemonProcessController = {
+  startDetached(options: {
     cliEntryPath: string;
     workspaceDir: string;
     configPath?: string;
@@ -298,9 +298,9 @@ export class DaemonProcessController {
       throw new DaemonError("Failed to spawn detached SYNAPSE daemon process");
     }
     return { pid: child.pid };
-  }
+  },
 
-  public static stopPid(pid: number): boolean {
+  stopPid(pid: number): boolean {
     if (!isPidAlive(pid)) return false;
     try {
       process.kill(pid, "SIGTERM");
@@ -308,16 +308,13 @@ export class DaemonProcessController {
     } catch {
       return false;
     }
-  }
+  },
 
   /**
    * Returns an explicit opt-in PowerShell Scheduled Task command for Windows Startup.
    * Never executes automatically without operator consent.
    */
-  public static buildOptInWindowsStartupCommand(
-    cliEntryPath: string,
-    workspaceDir: string,
-  ): string {
+  buildOptInWindowsStartupCommand(cliEntryPath: string, workspaceDir: string): string {
     return `schtasks /Create /TN "SYNAPSE-Daemon" /SC ONLOGON /RL LIMITED /TR "\\"${process.execPath}\\" \\"${cliEntryPath}\\" daemon run --workspace \\"${workspaceDir}\\""`;
-  }
-}
+  },
+};
