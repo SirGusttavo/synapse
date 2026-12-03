@@ -14,11 +14,13 @@ import {
   ContextManager,
   GeminiProvider,
   type IAgentProvider,
+  ProviderManager,
   type RunAgentPromptOptions,
   ToolCallDispatcher,
   ToolSchemaConverter,
 } from "../modules/agent-gateway/index.js";
 import { AuditService, createSynapseLogger } from "../modules/audit/index.js";
+import { CommandAnalyzer } from "../modules/command-analyzer/index.js";
 import { ContextBridge } from "../modules/context-bridge/index.js";
 import {
   ExecutionEngine,
@@ -32,12 +34,15 @@ import { MemoryStore } from "../modules/memory-store/index.js";
 import { Planner } from "../modules/planner/index.js";
 import { ProjectRegistry } from "../modules/project-registry/index.js";
 import {
+  CredentialVault,
   type IApprovalHandler,
+  type ICredentialVaultBackend,
   loadWorkspacePolicy,
   NonInteractiveApprovalHandler,
   type OperationPolicyRegistry,
   type PolicyDocument,
   PolicyEngine,
+  redactText,
 } from "../modules/security/index.js";
 import {
   createShellExecTool,
@@ -48,15 +53,19 @@ import {
 import { TaskManager, type TaskRunOutcome } from "../modules/task-manager/index.js";
 import {
   AgentLoopTaskExecutor,
+  ApprovalCenter,
   type IWorkTaskExecutor,
   WorkEngine,
 } from "../modules/work-engine/index.js";
 import {
   type AgentSessionRecord,
   type AuditQueryFilter,
+  SqliteApprovalRepository,
   SqliteAuditRepository,
+  SqliteCredentialMetadataRepository,
   SqliteMemoryRepository,
   SqliteProjectRepository,
+  SqliteProviderConfigRepository,
   SqliteSessionRepository,
   SqliteTaskRepository,
   SqliteWorkRepository,
@@ -69,6 +78,7 @@ export interface CreateRuntimeOptions extends LoadConfigOptions {
   processRunner?: IProcessRunner;
   agentProvider?: IAgentProvider;
   workTaskExecutor?: IWorkTaskExecutor;
+  credentialVaultBackend?: ICredentialVaultBackend;
   logDestination?: DestinationStream;
   inMemoryDb?: boolean;
   globalPolicy?: PolicyDocument | null;
@@ -118,6 +128,10 @@ export class SynapseRuntime {
   public readonly memoryStore: MemoryStore;
   public readonly contextBridge: ContextBridge;
   public readonly workEngine: WorkEngine;
+  public readonly credentialVault: CredentialVault;
+  public readonly providerManager: ProviderManager;
+  public readonly approvalCenter: ApprovalCenter;
+  public readonly commandAnalyzer: CommandAnalyzer;
 
   private readonly database: SynapseDatabase;
 
@@ -146,6 +160,10 @@ export class SynapseRuntime {
     memoryStore: MemoryStore;
     contextBridge: ContextBridge;
     workEngine: WorkEngine;
+    credentialVault: CredentialVault;
+    providerManager: ProviderManager;
+    approvalCenter: ApprovalCenter;
+    commandAnalyzer: CommandAnalyzer;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -171,6 +189,10 @@ export class SynapseRuntime {
     this.memoryStore = params.memoryStore;
     this.contextBridge = params.contextBridge;
     this.workEngine = params.workEngine;
+    this.credentialVault = params.credentialVault;
+    this.providerManager = params.providerManager;
+    this.approvalCenter = params.approvalCenter;
+    this.commandAnalyzer = params.commandAnalyzer;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -198,6 +220,9 @@ export class SynapseRuntime {
     const projectRepository = new SqliteProjectRepository(database.db);
     const workRepository = new SqliteWorkRepository(database.db);
     const memoryRepository = new SqliteMemoryRepository(database.db);
+    const providerConfigRepository = new SqliteProviderConfigRepository(database.db);
+    const credentialMetaRepository = new SqliteCredentialMetadataRepository(database.db);
+    const approvalRepository = new SqliteApprovalRepository(database.db);
 
     const auditService = new AuditService({
       repository: auditRepository,
@@ -342,6 +367,129 @@ export class SynapseRuntime {
       availableCapabilities: toolRegistry.list().map((t) => t.name),
     });
 
+    // Stage 3: OS Credential Vault, Local Providers, Approval Center, Command Analyzer & Observability
+    const credentialVault = new CredentialVault({
+      backend: options.credentialVaultBackend,
+      metadataRepository: credentialMetaRepository,
+    });
+
+    const providerManager = new ProviderManager({
+      repository: providerConfigRepository,
+      gateway: agentGateway,
+      credentialVault,
+      eventBus,
+      defaultModel: config.agent.defaultModel,
+    });
+
+    const approvalCenter = new ApprovalCenter({
+      repository: approvalRepository,
+      eventBus,
+      hooks: {
+        onTaskApproved: (workId, taskId, actor) => {
+          workEngine.approveTask(workId, taskId, actor);
+        },
+        onTaskDenied: (workId, taskId, actor, reason) => {
+          workEngine.denyTask(workId, taskId, actor, reason);
+        },
+      },
+    });
+
+    const commandAnalyzer = new CommandAnalyzer({
+      projectRegistry,
+      workEngine,
+      memoryStore,
+      contextBridge,
+      planner,
+      availableCapabilities: toolRegistry.list().map((t) => t.name),
+      allowNetworkStrategies: false,
+    });
+
+    // Bridge WorkEvents and AuditEvents into sanitized execution:progress telemetry & ApprovalCenter
+    eventBus.on("work:event", (ev) => {
+      if (
+        ev.eventType === "APPROVAL_REQUESTED" ||
+        (ev.eventType === "TASK_INTERRUPTED" && ev.payload.nextTaskStatus === "WAITING_APPROVAL")
+      ) {
+        const planTaskKey =
+          typeof ev.payload.planTaskKey === "string" ? ev.payload.planTaskKey : "work.task";
+        const reason =
+          typeof ev.payload.reason === "string"
+            ? ev.payload.reason
+            : "Task requires explicit human approval or reconciliation before continuing";
+        approvalCenter.requestApproval({
+          workId: ev.workId,
+          taskId: ev.taskId,
+          projectId: ev.projectId,
+          operation: `work.task:${planTaskKey}`,
+          affectedResources: [ev.projectId],
+          expectedImpact:
+            ev.eventType === "TASK_INTERRUPTED"
+              ? "Interrupted task with uncertain side effects requires reconciliation"
+              : "Controlled workspace task execution",
+          reason,
+          requestedBy: ev.actor,
+        });
+      }
+
+      const kindMap: Partial<
+        Record<
+          typeof ev.eventType,
+          | "WORK_STARTED"
+          | "TASK_STARTED"
+          | "APPROVAL_REQUIRED"
+          | "TASK_COMPLETED"
+          | "TASK_FAILED"
+          | "WORK_COMPLETED"
+          | "WORK_BLOCKED"
+          | "WORK_PAUSED"
+          | "WORK_CANCELLED"
+        >
+      > = {
+        WORK_STARTED: "WORK_STARTED",
+        WORK_RESUMED: "WORK_STARTED",
+        TASK_STARTED: "TASK_STARTED",
+        APPROVAL_REQUESTED: "APPROVAL_REQUIRED",
+        TASK_COMPLETED: "TASK_COMPLETED",
+        TASK_FAILED: "TASK_FAILED",
+        WORK_COMPLETED: "WORK_COMPLETED",
+        WORK_BLOCKED: "WORK_BLOCKED",
+        WORK_PAUSED: "WORK_PAUSED",
+        WORK_CANCELLED: "WORK_CANCELLED",
+      };
+      const kind = kindMap[ev.eventType];
+      if (kind) {
+        eventBus.emit("execution:progress", {
+          timestamp: ev.createdAt,
+          kind,
+          projectId: ev.projectId,
+          workId: ev.workId,
+          taskId: ev.taskId,
+          status: ev.eventType,
+          toolName: typeof ev.payload.planTaskKey === "string" ? ev.payload.planTaskKey : null,
+          elapsedMs: null,
+          summary: redactText(`${ev.eventType} (${ev.actor})`),
+          requiresApproval: ev.eventType === "APPROVAL_REQUESTED",
+          error: typeof ev.payload.error === "string" ? redactText(ev.payload.error) : null,
+        });
+      }
+    });
+
+    eventBus.on("audit:recorded", (audit) => {
+      eventBus.emit("execution:progress", {
+        timestamp: audit.timestampUtc,
+        kind: "TOOL_EXECUTED",
+        projectId: null,
+        workId: null,
+        taskId: audit.taskId,
+        status: audit.status,
+        toolName: audit.operation,
+        elapsedMs: audit.durationMs,
+        summary: redactText(`${audit.operation} -> ${audit.status} (${audit.policyDecision})`),
+        requiresApproval: audit.approvalStatus === "denied",
+        error: audit.errorSummary ? redactText(audit.errorSummary) : null,
+      });
+    });
+
     return new SynapseRuntime({
       config,
       configFilePath,
@@ -367,6 +515,10 @@ export class SynapseRuntime {
       memoryStore,
       contextBridge,
       workEngine,
+      credentialVault,
+      providerManager,
+      approvalCenter,
+      commandAnalyzer,
     });
   }
 

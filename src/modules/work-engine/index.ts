@@ -4,6 +4,13 @@ export {
   type ProjectAgentLoopResolver,
 } from "./agent-task-executor.js";
 export {
+  ApprovalCenter,
+  type ApprovalCenterHooks,
+  type ApprovalCenterOptions,
+  type CreateApprovalRequestInput,
+  type DecideApprovalInput,
+} from "./approval-center.js";
+export {
   type ResumeWorkOptions,
   type ResumeWorkResult,
   WorkEngine,
