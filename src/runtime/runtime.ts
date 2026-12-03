@@ -300,7 +300,7 @@ export class SynapseRuntime {
       eventBus,
     });
     const planner = new Planner({ allowNetworkStrategies: false });
-    const memoryStore = new MemoryStore({ repository: memoryRepository });
+    const memoryStore = new MemoryStore({ repository: memoryRepository, eventBus });
     const contextBridge = new ContextBridge({
       projectRegistry,
       workRepository,

@@ -95,6 +95,15 @@ describe("ContextBridge", () => {
       expect(bundle.systemInstruction).not.toContain("Should not be injected");
       expect(bundle.truncatedSections).toContain("relevant_memories");
       expect(bundle.includedSections.some((s) => s.name === "security_constraints")).toBe(true);
+      expect(bundle.selectionReasons?.[0]?.category).toBe("USER_INSTRUCTIONS");
+      expect(
+        bundle.selectionReasons?.[0]?.reasons.some((r) => r.includes("USER_INSTRUCTIONS")),
+      ).toBe(true);
+      expect(
+        bundle.excludedItems?.some(
+          (item) => item.reason === "sensitive_source_ref" && item.title === "Env note",
+        ),
+      ).toBe(true);
     } finally {
       db.close();
     }

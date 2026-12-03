@@ -178,13 +178,37 @@ export class ContextBridge implements IContextBridge {
         return (b.completedAt ?? b.updatedAt).localeCompare(a.completedAt ?? a.updatedAt);
       });
 
-    // Fetch strictly project-scoped active memories and filter out any sensitive-file sources
-    const candidateMemories = this.memoryStore
-      .listByProject(project.id, {
-        includeInvalidated: false,
-        limit: input.maxMemories ?? 100,
-      })
-      .filter((m) => m.projectId === project.id && !referencesSensitiveFile(m.sourceRef));
+    // Fetch strictly project-scoped active memories and record security exclusions transparently
+    const allProjectMemories = this.memoryStore.listByProject(project.id, {
+      includeInvalidated: false,
+      limit: input.maxMemories ?? 100,
+    });
+    const excludedItems: NonNullable<ContextBundle["excludedItems"]> = [];
+    const candidateMemories: MemoryEntryRecord[] = [];
+
+    for (const mem of allProjectMemories) {
+      if (mem.projectId !== project.id) {
+        excludedItems.push({
+          id: mem.id,
+          category: mem.category,
+          title: redactText(mem.title),
+          reason: "cross_project",
+          detail: "Excluded by project isolation guard",
+        });
+        continue;
+      }
+      if (referencesSensitiveFile(mem.sourceRef)) {
+        excludedItems.push({
+          id: mem.id,
+          category: mem.category,
+          title: redactText(mem.title),
+          reason: "sensitive_source_ref",
+          detail: `Excluded because sourceRef matches WorkspaceGuard sensitive file rules (${redactText(mem.sourceRef)})`,
+        });
+        continue;
+      }
+      candidateMemories.push(mem);
+    }
 
     const queryText = [
       input.query ?? "",
@@ -304,6 +328,7 @@ export class ContextBridge implements IContextBridge {
 
     // 6. Ranked project memories (fit highest-priority/most-relevant entries within remaining budget)
     const includedMemories: MemoryEntryRecord[] = [];
+    const selectionReasons: NonNullable<ContextBundle["selectionReasons"]> = [];
     if (rankedMemories.length > 0) {
       const memLines: string[] = [];
       let memTruncated = false;
@@ -311,7 +336,12 @@ export class ContextBridge implements IContextBridge {
       const separatorLen = blocks.length > 0 ? 2 : 0;
       let memBudget = Math.max(0, remaining - separatorLen - memHeading.length);
 
-      for (const { entry } of rankedMemories) {
+      for (let i = 0; i < rankedMemories.length; i += 1) {
+        const ranked = rankedMemories[i];
+        if (!ranked) {
+          continue;
+        }
+        const { entry, score, reasons } = ranked;
         const safeTitle = redactText(entry.title);
         const safeContent = redactText(entry.content);
         const safeSource = redactText(entry.sourceRef);
@@ -322,15 +352,55 @@ export class ContextBridge implements IContextBridge {
           memLines.push(line);
           memBudget -= needed;
           includedMemories.push(entry);
+          selectionReasons.push({
+            memoryId: entry.id,
+            category: entry.category,
+            origin: entry.origin,
+            title: safeTitle,
+            score,
+            reasons,
+          });
         } else if (memBudget > 80) {
           const clippedLine = truncateToLimit(line, memBudget - (memLines.length > 0 ? 1 : 0));
           memLines.push(clippedLine.text);
           memBudget = 0;
           includedMemories.push(entry);
+          selectionReasons.push({
+            memoryId: entry.id,
+            category: entry.category,
+            origin: entry.origin,
+            title: safeTitle,
+            score,
+            reasons: [...reasons, "partially_truncated"],
+          });
           memTruncated = true;
+          for (let j = i + 1; j < rankedMemories.length; j += 1) {
+            const skipped = rankedMemories[j]?.entry;
+            if (skipped) {
+              excludedItems.push({
+                id: skipped.id,
+                category: skipped.category,
+                title: redactText(skipped.title),
+                reason: "budget_exceeded",
+                detail: `Excluded because remaining character budget reached 0/${maxChars}`,
+              });
+            }
+          }
           break;
         } else {
           memTruncated = true;
+          for (let j = i; j < rankedMemories.length; j += 1) {
+            const skipped = rankedMemories[j]?.entry;
+            if (skipped) {
+              excludedItems.push({
+                id: skipped.id,
+                category: skipped.category,
+                title: redactText(skipped.title),
+                reason: "budget_exceeded",
+                detail: `Excluded because remaining character budget reached ${memBudget}/${maxChars}`,
+              });
+            }
+          }
           break;
         }
       }
@@ -371,6 +441,8 @@ export class ContextBridge implements IContextBridge {
       maxChars,
       includedSections,
       truncatedSections: [...new Set(truncatedSections)],
+      selectionReasons,
+      excludedItems,
       builtAt: new Date().toISOString(),
     };
   }

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { MemoryError, ValidationError } from "../../kernel/errors.js";
+import type { SynapseEventBus } from "../../kernel/events.js";
 import type { MemoryCategory, MemoryEntryRecord, MemoryOrigin } from "../../kernel/work-types.js";
 import type { IMemoryRepository } from "../../storage/index.js";
 import { redactText, redactValue } from "../security/index.js";
@@ -27,10 +28,12 @@ export interface IMemoryStore {
   invalidate(projectId: string, memoryId: string, reason: string): MemoryEntryRecord;
   listByProject(projectId: string, options?: MemorySearchOptions): MemoryEntryRecord[];
   exportMarkdownSummary(projectId: string, maxEntries?: number): string;
+  exportJsonSummary(projectId: string, options?: MemorySearchOptions): string;
 }
 
 export interface MemoryStoreOptions {
   repository: IMemoryRepository;
+  eventBus?: SynapseEventBus;
 }
 
 function sanitizeMetadataObject(value: Record<string, unknown>): Record<string, unknown> {
@@ -39,9 +42,11 @@ function sanitizeMetadataObject(value: Record<string, unknown>): Record<string, 
 
 export class MemoryStore implements IMemoryStore {
   private readonly repository: IMemoryRepository;
+  private readonly eventBus?: SynapseEventBus;
 
   constructor(options: MemoryStoreOptions) {
     this.repository = options.repository;
+    this.eventBus = options.eventBus;
   }
 
   public record(input: CreateMemoryInput): MemoryEntryRecord {
@@ -71,6 +76,7 @@ export class MemoryStore implements IMemoryStore {
     };
 
     this.repository.create(entry);
+    this.eventBus?.emit("memory:updated", entry);
     return entry;
   }
 
@@ -126,6 +132,7 @@ export class MemoryStore implements IMemoryStore {
     };
 
     this.repository.update(updated);
+    this.eventBus?.emit("memory:updated", updated);
     return updated;
   }
 
@@ -158,6 +165,7 @@ export class MemoryStore implements IMemoryStore {
     };
 
     this.repository.update(invalidated);
+    this.eventBus?.emit("memory:updated", invalidated);
     return invalidated;
   }
 
@@ -207,5 +215,21 @@ export class MemoryStore implements IMemoryStore {
     }
 
     return redactText(lines.join("\n"));
+  }
+
+  public exportJsonSummary(projectId: string, options: MemorySearchOptions = {}): string {
+    const entries = this.listByProject(projectId, options);
+    return redactText(
+      JSON.stringify(
+        {
+          projectId,
+          exportedAt: new Date().toISOString(),
+          count: entries.length,
+          entries,
+        },
+        null,
+        2,
+      ),
+    );
   }
 }

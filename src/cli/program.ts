@@ -6,6 +6,7 @@ import { SYNAPSE_VERSION } from "../kernel/version.js";
 import type { IAgentProvider } from "../modules/agent-gateway/index.js";
 import type { IApprovalHandler } from "../modules/security/index.js";
 import { SynapseRuntime } from "../runtime/runtime.js";
+import { registerMemoryCommands } from "./commands/memory-commands.js";
 import { registerProjectAndWorkCommands } from "./commands/work-commands.js";
 import { CliApprovalHandler } from "./prompts/cli-approval-handler.js";
 
@@ -770,6 +771,12 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
     stderr: io.stderr,
     approvalHandler: io.approvalHandler,
     agentProvider: io.agentProvider,
+    setExitCode,
+  });
+
+  registerMemoryCommands(program, {
+    stdout: io.stdout,
+    stderr: io.stderr,
     setExitCode,
   });
 
