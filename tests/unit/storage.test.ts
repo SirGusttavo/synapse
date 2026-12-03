@@ -261,8 +261,8 @@ describe("SynapseDatabase and repositories", () => {
     },
   );
 
-  it("configures PRAGMA busy_timeout, applies ordered migrations [1..6], and creates indexes", () => {
-    expect(ALL_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6]);
+  it("configures PRAGMA busy_timeout, applies ordered migrations [1..7], and creates indexes", () => {
+    expect(ALL_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 
     const database = new SynapseDatabase(":memory:");
     try {
@@ -277,7 +277,7 @@ describe("SynapseDatabase and repositories", () => {
       const appliedRows = database.db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version ASC")
         .all() as Array<{ version: number; name: string }>;
-      expect(appliedRows.map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(appliedRows.map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 
       const indexRows = database.db
         .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")
@@ -289,6 +289,8 @@ describe("SynapseDatabase and repositories", () => {
       expect(indexNames.has("idx_work_items_project_status")).toBe(true);
       expect(indexNames.has("idx_work_tasks_work_seq")).toBe(true);
       expect(indexNames.has("idx_memory_project_status_cat")).toBe(true);
+      expect(indexNames.has("idx_provider_configs_enabled")).toBe(true);
+      expect(indexNames.has("idx_work_approvals_status")).toBe(true);
     } finally {
       database.close();
     }

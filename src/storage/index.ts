@@ -14,13 +14,23 @@ export {
   MIGRATION_004_PROJECTS,
   MIGRATION_005_WORK_MANAGEMENT,
   MIGRATION_006_MEMORY_STORE,
+  MIGRATION_007_STAGE3_WORKSPACE,
   type Migration,
 } from "./migrations/index.js";
+export {
+  type ApprovalQueryFilter,
+  type IApprovalRepository,
+  SqliteApprovalRepository,
+} from "./repositories/approval-repository.js";
 export {
   type AuditQueryFilter,
   type IAuditRepository,
   SqliteAuditRepository,
 } from "./repositories/audit-repository.js";
+export {
+  type ICredentialMetadataRepository,
+  SqliteCredentialMetadataRepository,
+} from "./repositories/credential-metadata-repository.js";
 export {
   type IMemoryRepository,
   type MemoryQueryFilter,
@@ -31,6 +41,10 @@ export {
   type ProjectListFilter,
   SqliteProjectRepository,
 } from "./repositories/project-repository.js";
+export {
+  type IProviderConfigRepository,
+  SqliteProviderConfigRepository,
+} from "./repositories/provider-config-repository.js";
 export {
   type AgentProtocolStepType,
   type AgentSessionRecord,

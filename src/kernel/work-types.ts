@@ -270,6 +270,23 @@ export interface ContextSectionTrace {
   itemCount: number;
 }
 
+export interface ContextMemorySelectionReason {
+  memoryId: string;
+  category: MemoryCategory;
+  origin: MemoryOrigin;
+  title: string;
+  score: number;
+  reasons: string[];
+}
+
+export interface ContextExcludedItem {
+  id: string;
+  category: string;
+  title: string;
+  reason: "sensitive_source_ref" | "budget_exceeded" | "invalidated" | "cross_project";
+  detail: string;
+}
+
 export interface ContextBundle {
   projectId: string;
   workId: string | null;
@@ -290,5 +307,7 @@ export interface ContextBundle {
   maxChars: number;
   includedSections: ContextSectionTrace[];
   truncatedSections: string[];
+  selectionReasons?: ContextMemorySelectionReason[];
+  excludedItems?: ContextExcludedItem[];
   builtAt: string;
 }

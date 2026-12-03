@@ -12,7 +12,10 @@ export type SynapseErrorCode =
   | "PROJECT_ERROR"
   | "WORK_ERROR"
   | "PLANNER_ERROR"
-  | "MEMORY_ERROR";
+  | "MEMORY_ERROR"
+  | "VAULT_ERROR"
+  | "COMMAND_ANALYZER_ERROR"
+  | "LOCAL_API_ERROR";
 
 export class SynapseError extends Error {
   public readonly code: SynapseErrorCode;
@@ -111,5 +114,30 @@ export class PlannerError extends SynapseError {
 export class MemoryError extends SynapseError {
   constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
     super("MEMORY_ERROR", message, options);
+  }
+}
+
+export class VaultError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("VAULT_ERROR", message, options);
+  }
+}
+
+export class CommandAnalyzerError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("COMMAND_ANALYZER_ERROR", message, options);
+  }
+}
+
+export class LocalApiError extends SynapseError {
+  public readonly httpStatus: number;
+
+  constructor(
+    message: string,
+    httpStatus = 400,
+    options?: { details?: Record<string, unknown>; cause?: unknown },
+  ) {
+    super("LOCAL_API_ERROR", message, options);
+    this.httpStatus = httpStatus;
   }
 }
