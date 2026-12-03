@@ -6,6 +6,7 @@ import { SYNAPSE_VERSION } from "../kernel/version.js";
 import type { IAgentProvider } from "../modules/agent-gateway/index.js";
 import type { IApprovalHandler } from "../modules/security/index.js";
 import { SynapseRuntime } from "../runtime/runtime.js";
+import { registerAutonomyAndDaemonCommands } from "./commands/daemon-commands.js";
 import { registerMemoryCommands } from "./commands/memory-commands.js";
 import { registerUiCommand } from "./commands/ui-command.js";
 import { registerProjectAndWorkCommands } from "./commands/work-commands.js";
@@ -782,6 +783,12 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
   });
 
   registerUiCommand(program, {
+    stdout: io.stdout,
+    stderr: io.stderr,
+    setExitCode,
+  });
+
+  registerAutonomyAndDaemonCommands(program, {
     stdout: io.stdout,
     stderr: io.stderr,
     setExitCode,

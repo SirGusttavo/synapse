@@ -20,6 +20,14 @@ import {
   ToolSchemaConverter,
 } from "../modules/agent-gateway/index.js";
 import { AuditService, createSynapseLogger } from "../modules/audit/index.js";
+import {
+  AutonomyGovernance,
+  PersistentScheduler,
+  ProcessLeaseManager,
+  ResourceManager,
+  SynapseDaemon,
+} from "../modules/autonomy/index.js";
+import { DailyBriefingService, NotificationCenter } from "../modules/briefing/index.js";
 import { CommandAnalyzer } from "../modules/command-analyzer/index.js";
 import { ContextBridge } from "../modules/context-bridge/index.js";
 import {
@@ -30,9 +38,13 @@ import {
 } from "../modules/execution-engine/index.js";
 import { createFileTools, FileManager } from "../modules/file-manager/index.js";
 import { createGitTools, GitManager } from "../modules/git-manager/index.js";
+import { KnowledgePipeline } from "../modules/knowledge-pipeline/index.js";
+import { AutonomousKnowledgeRadar } from "../modules/knowledge-radar/index.js";
+import { LearningIntelligenceEngine } from "../modules/learning-intelligence/index.js";
 import { MemoryStore } from "../modules/memory-store/index.js";
 import { Planner } from "../modules/planner/index.js";
 import { ProjectRegistry } from "../modules/project-registry/index.js";
+import { ResearchEngine } from "../modules/research-engine/index.js";
 import {
   CredentialVault,
   type IApprovalHandler,
@@ -62,10 +74,18 @@ import {
   type AuditQueryFilter,
   SqliteApprovalRepository,
   SqliteAuditRepository,
+  SqliteBriefingRepository,
   SqliteCredentialMetadataRepository,
+  SqliteKnowledgeRepository,
+  SqliteLearningRepository,
+  SqliteLeaseRepository,
   SqliteMemoryRepository,
+  SqliteNotificationRepository,
   SqliteProjectRepository,
   SqliteProviderConfigRepository,
+  SqliteResearchRepository,
+  SqliteResourceRepository,
+  SqliteSchedulerRepository,
   SqliteSessionRepository,
   SqliteTaskRepository,
   SqliteWorkRepository,
@@ -79,6 +99,7 @@ export interface CreateRuntimeOptions extends LoadConfigOptions {
   agentProvider?: IAgentProvider;
   workTaskExecutor?: IWorkTaskExecutor;
   credentialVaultBackend?: ICredentialVaultBackend;
+  fetchImpl?: typeof fetch;
   logDestination?: DestinationStream;
   inMemoryDb?: boolean;
   globalPolicy?: PolicyDocument | null;
@@ -132,6 +153,18 @@ export class SynapseRuntime {
   public readonly providerManager: ProviderManager;
   public readonly approvalCenter: ApprovalCenter;
   public readonly commandAnalyzer: CommandAnalyzer;
+  // Stage 4: Autonomous Operations & Knowledge Intelligence
+  public readonly leaseManager: ProcessLeaseManager;
+  public readonly resourceManager: ResourceManager;
+  public readonly autonomyGovernance: AutonomyGovernance;
+  public readonly researchEngine: ResearchEngine;
+  public readonly knowledgePipeline: KnowledgePipeline;
+  public readonly learningEngine: LearningIntelligenceEngine;
+  public readonly notificationCenter: NotificationCenter;
+  public readonly dailyBriefing: DailyBriefingService;
+  public readonly knowledgeRadar: AutonomousKnowledgeRadar;
+  public readonly scheduler: PersistentScheduler;
+  public readonly daemon: SynapseDaemon;
 
   private readonly database: SynapseDatabase;
 
@@ -164,6 +197,17 @@ export class SynapseRuntime {
     providerManager: ProviderManager;
     approvalCenter: ApprovalCenter;
     commandAnalyzer: CommandAnalyzer;
+    leaseManager: ProcessLeaseManager;
+    resourceManager: ResourceManager;
+    autonomyGovernance: AutonomyGovernance;
+    researchEngine: ResearchEngine;
+    knowledgePipeline: KnowledgePipeline;
+    learningEngine: LearningIntelligenceEngine;
+    notificationCenter: NotificationCenter;
+    dailyBriefing: DailyBriefingService;
+    knowledgeRadar: AutonomousKnowledgeRadar;
+    scheduler: PersistentScheduler;
+    daemon: SynapseDaemon;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -193,6 +237,17 @@ export class SynapseRuntime {
     this.providerManager = params.providerManager;
     this.approvalCenter = params.approvalCenter;
     this.commandAnalyzer = params.commandAnalyzer;
+    this.leaseManager = params.leaseManager;
+    this.resourceManager = params.resourceManager;
+    this.autonomyGovernance = params.autonomyGovernance;
+    this.researchEngine = params.researchEngine;
+    this.knowledgePipeline = params.knowledgePipeline;
+    this.learningEngine = params.learningEngine;
+    this.notificationCenter = params.notificationCenter;
+    this.dailyBriefing = params.dailyBriefing;
+    this.knowledgeRadar = params.knowledgeRadar;
+    this.scheduler = params.scheduler;
+    this.daemon = params.daemon;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -490,6 +545,197 @@ export class SynapseRuntime {
       });
     });
 
+    // Stage 4: Autonomous Operations, Scheduler, Daemon, Research, Knowledge, Learning & Briefing
+    const leaseRepository = new SqliteLeaseRepository(database.db);
+    const schedulerRepository = new SqliteSchedulerRepository(database.db);
+    const resourceRepository = new SqliteResourceRepository(database.db);
+    const researchRepository = new SqliteResearchRepository(database.db);
+    const knowledgeRepository = new SqliteKnowledgeRepository(database.db);
+    const learningRepository = new SqliteLearningRepository(database.db);
+    const briefingRepository = new SqliteBriefingRepository(database.db);
+    const notificationRepository = new SqliteNotificationRepository(database.db);
+
+    const leaseManager = new ProcessLeaseManager(leaseRepository);
+    const resourceManager = new ResourceManager(resourceRepository);
+    const autonomyGovernance = new AutonomyGovernance();
+
+    const researchEngine = new ResearchEngine({
+      repository: researchRepository,
+      resourceManager,
+      eventBus,
+      fetchImpl: options.fetchImpl,
+    });
+
+    const knowledgePipeline = new KnowledgePipeline({
+      knowledgeRepository,
+      researchRepository,
+      resourceManager,
+      eventBus,
+    });
+
+    const learningEngine = new LearningIntelligenceEngine({
+      learningRepository,
+      knowledgeRepository,
+      eventBus,
+    });
+
+    const notificationCenter = new NotificationCenter(notificationRepository, eventBus);
+
+    const dailyBriefing = new DailyBriefingService({
+      briefingRepository,
+      researchRepository,
+      knowledgeRepository,
+      learningRepository,
+      schedulerRepository,
+      workEngine,
+      approvalCenter,
+      providerManager,
+      notificationCenter,
+      eventBus,
+    });
+
+    const knowledgeRadar = new AutonomousKnowledgeRadar({
+      autonomyGovernance,
+      researchEngine,
+      knowledgePipeline,
+      learningEngine,
+      briefingService: dailyBriefing,
+      notificationCenter,
+    });
+
+    const scheduler = new PersistentScheduler({
+      repository: schedulerRepository,
+      leaseManager,
+      resourceManager,
+      autonomyGovernance,
+      eventBus,
+      dispatcher: async ({ schedule, signal }) => {
+        if (schedule.jobKind === "KNOWLEDGE_RADAR") {
+          const sourceIds = Array.isArray(schedule.payload.sourceIds)
+            ? schedule.payload.sourceIds.filter((s): s is string => typeof s === "string")
+            : undefined;
+          const goalIds = Array.isArray(schedule.payload.goalIds)
+            ? schedule.payload.goalIds.filter((s): s is string => typeof s === "string")
+            : undefined;
+          const report = await knowledgeRadar.runCycle({
+            autonomyMode: schedule.autonomyMode,
+            sourceIds,
+            goalIds,
+            generateBriefing: schedule.payload.generateBriefing !== false,
+            forceAll: schedule.payload.forceAll === true,
+            signal,
+          });
+          return {
+            summary: `Radar polled ${report.sourcesPolled} source(s): ${report.discoveredCount} discovered, ${report.knowledgeCreated} created, ${report.goalsUpdated} goal(s) updated.`,
+          };
+        }
+
+        if (schedule.jobKind === "DAILY_BRIEFING") {
+          const b = dailyBriefing.generate({ notify: true });
+          return { summary: `Generated ${b.title}` };
+        }
+
+        if (schedule.jobKind === "LEARNING_REVIEW") {
+          const goals = learningEngine.listGoals("ACTIVE");
+          let updated = 0;
+          for (const g of goals) {
+            learningEngine.syncKnowledgeAndExercises(g.id, []);
+            updated += 1;
+          }
+          return { summary: `Reviewed ${updated} active learning goal(s).` };
+        }
+
+        // WORK_PLAN: Always routes through existing WorkEngine (never runs tools directly!)
+        const targetProjectId =
+          schedule.projectId ?? projectRegistry.listProjects({ status: "ACTIVE" })[0]?.id;
+        if (!targetProjectId) {
+          return {
+            summary: "Skipped scheduled WORK_PLAN: no active registered project available.",
+          };
+        }
+        const created = workEngine.createWork({
+          projectId: targetProjectId,
+          title: schedule.name,
+          objective: schedule.objective,
+          priority: "MEDIUM",
+          actor: "scheduler",
+        });
+        await workEngine.planWork(created.id, { actor: "scheduler" });
+
+        if (schedule.autonomyMode === "EXECUTE") {
+          const snap = await workEngine.runWork(created.id, {
+            actor: "scheduler",
+            providerId: schedule.allowedProviderId ?? undefined,
+            interactiveApproval: false,
+            signal,
+          });
+          return {
+            workId: created.id,
+            waitingApproval: snap.work.status === "BLOCKED",
+            summary: `Scheduled work '${created.title}' finished run cycle with status ${snap.work.status}.`,
+          };
+        }
+
+        return {
+          workId: created.id,
+          waitingApproval: schedule.autonomyMode === "PREPARE",
+          summary: `Scheduled work '${created.title}' planned and ready in ${schedule.autonomyMode} mode (awaiting operator run).`,
+        };
+      },
+    });
+
+    const daemon = new SynapseDaemon({
+      workspaceDir: config.workspaceDir,
+      leaseManager,
+      leaseRepository,
+      scheduler,
+      eventBus,
+      recoverInterruptedWorks: async () => {
+        const running = workEngine.listWorks({ status: "RUNNING", limit: 50 });
+        let recovered = 0;
+        for (const w of running) {
+          await workEngine.resumeWork(w.id, {
+            actor: "daemon-recovery",
+            interactiveApproval: false,
+          });
+          recovered += 1;
+        }
+        return recovered;
+      },
+    });
+
+    // Bridge key runtime lifecycle events into persistent Notification Center
+    eventBus.on("work:event", (ev) => {
+      if (ev.eventType === "WORK_COMPLETED") {
+        notificationCenter.notify({
+          kind: "WORK_COMPLETED",
+          priority: "LOW",
+          title: `Trabalho concluído (${ev.workId.slice(0, 8)})`,
+          message: `O trabalho ${ev.workId} foi concluído com sucesso.`,
+          entityType: "work",
+          entityId: ev.workId,
+        });
+      } else if (ev.eventType === "WORK_FAILED") {
+        notificationCenter.notify({
+          kind: "EXECUTION_FAILED",
+          priority: "HIGH",
+          title: `Falha em trabalho (${ev.workId.slice(0, 8)})`,
+          message: `O trabalho ${ev.workId} falhou e requer revisão.`,
+          entityType: "work",
+          entityId: ev.workId,
+        });
+      } else if (ev.eventType === "APPROVAL_REQUESTED") {
+        notificationCenter.notify({
+          kind: "APPROVAL_REQUIRED",
+          priority: "HIGH",
+          title: `Aprovação humana necessária (${ev.workId.slice(0, 8)})`,
+          message: `Uma tarefa do trabalho ${ev.workId} aguarda aprovação explícita no Approval Center.`,
+          entityType: "work",
+          entityId: ev.workId,
+        });
+      }
+    });
+
     return new SynapseRuntime({
       config,
       configFilePath,
@@ -519,6 +765,17 @@ export class SynapseRuntime {
       providerManager,
       approvalCenter,
       commandAnalyzer,
+      leaseManager,
+      resourceManager,
+      autonomyGovernance,
+      researchEngine,
+      knowledgePipeline,
+      learningEngine,
+      notificationCenter,
+      dailyBriefing,
+      knowledgeRadar,
+      scheduler,
+      daemon,
     });
   }
 

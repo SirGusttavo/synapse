@@ -173,6 +173,12 @@ export function sendError(res: http.ServerResponse, error: unknown): void {
       COMMAND_ANALYZER_ERROR: 400,
       AGENT_PROVIDER_ERROR: 502,
       AGENT_LIMIT_ERROR: 429,
+      DAEMON_ERROR: 409,
+      SCHEDULER_ERROR: 400,
+      RESEARCH_ERROR: 502,
+      KNOWLEDGE_ERROR: 400,
+      LEARNING_ERROR: 400,
+      RESOURCE_LIMIT_ERROR: 429,
     };
     const httpStatus = statusMap[error.code] ?? 500;
     sendJson(res, httpStatus, {

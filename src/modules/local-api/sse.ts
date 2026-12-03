@@ -24,6 +24,13 @@ export class SseBroker {
       eventBus.on("provider:updated", forward("provider:updated")),
       eventBus.on("approval:updated", forward("approval:updated")),
       eventBus.on("audit:recorded", forward("audit:recorded")),
+      eventBus.on("daemon:updated", forward("daemon:updated")),
+      eventBus.on("schedule:updated", forward("schedule:updated")),
+      eventBus.on("research:discovered", forward("research:discovered")),
+      eventBus.on("knowledge:updated", forward("knowledge:updated")),
+      eventBus.on("learning:updated", forward("learning:updated")),
+      eventBus.on("briefing:created", forward("briefing:created")),
+      eventBus.on("notification:created", forward("notification:created")),
     );
 
     this.heartbeatTimer = setInterval(() => {

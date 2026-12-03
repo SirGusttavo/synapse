@@ -13,6 +13,7 @@ import { NaturalCommandInputSchema } from "../command-analyzer/index.js";
 import { CreateMemoryInputSchema, UpdateMemoryInputSchema } from "../memory-store/index.js";
 import { RegisterProjectInputSchema, UpdateProjectInputSchema } from "../project-registry/index.js";
 import { redactText } from "../security/index.js";
+import { handleStage4ApiRoute } from "./routes-stage4.js";
 import { readJsonBody, sendJson } from "./security.js";
 import type { SseBroker } from "./sse.js";
 
@@ -739,6 +740,11 @@ export async function handleApiRoute(
       },
       sseClients: sseBroker.clientCount(),
     });
+    return true;
+  }
+
+  // --- Stage 4 Autonomous Operations & Knowledge Intelligence routes ---
+  if (await handleStage4ApiRoute(req, res, url, runtime)) {
     return true;
   }
 
