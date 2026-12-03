@@ -702,7 +702,7 @@ export class WorkEngine {
         taskId: taskToStart.id,
         expectedStatus,
         expectedVersion: taskToStart.version,
-        providerId: options.providerId ?? taskToStart.assignedProvider ?? this.taskExecutor.id,
+        providerId: options.providerId ?? taskToStart.assignedProvider ?? null,
         idempotencyKey: attemptKey,
       });
 

@@ -61,8 +61,11 @@ export class AgentLoopTaskExecutor implements IWorkTaskExecutor {
   public async executeTask(request: WorkTaskExecutionRequest): Promise<WorkTaskExecutionOutcome> {
     const workspace = this.resolveWorkspace(request.project.id);
     const agentLoop = this.resolveAgentLoop(workspace);
-    const providerId =
-      request.providerId ?? request.task.assignedProvider ?? this.defaultProviderId;
+    const taskProvider =
+      request.task.assignedProvider && request.task.assignedProvider !== this.id
+        ? request.task.assignedProvider
+        : undefined;
+    const providerId = request.providerId ?? taskProvider ?? this.defaultProviderId;
 
     let observedToolCalls = 0;
 

@@ -7,6 +7,7 @@ import type { IAgentProvider } from "../modules/agent-gateway/index.js";
 import type { IApprovalHandler } from "../modules/security/index.js";
 import { SynapseRuntime } from "../runtime/runtime.js";
 import { registerMemoryCommands } from "./commands/memory-commands.js";
+import { registerUiCommand } from "./commands/ui-command.js";
 import { registerProjectAndWorkCommands } from "./commands/work-commands.js";
 import { CliApprovalHandler } from "./prompts/cli-approval-handler.js";
 
@@ -775,6 +776,12 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
   });
 
   registerMemoryCommands(program, {
+    stdout: io.stdout,
+    stderr: io.stderr,
+    setExitCode,
+  });
+
+  registerUiCommand(program, {
     stdout: io.stdout,
     stderr: io.stderr,
     setExitCode,

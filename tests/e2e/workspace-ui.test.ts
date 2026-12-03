@@ -1,0 +1,483 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type {
+  IAgentProvider,
+  ProviderTurnResponse,
+} from "../../src/modules/agent-gateway/index.js";
+import { LocalApiServer } from "../../src/modules/local-api/index.js";
+import { createWorkspaceUiResolver } from "../../src/modules/workspace-ui/index.js";
+import { SynapseRuntime } from "../../src/runtime/runtime.js";
+
+function findChromiumBinary(): string | null {
+  const candidates = [
+    process.env.SYNAPSE_CHROME_PATH,
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter((v): v is string => Boolean(v));
+
+  for (const bin of candidates) {
+    if (fs.existsSync(bin)) {
+      return bin;
+    }
+  }
+  return null;
+}
+
+interface CdpSession {
+  send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  evalJs: <T = unknown>(expression: string) => Promise<T>;
+  waitForText: (needle: string, timeoutMs?: number) => Promise<void>;
+  exceptions: string[];
+  consoleErrors: string[];
+  close: () => Promise<void>;
+}
+
+async function launchCdpSession(chromeBin: string, startUrl: string): Promise<CdpSession> {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "synapse-chrome-e2e-"));
+  const proc: ChildProcess = spawn(
+    chromeBin,
+    [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-sandbox",
+      "--disable-extensions",
+      "--remote-debugging-port=0",
+      "--window-size=1440,900",
+      `--user-data-dir=${userDataDir}`,
+      "about:blank",
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  const wsUrl = await new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Timed out waiting for Chrome DevTools WS")),
+      15_000,
+    );
+    let stderrBuf = "";
+    const onData = (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrBuf);
+      if (m?.[1]) {
+        clearTimeout(timer);
+        proc.stderr?.off("data", onData);
+        resolve(m[1]);
+      }
+    };
+    proc.stderr?.on("data", onData);
+    proc.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited prematurely with code ${String(code)}: ${stderrBuf}`));
+    });
+  });
+
+  // Discover page target via HTTP JSON endpoint
+  const debugPort = new URL(wsUrl).port;
+  const targetsRes = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+  const targets = (await targetsRes.json()) as Array<{
+    type: string;
+    webSocketDebuggerUrl?: string;
+  }>;
+  const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+  if (!pageTarget?.webSocketDebuggerUrl) {
+    proc.kill();
+    throw new Error("Could not find Chrome page target for CDP");
+  }
+
+  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+  await new Promise<void>((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(), { once: true });
+    ws.addEventListener("error", (ev) => reject(ev), { once: true });
+  });
+
+  let nextId = 1;
+  const pending = new Map<
+    number,
+    { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
+  >();
+  const exceptions: string[] = [];
+  const consoleErrors: string[] = [];
+
+  ws.addEventListener("message", (event) => {
+    const msg = JSON.parse(String(event.data)) as {
+      id?: number;
+      result?: Record<string, unknown>;
+      error?: { message: string };
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+
+    if (typeof msg.id === "number") {
+      const handler = pending.get(msg.id);
+      if (handler) {
+        pending.delete(msg.id);
+        if (msg.error) {
+          handler.reject(new Error(msg.error.message));
+        } else {
+          handler.resolve(msg.result ?? {});
+        }
+      }
+      return;
+    }
+
+    if (msg.method === "Runtime.exceptionThrown") {
+      exceptions.push(JSON.stringify(msg.params));
+    } else if (msg.method === "Log.entryAdded") {
+      const entry = (msg.params?.entry ?? {}) as { level?: string; text?: string };
+      if (entry.level === "error") {
+        consoleErrors.push(entry.text ?? JSON.stringify(entry));
+      }
+    } else if (msg.method === "Runtime.consoleAPICalled") {
+      const type = msg.params?.type as string | undefined;
+      if (type === "error") {
+        consoleErrors.push(JSON.stringify(msg.params?.args ?? []));
+      }
+    }
+  });
+
+  const send = (method: string, params: Record<string, unknown> = {}) => {
+    const id = nextId++;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+  };
+
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Log.enable");
+  await send("Page.navigate", { url: startUrl });
+
+  const evalJs = async <T = unknown>(expression: string): Promise<T> => {
+    const res = await send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(`JS eval exception: ${JSON.stringify(res.exceptionDetails)}`);
+    }
+    const resultObj = res.result as { value?: T } | undefined;
+    return resultObj?.value as T;
+  };
+
+  const waitForText = async (needle: string, timeoutMs = 8000) => {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      const bodyText = await evalJs<string>("document.body ? document.body.innerText : ''");
+      if (bodyText?.includes(needle)) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const last = await evalJs<string>("document.body ? document.body.innerText : ''");
+    throw new Error(
+      `Timed out waiting for text "${needle}". Exceptions: ${JSON.stringify(exceptions)} | ConsoleErrors: ${JSON.stringify(consoleErrors)} | Last body snippet: ${last.slice(0, 1500)}`,
+    );
+  };
+
+  const close = async () => {
+    try {
+      await Promise.race([send("Browser.close"), new Promise((r) => setTimeout(r, 1000))]);
+    } catch {
+      // ignore
+    }
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+    await new Promise((r) => setTimeout(r, 350));
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+    } catch {
+      // Best-effort temp profile cleanup on Windows
+    }
+  };
+
+  return { send, evalJs, waitForText, exceptions, consoleErrors, close };
+}
+
+class DeterministicLocalProvider implements IAgentProvider {
+  public readonly id = "mock-local-e2e";
+  public readonly displayName = "Mock Local E2E Provider";
+  public readonly metadata = {
+    id: "mock-local-e2e",
+    displayName: "Mock Local E2E Provider",
+    locality: "local" as const,
+    costClass: "free" as const,
+    capabilities: {
+      supportsToolCalling: true,
+      supportsStreaming: false,
+      supportsReasoningState: false,
+      maxContextTokens: 32_768,
+    },
+  };
+  private turnCount = 0;
+
+  public isConfigured(): boolean {
+    return true;
+  }
+
+  public async generateInteraction(): Promise<ProviderTurnResponse> {
+    this.turnCount += 1;
+    const text =
+      "Synthetic project analysis complete: architecture verified with zero critical findings.";
+    return {
+      interactionId: `e2e-turn-${this.turnCount}`,
+      status: "completed",
+      outputText: text,
+      toolCalls: [],
+      outputSteps: [{ type: "model_output", content: [{ type: "text", text }] }],
+      usage: { inputTokens: 120, outputTokens: 45, thoughtTokens: 0, totalTokens: 165 },
+    };
+  }
+}
+
+const chromeBin = findChromiumBinary();
+const describeBrowser = chromeBin ? describe : describe.skip;
+
+describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", () => {
+  const tempDirs: string[] = [];
+  let server: LocalApiServer | null = null;
+  let runtime: SynapseRuntime | null = null;
+  let session: CdpSession | null = null;
+
+  afterEach(async () => {
+    if (session) {
+      await session.close();
+      session = null;
+    }
+    if (server) {
+      await server.close();
+      server = null;
+    }
+    if (runtime) {
+      runtime.close();
+      runtime = null;
+    }
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("drives the full operational lifecycle across all 8 UI areas with zero console or CSP errors", async () => {
+    const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "synapse-ui-e2e-ws-"));
+    const syntheticProjectDir = fs.mkdtempSync(path.join(os.tmpdir(), "synapse-ui-e2e-proj-"));
+    tempDirs.push(workspaceDir, syntheticProjectDir);
+
+    fs.writeFileSync(
+      path.join(syntheticProjectDir, "README.md"),
+      "# Synthetic Demo Service\nIsolated test project for Synapse Stage 3 E2E validation.\n",
+      "utf8",
+    );
+
+    runtime = SynapseRuntime.create({
+      workspaceDir,
+      overrides: { logging: { level: "silent", pretty: false } },
+      agentProvider: new DeterministicLocalProvider(),
+    });
+
+    server = new LocalApiServer({
+      runtime,
+      port: 0,
+      resolveUiAsset: createWorkspaceUiResolver(),
+    });
+    const started = await server.start();
+
+    session = await launchCdpSession(chromeBin as string, started.url);
+
+    // 1. Onboarding empty state + SSE connection
+    await session.waitForText("Welcome to SYNAPSE Operational Workspace");
+    await session.waitForText("Local Stream Connected (127.0.0.1)");
+
+    // 2. Navigate to Projects and register a synthetic local project through the UI form
+    await session.evalJs(`document.querySelector('[data-nav="projects"]').click()`);
+    await session.waitForText("Register Project");
+    await session.evalJs(`document.querySelector('[data-action="toggle-reg-project"]').click()`);
+    await session.waitForText("Register Local Project");
+    await session.evalJs(`(() => {
+      const form = document.getElementById('register-project-form');
+      form.querySelector('input[name="name"]').value = 'synthetic-demo';
+      form.querySelector('input[name="rootPath"]').value = ${JSON.stringify(syntheticProjectDir)};
+      form.querySelector('textarea[name="description"]').value = 'Synthetic project for E2E verification';
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("Project Health & Isolation Policy: synthetic-demo");
+    await session.waitForText("VERIFIED");
+
+    // 3. Navigate to Memory Center, add an explicit memory, and export Markdown
+    await session.evalJs(`document.querySelector('[data-nav="memory"]').click()`);
+    await session.waitForText("Memory Center");
+    await session.evalJs(`document.querySelector('[data-action="toggle-add-memory"]').click()`);
+    await session.waitForText("Add Explicit Memory Entry");
+    await session.evalJs(`(() => {
+      const form = document.getElementById('add-memory-form');
+      form.querySelector('select[name="category"]').value = 'USER_INSTRUCTIONS';
+      form.querySelector('input[name="sourceRef"]').value = 'ui:operator';
+      form.querySelector('input[name="title"]').value = 'Always validate DAG plans before execution';
+      form.querySelector('textarea[name="content"]').value = 'All automated works must pass deterministic DAG checks and policy governance.';
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("Always validate DAG plans before execution");
+    await session.evalJs(
+      `document.querySelector('[data-action="export-memory"][data-fmt="markdown"]').click()`,
+    );
+    await session.waitForText("Memory Export Preview");
+
+    // 4. Open Global Command Center: first test grounded status query (creates ZERO works)
+    await session.evalJs(`document.getElementById('open-cmd-btn').click()`);
+    await session.waitForText("Global Command Center");
+    await session.evalJs(`(() => {
+      document.getElementById('cmd-prompt-input').value = 'Qual o status do projeto synthetic-demo?';
+      document.getElementById('cmd-analyze-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("GROUNDED STATUS RESPONSE (NO WORK CREATED)");
+    expect(runtime.workEngine.listWorks({}).length).toBe(0);
+
+    // 5. Submit actionable objective in Command Center -> Approve & Create Work -> lands in Task Planner
+    await session.evalJs(`(() => {
+      document.getElementById('cmd-prompt-input').value = 'Analisar o projeto synthetic-demo e gerar resumo técnico';
+      document.getElementById('cmd-analyze-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("Proposed Work Plan");
+    await session.evalJs(`document.getElementById('cmd-approve-commit-btn').click()`);
+    await session.waitForText("Dependency Graph (DAG)");
+
+    // Verify SVG DAG rendered real task nodes
+    const dagNodeCount = await session.evalJs<number>(
+      `document.querySelectorAll('.dag-node rect').length`,
+    );
+    expect(dagNodeCount).toBeGreaterThanOrEqual(2);
+
+    // 6. Inspect Context Inspector tab
+    await session.evalJs(
+      `document.querySelector('[data-action="planner-tab"][data-tab="context"]').click()`,
+    );
+    await session.waitForText("Memory Selection Reasons");
+    await session.waitForText("Assembled Prompt Context (Redacted)");
+
+    // 7. Execute read-only analysis work from Task Planner UI -> verify direct COMPLETED + Report
+    const rt = runtime;
+    const analysisWorkId = rt.workEngine.listWorks({})[0]?.id as string;
+    expect(analysisWorkId).toBeTruthy();
+    const waitForCondition = async (
+      predicate: () => boolean,
+      label: string,
+      timeoutMs = 12_000,
+    ) => {
+      const startedAt = Date.now();
+      while (Date.now() - startedAt < timeoutMs) {
+        if (predicate()) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`Timed out waiting for condition: ${label}`);
+    };
+    const clickSelector = async (selector: string, timeoutMs = 8000) => {
+      const startedAt = Date.now();
+      while (Date.now() - startedAt < timeoutMs) {
+        const clicked = await session?.evalJs<boolean>(
+          `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; el.click(); return true; })()`,
+        );
+        if (clicked) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`Timed out waiting to click selector ${selector}`);
+    };
+
+    await clickSelector('[data-action="planner-run"]');
+    await waitForCondition(
+      () => rt.workEngine.getWorkStatus(analysisWorkId).work.status === "COMPLETED",
+      "read-only analysis work reaches COMPLETED",
+    );
+    await session.waitForText("COMPLETED");
+    await clickSelector('[data-action="planner-tab"][data-tab="report"]');
+    await session.waitForText("Consolidated Work Report");
+
+    // 7b. Exercise real human-in-the-loop Approval Center gate on a mutating work via Command Center
+    await clickSelector("#open-cmd-btn");
+    await session.waitForText("Global Command Center");
+    await session.evalJs(`(() => {
+      document.getElementById('cmd-prompt-input').value = 'Modificar README do projeto synthetic-demo com nota tecnica';
+      document.getElementById('cmd-analyze-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("EXPLICIT APPROVAL REQUIRED");
+    await clickSelector("#cmd-approve-commit-btn");
+    await waitForCondition(() => rt.workEngine.listWorks({}).length === 2, "mutating work created");
+    const mutatingWorkId = rt.workEngine.listWorks({}).find((w) => w.id !== analysisWorkId)
+      ?.id as string;
+    expect(mutatingWorkId).toBeTruthy();
+
+    await clickSelector('[data-action="planner-run"]');
+    await waitForCondition(
+      () =>
+        rt.workEngine
+          .getWorkStatus(mutatingWorkId)
+          .tasks.some((t) => t.status === "WAITING_APPROVAL"),
+      "mutating task stops in WAITING_APPROVAL",
+    );
+    expect(rt.approvalCenter.listPending().length).toBeGreaterThanOrEqual(1);
+
+    // Approve pending task through Approval Center (Activity & Audit view)
+    await clickSelector('[data-nav="activity"]');
+    await session.waitForText("Pending Human Approvals");
+    await clickSelector('[data-action="decide-approval"][data-decision="APPROVED"]');
+    await waitForCondition(
+      () => rt.approvalCenter.listPending().length === 0,
+      "approval center queue cleared after human approval",
+    );
+
+    // Return to Task Planner (work automatically returned to READY after approval) and run to completion
+    await clickSelector('[data-nav="planner"]');
+    await clickSelector('[data-action="planner-run"], [data-action="planner-resume"]');
+    await waitForCondition(
+      () => rt.workEngine.getWorkStatus(mutatingWorkId).work.status === "COMPLETED",
+      "approved mutating work reaches COMPLETED",
+    );
+
+    // 8. Visit Workspace & switch to Kanban Board
+    await clickSelector('[data-nav="workspace"]');
+    await session.waitForText("Kanban Board");
+    await clickSelector('[data-action="set-ws-mode"][data-mode="kanban"]');
+    await session.waitForText("DRAFT / PLANNING");
+    const kanbanCols = await session.evalJs<number>(
+      `document.querySelectorAll('.kanban-col').length`,
+    );
+    expect(kanbanCols).toBe(5);
+
+    // 9. Visit Activity & Approvals, Providers, and Settings & Vault + Light Mode toggle
+    await session.evalJs(`document.querySelector('[data-nav="activity"]').click()`);
+    await session.waitForText("Pending Human Approvals");
+    await session.waitForText("Unified Activity & Audit Feed");
+
+    await session.evalJs(`document.querySelector('[data-nav="providers"]').click()`);
+    await session.waitForText("AI Providers & Local Models");
+
+    await session.evalJs(`document.querySelector('[data-nav="settings"]').click()`);
+    await session.waitForText("OS Credential Vault");
+    await session.waitForText("LOCALHOST ONLY");
+
+    await session.evalJs(`document.getElementById('theme-toggle-btn').click()`);
+    const theme = await session.evalJs<string>(
+      `document.documentElement.getAttribute('data-theme')`,
+    );
+    expect(theme).toBe("light");
+
+    // Assert zero uncaught JS exceptions and zero CSP / console errors
+    expect(session.exceptions).toEqual([]);
+    expect(session.consoleErrors).toEqual([]);
+  }, 45_000);
+});

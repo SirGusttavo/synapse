@@ -1,0 +1,138 @@
+export const API_CLIENT_JS = `
+const csrfMeta = document.querySelector('meta[name="synapse-csrf"]');
+const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
+
+export function esc(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function fmtTime(iso) {
+  if (!iso) return "-";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString(undefined, {
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return iso;
+  }
+}
+
+export function statusClass(status) {
+  const s = String(status || "").toLowerCase();
+  if (["active", "completed", "approved", "ok"].includes(s)) return "active";
+  if (["ready", "planning", "running"].includes(s)) return "orchestrate";
+  if (["paused", "pending", "waiting_approval", "medium"].includes(s)) return "warn";
+  if (["blocked", "failed", "denied", "critical", "high"].includes(s)) return "danger";
+  return "";
+}
+
+export function toast(message, type = "ok") {
+  const stack = document.getElementById("toast-stack");
+  if (!stack) return;
+  const el = document.createElement("div");
+  el.className = "toast " + (type === "err" ? "err" : "ok");
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+export async function apiRequest(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const headers = { Accept: "application/json", ...(options.headers || {}) };
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (method !== "GET" && method !== "HEAD") {
+    headers["X-Synapse-CSRF"] = CSRF_TOKEN;
+  }
+
+  const res = await fetch(path, {
+    method,
+    headers,
+    credentials: "same-origin",
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const contentType = res.headers.get("content-type") || "";
+  if (!res.ok) {
+    let errMsg = "Request failed (" + res.status + ")";
+    if (contentType.includes("application/json")) {
+      const payload = await res.json().catch(() => null);
+      if (payload && payload.error && payload.error.message) {
+        errMsg = payload.error.message;
+      }
+    }
+    throw new Error(errMsg);
+  }
+
+  if (contentType.includes("application/json")) {
+    return res.json();
+  }
+  return res.text();
+}
+
+export const ICONS = {
+  logo: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><circle cx="12" cy="12" r="3"/></svg>',
+  overview: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+  projects: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  workspace: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>',
+  planner: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 11 15M15.5 7.5 13 15"/></svg>',
+  memory: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>',
+  activity: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+  providers: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>',
+  settings: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+  search: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>',
+};
+
+export function connectSse(onEvent, onStatus) {
+  let source = null;
+  let closed = false;
+
+  const connect = () => {
+    if (closed) return;
+    source = new EventSource("/api/events/stream");
+    source.addEventListener("connected", () => onStatus(true));
+    const types = [
+      "execution:progress",
+      "work:event",
+      "project:updated",
+      "memory:updated",
+      "provider:updated",
+      "approval:updated",
+      "audit:recorded",
+    ];
+    for (const t of types) {
+      source.addEventListener(t, (ev) => {
+        try {
+          onEvent(t, JSON.parse(ev.data));
+        } catch {
+          // Ignore malformed event frames
+        }
+      });
+    }
+    source.onerror = () => {
+      onStatus(false);
+      source.close();
+      if (!closed) {
+        setTimeout(connect, 3000);
+      }
+    };
+  };
+
+  connect();
+  return () => {
+    closed = true;
+    if (source) source.close();
+  };
+}
+`;
