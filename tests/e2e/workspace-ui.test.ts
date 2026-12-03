@@ -299,81 +299,7 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
     const started = await server.start();
 
     session = await launchCdpSession(chromeBin as string, started.url);
-
-    // 1. Onboarding empty state + SSE connection
-    await session.waitForText("Welcome to SYNAPSE Operational Workspace");
-    await session.waitForText("Local Stream Connected (127.0.0.1)");
-
-    // 2. Navigate to Projects and register a synthetic local project through the UI form
-    await session.evalJs(`document.querySelector('[data-nav="projects"]').click()`);
-    await session.waitForText("Register Project");
-    await session.evalJs(`document.querySelector('[data-action="toggle-reg-project"]').click()`);
-    await session.waitForText("Register Local Project");
-    await session.evalJs(`(() => {
-      const form = document.getElementById('register-project-form');
-      form.querySelector('input[name="name"]').value = 'synthetic-demo';
-      form.querySelector('input[name="rootPath"]').value = ${JSON.stringify(syntheticProjectDir)};
-      form.querySelector('textarea[name="description"]').value = 'Synthetic project for E2E verification';
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    })()`);
-    await session.waitForText("Project Health & Isolation Policy: synthetic-demo");
-    await session.waitForText("VERIFIED");
-
-    // 3. Navigate to Memory Center, add an explicit memory, and export Markdown
-    await session.evalJs(`document.querySelector('[data-nav="memory"]').click()`);
-    await session.waitForText("Memory Center");
-    await session.evalJs(`document.querySelector('[data-action="toggle-add-memory"]').click()`);
-    await session.waitForText("Add Explicit Memory Entry");
-    await session.evalJs(`(() => {
-      const form = document.getElementById('add-memory-form');
-      form.querySelector('select[name="category"]').value = 'USER_INSTRUCTIONS';
-      form.querySelector('input[name="sourceRef"]').value = 'ui:operator';
-      form.querySelector('input[name="title"]').value = 'Always validate DAG plans before execution';
-      form.querySelector('textarea[name="content"]').value = 'All automated works must pass deterministic DAG checks and policy governance.';
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    })()`);
-    await session.waitForText("Always validate DAG plans before execution");
-    await session.evalJs(
-      `document.querySelector('[data-action="export-memory"][data-fmt="markdown"]').click()`,
-    );
-    await session.waitForText("Memory Export Preview");
-
-    // 4. Open Global Command Center: first test grounded status query (creates ZERO works)
-    await session.evalJs(`document.getElementById('open-cmd-btn').click()`);
-    await session.waitForText("Global Command Center");
-    await session.evalJs(`(() => {
-      document.getElementById('cmd-prompt-input').value = 'Qual o status do projeto synthetic-demo?';
-      document.getElementById('cmd-analyze-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    })()`);
-    await session.waitForText("GROUNDED STATUS RESPONSE (NO WORK CREATED)");
-    expect(runtime.workEngine.listWorks({}).length).toBe(0);
-
-    // 5. Submit actionable objective in Command Center -> Approve & Create Work -> lands in Task Planner
-    await session.evalJs(`(() => {
-      document.getElementById('cmd-prompt-input').value = 'Analisar o projeto synthetic-demo e gerar resumo técnico';
-      document.getElementById('cmd-analyze-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    })()`);
-    await session.waitForText("Proposed Work Plan");
-    await session.evalJs(`document.getElementById('cmd-approve-commit-btn').click()`);
-    await session.waitForText("Dependency Graph (DAG)");
-
-    // Verify SVG DAG rendered real task nodes
-    const dagNodeCount = await session.evalJs<number>(
-      `document.querySelectorAll('.dag-node rect').length`,
-    );
-    expect(dagNodeCount).toBeGreaterThanOrEqual(2);
-
-    // 6. Inspect Context Inspector tab
-    await session.evalJs(
-      `document.querySelector('[data-action="planner-tab"][data-tab="context"]').click()`,
-    );
-    await session.waitForText("Memory Selection Reasons");
-    await session.waitForText("Assembled Prompt Context (Redacted)");
-
-    // 7. Execute read-only analysis work from Task Planner UI -> verify direct COMPLETED + Report
     const rt = runtime;
-    const analysisWorkId = rt.workEngine.listWorks({})[0]?.id as string;
-    expect(analysisWorkId).toBeTruthy();
     const waitForCondition = async (
       predicate: () => boolean,
       label: string,
@@ -397,6 +323,76 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
       }
       throw new Error(`Timed out waiting to click selector ${selector}`);
     };
+
+    // 1. Onboarding empty state + SSE connection
+    await session.waitForText("Welcome to SYNAPSE Operational Workspace");
+    await session.waitForText("Local Stream Connected (127.0.0.1)");
+
+    // 2. Navigate to Projects and register a synthetic local project through the UI form
+    await clickSelector('[data-nav="projects"]');
+    await session.waitForText("Register Project");
+    await clickSelector('[data-action="toggle-reg-project"]');
+    await session.waitForText("Register Local Project");
+    await session.evalJs(`(() => {
+      const form = document.getElementById('register-project-form');
+      form.querySelector('input[name="name"]').value = 'synthetic-demo';
+      form.querySelector('input[name="rootPath"]').value = ${JSON.stringify(syntheticProjectDir)};
+      form.querySelector('textarea[name="description"]').value = 'Synthetic project for E2E verification';
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("Project Health & Isolation Policy: synthetic-demo");
+    await session.waitForText("VERIFIED");
+
+    // 3. Navigate to Memory Center, add an explicit memory, and export Markdown
+    await clickSelector('[data-nav="memory"]');
+    await session.waitForText("Memory Center");
+    await clickSelector('[data-action="toggle-add-memory"]');
+    await session.waitForText("Add Explicit Memory Entry");
+    await session.evalJs(`(() => {
+      const form = document.getElementById('add-memory-form');
+      form.querySelector('select[name="category"]').value = 'USER_INSTRUCTIONS';
+      form.querySelector('input[name="sourceRef"]').value = 'ui:operator';
+      form.querySelector('input[name="title"]').value = 'Always validate DAG plans before execution';
+      form.querySelector('textarea[name="content"]').value = 'All automated works must pass deterministic DAG checks and policy governance.';
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("Always validate DAG plans before execution");
+    await clickSelector('[data-action="export-memory"][data-fmt="markdown"]');
+    await session.waitForText("Memory Export Preview");
+
+    // 4. Open Global Command Center: first test grounded status query (creates ZERO works)
+    await clickSelector("#open-cmd-btn");
+    await session.waitForText("Global Command Center");
+    await session.evalJs(`(() => {
+      document.getElementById('cmd-prompt-input').value = 'Qual o status do projeto synthetic-demo?';
+      document.getElementById('cmd-analyze-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("GROUNDED STATUS RESPONSE (NO WORK CREATED)");
+    expect(runtime.workEngine.listWorks({}).length).toBe(0);
+
+    // 5. Submit actionable objective in Command Center -> Approve & Create Work -> lands in Task Planner
+    await session.evalJs(`(() => {
+      document.getElementById('cmd-prompt-input').value = 'Analisar o projeto synthetic-demo e gerar resumo técnico';
+      document.getElementById('cmd-analyze-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await session.waitForText("Proposed Work Plan");
+    await clickSelector("#cmd-approve-commit-btn");
+    await session.waitForText("Dependency Graph (DAG)");
+
+    // Verify SVG DAG rendered real task nodes
+    const dagNodeCount = await session.evalJs<number>(
+      `document.querySelectorAll('.dag-node rect').length`,
+    );
+    expect(dagNodeCount).toBeGreaterThanOrEqual(2);
+
+    // 6. Inspect Context Inspector tab
+    await clickSelector('[data-action="planner-tab"][data-tab="context"]');
+    await session.waitForText("Memory Selection Reasons");
+    await session.waitForText("Assembled Prompt Context (Redacted)");
+
+    // 7. Execute read-only analysis work from Task Planner UI -> verify direct COMPLETED + Report
+    const analysisWorkId = rt.workEngine.listWorks({})[0]?.id as string;
+    expect(analysisWorkId).toBeTruthy();
 
     await clickSelector('[data-action="planner-run"]');
     await waitForCondition(
@@ -459,18 +455,18 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
     expect(kanbanCols).toBe(5);
 
     // 9. Visit Activity & Approvals, Providers, and Settings & Vault + Light Mode toggle
-    await session.evalJs(`document.querySelector('[data-nav="activity"]').click()`);
+    await clickSelector('[data-nav="activity"]');
     await session.waitForText("Pending Human Approvals");
     await session.waitForText("Unified Activity & Audit Feed");
 
-    await session.evalJs(`document.querySelector('[data-nav="providers"]').click()`);
+    await clickSelector('[data-nav="providers"]');
     await session.waitForText("AI Providers & Local Models");
 
-    await session.evalJs(`document.querySelector('[data-nav="settings"]').click()`);
+    await clickSelector('[data-nav="settings"]');
     await session.waitForText("OS Credential Vault");
     await session.waitForText("LOCALHOST ONLY");
 
-    await session.evalJs(`document.getElementById('theme-toggle-btn').click()`);
+    await clickSelector("#theme-toggle-btn");
     const theme = await session.evalJs<string>(
       `document.documentElement.getAttribute('data-theme')`,
     );
