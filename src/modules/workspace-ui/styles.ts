@@ -146,6 +146,15 @@ html, body {
   gap: 2px;
 }
 
+.nav-group-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  padding: 10px 10px 4px;
+}
+
 .nav-item {
   display: flex;
   align-items: center;

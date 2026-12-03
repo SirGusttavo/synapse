@@ -9,17 +9,44 @@ import {
   renderProvidersView,
   renderSettingsView,
 } from "/assets/views-ops.js";
+import {
+  renderAutonomyView,
+  renderBriefingView,
+  renderKnowledgeView,
+  renderLearningView,
+} from "/assets/views-stage4.js";
 
-const NAV_ITEMS = [
-  { id: "overview", label: "Overview", icon: ICONS.overview },
-  { id: "projects", label: "Projects", icon: ICONS.projects },
-  { id: "workspace", label: "Workspace", icon: ICONS.workspace },
-  { id: "planner", label: "Task Planner", icon: ICONS.planner },
-  { id: "memory", label: "Memory Center", icon: ICONS.memory },
-  { id: "activity", label: "Activity & Audit", icon: ICONS.activity },
-  { id: "providers", label: "Providers", icon: ICONS.providers },
-  { id: "settings", label: "Settings & Vault", icon: ICONS.settings },
+const NAV_GROUPS = [
+  {
+    label: "Workspace",
+    items: [
+      { id: "overview", label: "Overview", icon: ICONS.overview },
+      { id: "projects", label: "Projects", icon: ICONS.projects },
+      { id: "workspace", label: "Workspace", icon: ICONS.workspace },
+      { id: "planner", label: "Task Planner", icon: ICONS.planner },
+      { id: "memory", label: "Memory Center", icon: ICONS.memory },
+    ],
+  },
+  {
+    label: "Autonomy & Knowledge",
+    items: [
+      { id: "autonomy", label: "Autonomy & Ops", icon: ICONS.autonomy },
+      { id: "knowledge", label: "Research & Knowledge", icon: ICONS.knowledge },
+      { id: "learning", label: "Learning Center", icon: ICONS.learning },
+      { id: "briefing", label: "Daily Briefing", icon: ICONS.briefing },
+    ],
+  },
+  {
+    label: "Governance & System",
+    items: [
+      { id: "activity", label: "Activity & Audit", icon: ICONS.activity },
+      { id: "providers", label: "Providers", icon: ICONS.providers },
+      { id: "settings", label: "Settings & Vault", icon: ICONS.settings },
+    ],
+  },
 ];
+
+const NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
 
 const VIEW_RENDERERS = {
   overview: renderOverviewView,
@@ -27,6 +54,10 @@ const VIEW_RENDERERS = {
   workspace: renderWorkspaceView,
   planner: renderPlannerView,
   memory: renderMemoryView,
+  autonomy: renderAutonomyView,
+  knowledge: renderKnowledgeView,
+  learning: renderLearningView,
+  briefing: renderBriefingView,
   activity: renderActivityView,
   providers: renderProvidersView,
   settings: renderSettingsView,
@@ -42,6 +73,7 @@ const state = {
   workspaceStatusFilter: "ALL",
   projects: [],
   pendingApprovalsCount: 0,
+  unreadNotificationsCount: 0,
   theme: localStorage.getItem("synapse-theme") || "dark",
   sseOnline: false,
   lastProgressText: "Idle — awaiting work execution",
@@ -66,17 +98,23 @@ function parseRouteFromHash() {
 function renderSidebarNav() {
   const navEl = document.getElementById("sidebar-nav");
   if (!navEl) return;
-  navEl.innerHTML = NAV_ITEMS.map((item) => {
-    const isActive = item.id === state.route;
-    const badge = item.id === "activity" && state.pendingApprovalsCount > 0
-      ? '<span class="nav-badge">' + state.pendingApprovalsCount + "</span>"
-      : "";
-    return (
-      '<button class="nav-item' + (isActive ? " active" : "") + '" data-nav="' + item.id + '">' +
-        '<span class="nav-item-left">' + item.icon + "<span>" + esc(item.label) + "</span></span>" +
-        badge +
-      "</button>"
-    );
+  navEl.innerHTML = NAV_GROUPS.map((group) => {
+    const groupItems = group.items.map((item) => {
+      const isActive = item.id === state.route;
+      let badge = "";
+      if (item.id === "activity" && state.pendingApprovalsCount > 0) {
+        badge = '<span class="nav-badge">' + state.pendingApprovalsCount + "</span>";
+      } else if (item.id === "briefing" && state.unreadNotificationsCount > 0) {
+        badge = '<span class="nav-badge">' + state.unreadNotificationsCount + "</span>";
+      }
+      return (
+        '<button class="nav-item' + (isActive ? " active" : "") + '" data-nav="' + item.id + '">' +
+          '<span class="nav-item-left">' + item.icon + "<span>" + esc(item.label) + "</span></span>" +
+          badge +
+        "</button>"
+      );
+    }).join("");
+    return '<div class="nav-group-label">' + esc(group.label) + "</div>" + groupItems;
   }).join("");
 
   const titleEl = document.getElementById("topbar-view-title");
@@ -112,12 +150,14 @@ function updateStatusBar() {
 
 async function reloadProjects() {
   try {
-    const [{ projects }, { approvals }] = await Promise.all([
+    const [{ projects }, { approvals }, notifRes] = await Promise.all([
       apiRequest("/api/projects?includeArchived=false"),
       apiRequest("/api/approvals?status=PENDING"),
+      apiRequest("/api/notifications?unreadOnly=true").catch(() => ({ notifications: [] })),
     ]);
     state.projects = projects;
     state.pendingApprovalsCount = approvals.length;
+    state.unreadNotificationsCount = (notifRes.notifications || []).length;
     renderProjectSwitcher();
     renderSidebarNav();
   } catch {

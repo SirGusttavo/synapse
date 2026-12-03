@@ -3,6 +3,7 @@ import { API_CLIENT_JS } from "./api-client.js";
 import { APP_SCRIPT_JS } from "./app-script.js";
 import { WORKSPACE_UI_CSS } from "./styles.js";
 import { VIEWS_OPS_JS } from "./views-ops.js";
+import { VIEWS_STAGE4_JS } from "./views-stage4.js";
 import { VIEWS_WORK_JS } from "./views-work.js";
 
 function escapeAttr(value: string): string {
@@ -126,6 +127,12 @@ export function createWorkspaceUiResolver(): UiAssetResolver {
       return {
         contentType: "application/javascript; charset=utf-8",
         body: VIEWS_OPS_JS,
+      };
+    }
+    if (pathname === "/assets/views-stage4.js") {
+      return {
+        contentType: "application/javascript; charset=utf-8",
+        body: VIEWS_STAGE4_JS,
       };
     }
     if (pathname === "/assets/app.js") {
