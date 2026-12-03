@@ -91,12 +91,26 @@ Para evitar qualquer conflito entre essas diretrizes, o plano adota **Segurança
 
 ---
 
-### FASE 4 / ETAPA 4+ — Endurecimento Multi-Plataforma e Validação em Projetos Reais
+### ETAPA 4 — Autonomous Operations & Knowledge Intelligence *(Concluída Localmente)*
+- [x] Contratos Stage 4 no `src/kernel/stage4-types.ts` + erros dedicados (`DaemonError`, `SchedulerError`, `ResearchError`, `KnowledgeError`, `LearningError`, `ResourceLimitError`) mantendo `KERNEL_OUTGOING: []` e `MODULE_CYCLES: []`.
+- [x] Migrations `008-autonomy-scheduler`, `009-research-knowledge` (com tabela virtual nativa **SQLite FTS5** `knowledge_fts`), `010-learning-intelligence` e `011-briefings-notifications` + repositórios tipados.
+- [x] `ProcessLeaseManager` (leases multi-processo em SQLite com heartbeat e expiração determinística), `SynapseDaemon` single-instance (`synapse daemon run|start|stop|status|logs`), `PersistentScheduler` (`ONCE|INTERVAL|DAILY|WEEKLY|EVENT`, missed-run policies, chaves de idempotência, retries/backoff, roteamento exclusivo ao `WorkEngine`), `AutonomyPolicyEngine` (`OBSERVE|PREPARE|EXECUTE`) e `ResourceManager` (`allowPaidProviders: false` por padrão).
+- [x] `ResearchEngine` extensível (`RSS`, `ATOM`, `OFFICIAL_DOCS`, `TECH_BLOG`, `GITHUB_REPO`, `YOUTUBE_CHANNEL`, `YOUTUBE_PLAYLIST`, `URL`, `USER_DOCUMENT`), monitoramento respeitoso do YouTube (feeds Atom + legendas disponíveis) e honestidade estrita de `ContentAccessMode` sem bypass de DRM/paywall/CAPTCHA.
+- [x] `KnowledgePipeline` incremental com deduplicação SHA-256, versionamento (`knowledge_versions`), separação `sourceFacts` vs `modelInterpretations` (Zod), relações entre conceitos, busca FTS5 nativa (BM25) e contrato de extensão `ISemanticSearchAdapter`.
+- [x] `LearningIntelligenceEngine` com `LearningGoal`, `StudyPlan` fundamentado apenas em itens reais da Knowledge Library (com disclaimer de estimativa de horas), geração/avaliação de exercícios por rubrica, `CompetencyStatus` baseado em evidência e `AdaptiveLearning` com revisões registradas.
+- [x] `DailyBriefingService` (`SYNAPSE — DAILY BRIEFING` com fontes verificáveis, comparativo de períodos e exportação Markdown/HTML), `NotificationCenter` priorizado (`externalOptIn: false`) e orquestrador **Autonomous Knowledge Radar** (`src/modules/knowledge-radar/`) validado tanto em E2E sintético (com restart + Chromium) quanto com 4 fontes reais públicas da internet.
+- [x] Expansão da Workspace UI (`Autonomy & Ops`, `Research & Knowledge`, `Learning Center`, `Daily Briefing`), Local API/SSE Stage 4, CLI (`daemon`, `schedule`, `radar`, `briefing`), documentação `docs/15`–`16` e ADRs `010`–`012`.
+
+---
+
+### ETAPA 5+ — Endurecimento Multi-Plataforma, Embeddings Locais e Validação em Projetos Reais
 - **Escopo técnico planejado (ainda não implementado):**
   - Validação assistida em projetos externos reais quando disponibilizados explicitamente (ex.: THE CUBE).
   - Backends nativos de OS Credential Vault para macOS Keychain e Linux Secret Service (atualmente *fail-closed* `unavailable` fora do Windows).
+  - Implementação concreta do `ISemanticSearchAdapter` com embeddings locais (ex.: Ollama local) complementar ao SQLite FTS5.
+  - Processamento audiovisual local opcional (ex.: transcrição local via Whisper) para vídeos sem legendas oficiais, sempre sob opt-in explícito e limites do `ResourceManager`.
   - `CommandAnalyzer` aprofundado para análise estrutural avançada de pipelines PowerShell e operações em lote + estratégia opcional assistida por LLM local.
-  - Coordenação de leases multi-processo para cenários com múltiplos processos simultâneos.
+  - Registro opcional de serviço de inicialização do SO (Windows Task Scheduler / systemd) sob confirmação explícita do operador.
 - **Critério de conclusão:** validação integral com novos testes unitários, integração e segurança.
 
 ---
