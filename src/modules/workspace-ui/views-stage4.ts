@@ -320,8 +320,8 @@ export async function renderKnowledgeView(container, ctx) {
     bodyHtml =
       '<div class="stack">' +
         '<div class="row" style="justify-content:space-between;">' +
-          '<form id="knowledge-search-form" class="row" style="flex:1;max-width:520px;">' +
-            '<input id="knowledge-search-input" type="text" value="' + esc(q) + '" placeholder="Search Knowledge Library via SQLite FTS5 (concepts, technologies, summaries)..." />' +
+          '<form id="knowledge-search-form" class="row" style="flex:1;max-width:560px;flex-wrap:nowrap;">' +
+            '<input id="knowledge-search-input" type="text" value="' + esc(q) + '" placeholder="Search Knowledge Library via SQLite FTS5 (concepts, technologies, summaries)..." style="flex:1;" />' +
             '<button type="submit" class="btn btn-primary">Search FTS5</button>' +
           "</form>" +
           '<span class="subtle mono">' + items.length + " item(s) · " + relations.length + " concept link(s)</span>" +

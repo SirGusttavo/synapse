@@ -365,10 +365,13 @@ export class LearningIntelligenceEngine {
       });
     }
 
+    const totalLinked = new Set(plan.modules.flatMap((m) => m.knowledgeItemIds)).size;
+    const goal = this.getGoalOrThrow(goalId);
     const updatedPlan = planUpdated
       ? this.options.learningRepository.savePlan({
           ...plan,
           version: plan.version + 1,
+          summary: `Trilha estruturada de ${goal.currentLevel} para ${goal.targetLevel} (${plan.modules.length} módulos, ${totalLinked} material(is) real(is) vinculado(s) da Knowledge Library).`,
           updatedAt: new Date().toISOString(),
         })
       : plan;
