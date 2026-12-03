@@ -11,11 +11,27 @@ export {
 } from "./context-manager.js";
 export { AgentGateway, type AgentGatewayOptions } from "./gateway.js";
 export {
+  ProviderManager,
+  type ProviderManagerOptions,
+  type SaveProviderConfigInput,
+  SaveProviderConfigSchema,
+} from "./provider-manager.js";
+export {
   type GeminiInteractionsClient,
   GeminiProvider,
   type GeminiProviderOptions,
   type GeminiRawInteractionResponse,
 } from "./providers/gemini.provider.js";
+export { isLoopbackUrl, validateProviderBaseUrl } from "./providers/local-http.js";
+export {
+  DEFAULT_OLLAMA_BASE_URL,
+  OllamaProvider,
+  type OllamaProviderOptions,
+} from "./providers/ollama.provider.js";
+export {
+  OpenAICompatibleProvider,
+  type OpenAICompatibleProviderOptions,
+} from "./providers/openai-compatible.provider.js";
 export { ToolSchemaConverter, toApiFunctionName } from "./schema-converter.js";
 export {
   canonicalizeValue,

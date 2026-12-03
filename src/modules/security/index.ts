@@ -2,6 +2,15 @@ export {
   analyzeShellCommand,
   type CommandAnalysisResult,
 } from "./command-analyzer.js";
+export {
+  CredentialVault,
+  type CredentialVaultOptions,
+  createDefaultOsCredentialBackend,
+  type ICredentialVaultBackend,
+  type SaveCredentialInput,
+  UnavailableCredentialBackend,
+  WindowsCredentialManagerBackend,
+} from "./credential-vault.js";
 export { isBlockedEnvKey, sanitizeEnvironment } from "./env-sanitizer.js";
 export {
   findMatchingDeniedPathRule,
