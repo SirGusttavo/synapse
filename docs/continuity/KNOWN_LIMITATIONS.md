@@ -1,0 +1,21 @@
+# SYNAPSE — Known Limitations & External Constraints
+
+> Transparent inventory of verified host, protocol, and integration boundaries. Never hide or misrepresent these as live capabilities.
+
+## 1. Host Optional Binaries (Not Installed on Current Windows 11 Machine)
+
+| Binary / Tool | Impact | Fallback / Mitigation |
+| --- | --- | --- |
+| **Ollama** | Local Ollama model execution unavailable until user installs Ollama | `ProviderRouter` probes health safely and reports unavailable status without crashing |
+| **FFmpeg / FFprobe** | Local audio/video transcoding unavailable | `AudiovisualPipeline` surfaces structured diagnostic guidance |
+| **Whisper / faster-whisper** | Local speech-to-text unavailable | `WhisperAdapter` degrades cleanly with actionable install instructions |
+
+## 2. Ecosystem Integration Boundaries
+
+- **ChatGPT Real-Time Access:** ChatGPT cannot connect directly to a local STDIO MCP server. Transport uses portable SHA-256-verified **Handoff Packages** (`synapse handoff export|import|verify`) and versioned continuity docs. Remote HTTP MCP for ChatGPT is intentionally deferred until a full OAuth/RBAC/TLS security model is designed and approved.
+- **Obsidian Real User Vault:** No personal vault path has been configured by the user. `ObsidianBridge` is validated end-to-end against an isolated temporary test vault; real vault synchronization requires an explicit user-supplied vault path.
+- **Antigravity Live Host Registration:** The MCP STDIO server is verified end-to-end using a real child-process STDIO JSON-RPC 2.0 client. Global Antigravity IDE MCP client config is documented as a prepared template and is NOT overwritten without explicit user consent and backup.
+- **LocalApiServer Exposure:** Remains strictly bound to `127.0.0.1` (loopback). The 66+ routes MUST NOT be exposed externally via tunnels.
+- **Windows 11 Non-Admin Startup:** `schtasks /SC ONLOGON` fails with Access Denied without admin elevation; `WindowsStartupManager` automatically falls back to `HKCU\Run` when explicitly requested by the user (never auto-registered during tests or setup).
+- **WindowsDesktopAdapter:** Interactive desktop UI automation remains limited compared to browser CDP/Playwright automation; high-risk desktop actions require explicit human approval.
+- **Opt-In Live Cloud Test:** 1 Vitest test (`tests/integration/gemini-live.test.ts` or opt-in paid provider test) stays skipped by default because `allowPaidProviders` defaults to `false` and no live API spend is triggered automatically.

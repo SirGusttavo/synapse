@@ -1,0 +1,33 @@
+# SYNAPSE Continuity Documentation
+
+This directory provides self-contained operational continuity so any agent or engineer can resume work on SYNAPSE without relying on previous chat transcripts.
+
+## Source-of-Truth Order
+
+1. **Code & Tests** (`src/`, `tests/`)
+2. **Approved ADRs** (`docs/adr/ADR-*.md`)
+3. **Technical Documentation** (`docs/*.md`, `ARCHITECTURE_MAP.md`, `SECURITY_INVARIANTS.md`)
+4. **`PROJECT_STATE.md`** (current verified snapshot)
+5. **`SESSION_HANDOFF.md`** (latest session transition notes)
+
+## Document Index
+
+| Document | Purpose |
+| --- | --- |
+| [PROJECT_STATE.md](PROJECT_STATE.md) | Verified snapshot of modules, migrations, tools, routes, tests, and environment |
+| [ARCHITECTURE_MAP.md](ARCHITECTURE_MAP.md) | Layering, module dependency graph, storage topology, and runtime wiring |
+| [DEVELOPMENT_PROTOCOL.md](DEVELOPMENT_PROTOCOL.md) | Session start/end routines, coding standards, PR/commit workflow, and WorkOrder lifecycle |
+| [INTEGRATION_ROADMAP.md](INTEGRATION_ROADMAP.md) | Ecosystem integration status (ChatGPT, Antigravity, MCP, GitHub, Obsidian, PowerShell) |
+| [SECURITY_INVARIANTS.md](SECURITY_INVARIANTS.md) | Non-negotiable security controls, threat model, and human-only approval rules |
+| [SESSION_HANDOFF.md](SESSION_HANDOFF.md) | Latest session outcomes, commits, pending items, and next recommended action |
+| [DECISION_LOG.md](DECISION_LOG.md) | Index of ADRs (`ADR-001` through latest) and key technical decisions |
+| [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) | Real environment limitations, missing host binaries, and non-live integrations |
+| [TESTING_GUIDE.md](TESTING_GUIDE.md) | How to run unit, integration, security, E2E, and architecture checks |
+| [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) | Pre-push, PR, and release verification checklist |
+
+## Quick Start for Incoming Agents
+
+1. Read root [AGENTS.md](../../AGENTS.md).
+2. Read [PROJECT_STATE.md](PROJECT_STATE.md) and [SESSION_HANDOFF.md](SESSION_HANDOFF.md).
+3. Verify `git status --short --branch` and `git log -n 5 --oneline`.
+4. Consult [SECURITY_INVARIANTS.md](SECURITY_INVARIANTS.md) before changing governance, API, MCP, or execution code.
