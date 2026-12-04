@@ -1,0 +1,55 @@
+name: SYNAPSE CI
+
+on:
+  push:
+    branches:
+      - "handoff/**"
+      - "feat/**"
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synapse-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Lint, Architecture Audit, Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (>=22.13 for node:sqlite)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies cleanly
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint (Biome)
+        run: npm run lint
+
+      - name: Architecture & dependency cycle audit
+        run: node scripts/audit-deps.mjs
+
+      - name: Run automated test suite
+        run: npm test
+        env:
+          CI: "true"
+
+      - name: Production build
+        run: npm run build

@@ -109,4 +109,162 @@ export function registerStage6Commands(program: Command, ctx: Stage6CommandConte
         runtime.close();
       }
     });
+
+  const handoff = program
+    .command("handoff")
+    .description("Export, verify, and import portable ChatGPT Handoff Packages");
+
+  handoff
+    .command("export")
+    .description("Export a redacted, SHA-256-verified Handoff Package")
+    .requiredOption("-o, --out <dir>", "Destination package directory")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("--project <projectId>", "Project ID")
+    .option("--workorder <orderId>", "Associated WorkOrder ID")
+    .option("--actor <actorId>", "Actor principal ID", "antigravity-implementer")
+    .action(
+      (opts: {
+        out: string;
+        workspace?: string;
+        project?: string;
+        workorder?: string;
+        actor: string;
+      }) => {
+        const runtime = SynapseRuntime.create({
+          workspaceDir: opts.workspace,
+          overrides: { logging: { level: "silent", pretty: false } },
+        });
+        try {
+          const result = runtime.handoffPackage.exportPackage({
+            outputDir: opts.out,
+            actorId: opts.actor,
+            projectId: opts.project ?? null,
+            workOrderId: opts.workorder ?? null,
+          });
+          ctx.stdout(`${JSON.stringify(result, null, 2)}\n`);
+          ctx.setExitCode(0);
+        } finally {
+          runtime.close();
+        }
+      },
+    );
+
+  handoff
+    .command("verify <packageDir>")
+    .description("Verify schema, SHA-256 hashes, unexpected files, and prompt injection")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .action((packageDir: string, opts: { workspace?: string }) => {
+      const runtime = SynapseRuntime.create({
+        workspaceDir: opts.workspace,
+        overrides: { logging: { level: "silent", pretty: false } },
+      });
+      try {
+        const result = runtime.handoffPackage.verifyPackage(packageDir);
+        ctx.stdout(`${JSON.stringify(result, null, 2)}\n`);
+        ctx.setExitCode(result.valid ? 0 : 1);
+      } finally {
+        runtime.close();
+      }
+    });
+
+  handoff
+    .command("import <packageDir>")
+    .description("Verify and import an untrusted Handoff Package into SYNAPSE")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("--origin <label>", "Source origin label", "external-handoff")
+    .option("--actor <actorId>", "Actor principal ID", "antigravity-implementer")
+    .option("--register-workorder", "Register WorkOrder from package into ledger", false)
+    .action(
+      (
+        packageDir: string,
+        opts: {
+          workspace?: string;
+          origin: string;
+          actor: string;
+          registerWorkorder?: boolean;
+        },
+      ) => {
+        const runtime = SynapseRuntime.create({
+          workspaceDir: opts.workspace,
+          overrides: { logging: { level: "silent", pretty: false } },
+        });
+        try {
+          const result = runtime.handoffPackage.importPackage({
+            packageDir,
+            actorId: opts.actor,
+            sourceOrigin: opts.origin,
+            registerWorkOrder: opts.registerWorkorder === true,
+          });
+          ctx.stdout(`${JSON.stringify(result, null, 2)}\n`);
+          ctx.setExitCode(0);
+        } finally {
+          runtime.close();
+        }
+      },
+    );
+
+  const obsidian = program
+    .command("obsidian")
+    .description("Configurable Obsidian Vault Bridge (export & opt-in #synapse-input import)");
+
+  obsidian
+    .command("export")
+    .description("Export SYNAPSE state, ADRs, WorkOrders, and Knowledge into an Obsidian vault")
+    .requiredOption("--vault <path>", "Explicit Obsidian vault directory path")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("--folder <name>", "Target folder inside vault", "SYNAPSE")
+    .option("--actor <actorId>", "Actor principal ID", "antigravity-implementer")
+    .action((opts: { vault: string; workspace?: string; folder: string; actor: string }) => {
+      const runtime = SynapseRuntime.create({
+        workspaceDir: opts.workspace,
+        overrides: { logging: { level: "silent", pretty: false } },
+      });
+      try {
+        const result = runtime.obsidianBridge.exportToVault({
+          config: { vaultPath: opts.vault, targetFolder: opts.folder },
+          actorId: opts.actor,
+        });
+        ctx.stdout(`${JSON.stringify(result, null, 2)}\n`);
+        ctx.setExitCode(0);
+      } finally {
+        runtime.close();
+      }
+    });
+
+  obsidian
+    .command("import")
+    .description("Opt-in reverse import of #synapse-input notes from an Obsidian vault")
+    .requiredOption("--vault <path>", "Explicit Obsidian vault directory path")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("--tag <tag>", "Required opt-in tag", "#synapse-input")
+    .option("--actor <actorId>", "Actor principal ID", "human-owner")
+    .option("--confirm-opt-in", "Explicitly enable reverse import", false)
+    .action(
+      (opts: {
+        vault: string;
+        workspace?: string;
+        tag: string;
+        actor: string;
+        confirmOptIn?: boolean;
+      }) => {
+        const runtime = SynapseRuntime.create({
+          workspaceDir: opts.workspace,
+          overrides: { logging: { level: "silent", pretty: false } },
+        });
+        try {
+          const result = runtime.obsidianBridge.importTaggedNotes({
+            config: {
+              vaultPath: opts.vault,
+              importTag: opts.tag,
+              allowReverseImport: opts.confirmOptIn === true,
+            },
+            actorId: opts.actor,
+          });
+          ctx.stdout(`${JSON.stringify(result, null, 2)}\n`);
+          ctx.setExitCode(0);
+        } finally {
+          runtime.close();
+        }
+      },
+    );
 }

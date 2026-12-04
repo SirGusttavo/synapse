@@ -19,5 +19,6 @@
 | ADR-013 | Provider Router & Local LLM Guardrails | [ADR-013-provider-router-and-local-llm-guardrails.md](../adr/ADR-013-provider-router-and-local-llm-guardrails.md) | Stage 5 |
 | ADR-014 | SQLite Hybrid Search & Local Whisper | [ADR-014-sqlite-hybrid-search-and-local-whisper.md](../adr/ADR-014-sqlite-hybrid-search-and-local-whisper.md) | Stage 5 |
 | ADR-015 | Governed Computer Use & Windows Startup | [ADR-015-governed-computer-use-and-windows-startup.md](../adr/ADR-015-governed-computer-use-and-windows-startup.md) | Stage 5 |
-
-*(Stage 6 ADRs `ADR-016`, `ADR-017`, and `ADR-018` will be indexed here upon completion of Phases 2–6.)*
+| ADR-016 | Server-Verified Agent Identity & Human-Only Approval | [ADR-016-agent-identity-and-human-only-approval.md](../adr/ADR-016-agent-identity-and-human-only-approval.md) | Stage 6 |
+| ADR-017 | Governed Local MCP STDIO Server & Handoff Ledger | [ADR-017-local-mcp-stdio-and-handoff-ledger.md](../adr/ADR-017-local-mcp-stdio-and-handoff-ledger.md) | Stage 6 |
+| ADR-018 | Portable Handoff Package & Isolated Obsidian Bridge | [ADR-018-portable-handoff-package-and-obsidian-bridge.md](../adr/ADR-018-portable-handoff-package-and-obsidian-bridge.md) | Stage 6 |
