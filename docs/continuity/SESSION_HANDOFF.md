@@ -2,38 +2,35 @@
 
 > **Authority Level 5 (Informational Transition Log):** Always verify against `git status`, code, and tests before acting.
 
-## Completed Session Summary (2026-12-04 — Stage 6)
+## Completed Session Summary (2026-12-04 — Stage 6.2)
 
-- **Branch:** `handoff/synapse-continuity-20261204` (local `main` preserved untouched at `13ca922`)
-- **Verified Pre-Stage 6 Backup:** `C:\Users\user\Downloads\synapse-backups\pre-stage6-20261204\synapse-pre-stage6.bundle` (`git bundle verify` PASS)
-- **Stage 6 Commits Created on `handoff/synapse-continuity-20261204`:**
-  - `483a8d9` — `docs(continuity): add AGENTS.md, docs/continuity suite, and dependency auditor`
-  - `ba654c1` — `feat(governance): add ActorPrincipal registry, Human-Only approval hardening, and Multi-Agent Handoff Ledger (Migration 016)`
-  - `1ae474f` — `feat(mcp): add governed local MCP STDIO server, 17 tools, shared PromptInjectionGuard, and STDIO tests`
-  - `ccdbadb` — `feat(bridges): add ChatGPT portable Handoff Package and Obsidian Bridge with isolated vault tests`
-  - `a76d1b6` — `feat(ops-ci-e2e): add PowerShell operational scripts, GitHub Actions CI, Stage 6 E2E suite, and ADRs 016-018`
-  - Final continuity snapshot commit (this file + `PROJECT_STATE.md`)
+- **Branch:** `handoff/synapse-continuity-20261204` (local `main` untouched at `13ca922`; `origin/main` untouched at `5619d44`)
+- **Verified Pre-Stage 6.2 Backup:** `C:\Users\user\Downloads\synapse-backups\pre-stage6.2-20261204\` (`git bundle verify` PASS)
+- **Stage 6.2 Hardening Commits Added (Fast-Forward on `handoff/synapse-continuity-20261204`):**
+  - `c94ba5e` — `fix(ci-crossplatform): harden WorkspaceGuard, PowerShellAdapter, POSIX tree kill, and multi-OS CI matrix`
+  - `d417eb2` — `feat(crypto): add native Ed25519 signing, CredentialVault key management, trust store, and 12 adversarial tests`
+  - `68bcd5a` — `fix(security-ledger): harden MCP non-HUMAN identity, fail-closed HUMAN bootstrap, Ledger CAS/dedup, and 17-tool audit`
+  - Final Stage 6.2 continuity & ADR documentation commit
 
-## Verified Test & Audit Results
+## Verified Local Results (Pre-Push)
 
-- `npm run typecheck`: PASS (`7.31s`)
-- `npm run lint`: PASS (`1.17s`, 264 files, 0 errors/warnings)
-- `node scripts/audit-deps.mjs`: PASS (`0.17s`, 207 files, 0 file cycles, 0 module cycles, 0 kernel outgoing)
-- `npm run build`: PASS (`11.16s`)
-- `npm test`: PASS (`98.13s`, 52/52 files, 165 passed, 1 opt-in live-Gemini skipped in `tests/integration/agent-loop.test.ts`)
-- Secret scan across all unpublished commits (`origin/main..HEAD`): 0 real secrets, 0 tracked sensitive files.
-- Internal links check: 14 continuity docs checked, 0 broken links.
+- `npm run typecheck`: PASS (`8.53s`)
+- `npm run lint`: PASS (`1.55s`, 268 files, 0 errors/warnings)
+- `node scripts/audit-deps.mjs`: PASS (`0.33s`, 208 files, 0 file cycles, 0 module cycles, 0 kernel outgoing)
+- `npm run build`: PASS (`16.16s`)
+- `npm test`: PASS (`110.67s`, **55/55 test files**, **175 passed | 1 opt-in live-Gemini skipped**)
+- Secret scan (`origin/main..HEAD`): 0 non-test findings, 0 tracked sensitive files.
+- Internal links: 15 continuity docs checked, 0 broken links.
 
 ## Remaining External / Human-Gated Items
 
-1. **GitHub Pull Request & Human Merge:** Review `handoff/synapse-continuity-20261204` against `main` on GitHub and merge manually after review (never auto-merge or push directly to `main`).
-2. **Antigravity Live MCP Client Config (`PREPARED`):** Follow [MCP_ANTIGRAVITY_CONFIG.md](MCP_ANTIGRAVITY_CONFIG.md) (after backing up global config) to register `synapse-local` inside the Antigravity IDE host.
-3. **Real Obsidian Vault Path (`PREPARED`):** Provide your personal Obsidian vault path explicitly and run `npm run dev -- obsidian export --vault "<your-vault-path>"`.
-4. **ChatGPT Live Remote Integration (`NOT IMPLEMENTED` by design):** Use portable Handoff Packages (`npm run dev -- handoff export --out <dir>`) to share context with ChatGPT until a dedicated OAuth/RBAC/TLS remote design is approved.
-5. **Optional Local Binaries (`Ollama`, `FFmpeg`, `Whisper`):** Not installed on host; install manually only if local LLM inference or audiovisual transcription is desired.
+1. **GitHub Pull Request & Human Merge:** Open and review PR `handoff/synapse-continuity-20261204` → `main` manually after confirming all CI matrix jobs pass.
+2. **Antigravity Live MCP Client Config (`PREPARED`):** Follow [MCP_ANTIGRAVITY_CONFIG.md](MCP_ANTIGRAVITY_CONFIG.md) after backing up global IDE config.
+3. **Real Obsidian Vault Path (`PREPARED`):** Provide your personal vault path explicitly when ready.
+4. **ChatGPT Live Remote Access (`NOT IMPLEMENTED` by design):** Use signed Ed25519 `v2.0.0` Handoff Packages (`synapse handoff keygen` + `export --sign-key`).
+5. **Optional Local Binaries:** `Ollama`, `FFmpeg`, `Whisper` remain uninstalled on host with safe fallback diagnostics.
 
 ## Exact Next Recommended Step
 
-1. Inspect the published `handoff/synapse-continuity-20261204` branch and GitHub Actions CI run on GitHub.
-2. Open a Pull Request from `handoff/synapse-continuity-20261204` into `main` for human review.
-3. Optionally register `synapse-local` in Antigravity's MCP config using `docs/continuity/MCP_ANTIGRAVITY_CONFIG.md` and run a live `synapse.status` discovery check.
+1. Confirm all GitHub Actions jobs (`static-quality`, `ubuntu-latest`, `windows-latest`) are green on `handoff/synapse-continuity-20261204`.
+2. Open a Pull Request into `main` for human review and manual merge.

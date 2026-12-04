@@ -17,9 +17,10 @@ Prior to Stage 6, `ApprovalCenter` blocked self-approval (`requestedBy === decid
    - Unique `nonce`, `expiresAt`, and atomic single-use `consumedAt`
 3. Enforce Human-Only Approval: `HIGH`/`CRITICAL` operations (git push, merge, policy edits, service exposure, credential access, destructive commands, permission/approval edits) require a server-verified active `HUMAN` principal with `approve:high_risk` scope.
 4. Reject identity spoofing (`claimedActorKind` mismatch), expired approvals/tokens, post-approval payload tampering, replay attempts, and non-HUMAN scope/capability elevation.
+5. **Stage 6.2 Hardening:** Refuse `HUMAN` principal binding on automated MCP STDIO sessions (`SynapseMcpServer` and `synapse mcp serve`), reject client-injected `actorId`/`actorKind`/`scopes`/`capabilities` parameters on MCP calls, enforce immediate revocation/expiry on every MCP message, and require an explicit server-verified `HUMAN` registrar before adding any additional `HUMAN` principal after bootstrap.
 
 ## Consequences
 
-- Agents can collaborate safely without risk of agent-to-agent privilege collusion.
+- Agents can collaborate safely without risk of agent-to-agent privilege collusion or compromised MCP client escalation to `HUMAN`.
 - Existing Stage 3 `MEDIUM` approval flows remain backward-compatible.
-- All adversarial scenarios are locked in `tests/security/stage6-governance-security.test.ts`.
+- All adversarial scenarios are locked in `tests/security/stage6-governance-security.test.ts` and `tests/security/stage6-2-identity-ledger-audit.test.ts`.

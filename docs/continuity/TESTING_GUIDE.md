@@ -10,7 +10,7 @@ npm run build
 node scripts/audit-deps.mjs
 ```
 
-> **Timeout Guidance:** The full `vitest run` suite runs 46+ test files (including SQLite migrations, HTTP/SSE server, MCP STDIO child processes, and E2E flows) and takes ~110–150 seconds on Windows. Always configure timeouts `>= 180s` locally and `>= 15 minutes` in GitHub Actions CI.
+> **Timeout & Multi-OS CI Guidance:** The full `vitest run` suite runs 55+ test files (including SQLite migrations, HTTP/SSE server, MCP STDIO child processes, Ed25519 crypto, Ledger CAS concurrency, and E2E flows) and takes ~100–150 seconds locally on Windows. GitHub Actions CI (`.github/workflows/ci.yml`) runs a `static-quality` job followed by a cross-platform `verify-matrix` across `ubuntu-latest` and `windows-latest` (`fail-fast: false`, `timeout-minutes: 20`) so Windows PowerShell/NTFS/Credential Manager behavior and Linux POSIX behavior are both validated continuously.
 
 ## 2. Test Layers
 

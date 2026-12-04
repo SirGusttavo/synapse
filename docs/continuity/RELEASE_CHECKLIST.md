@@ -13,11 +13,12 @@ Complete every item before pushing a handoff/release branch or opening a Pull Re
    - [ ] `npm test` passes completely (with timeout >= 180s; any skipped tests justified).
    - [ ] `npm run build` passes (exit 0).
    - [ ] `node scripts/audit-deps.mjs` reports 0 file cycles, 0 module cycles, 0 kernel outgoing imports.
+   - [ ] GitHub Actions CI passes across all matrix jobs (`static-quality`, `ubuntu-latest`, `windows-latest`).
 3. **Security & Privacy:**
    - [ ] Secret scan across all unpublished commits (`origin/main..HEAD`) reports 0 real credentials, tokens, PEM keys, or tracked `.env`/`.db` files.
    - [ ] `allowPaidProviders` defaults to `false`.
    - [ ] `LocalApiServer` binds strictly to `127.0.0.1`.
-   - [ ] Human-Only Approval adversarial tests pass.
+   - [ ] Human-Only Approval, MCP non-HUMAN binding, Ledger CAS, and Ed25519 signing adversarial tests pass.
 4. **Documentation & Continuity:**
    - [ ] `AGENTS.md` and `docs/continuity/PROJECT_STATE.md` match current code/metrics.
    - [ ] `docs/continuity/SESSION_HANDOFF.md` updated with latest commits, test counts, and next steps.

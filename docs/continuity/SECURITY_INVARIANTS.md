@@ -34,19 +34,28 @@ Mandatory `HIGH`/`CRITICAL` categories:
 ## 3. MCP Server Governance
 
 - Transport: local **STDIO** only (no unauthenticated network listener).
+- **Non-HUMAN STDIO Binding:** `SynapseMcpServer` and `synapse mcp serve` refuse binding any `HUMAN` principal over automated STDIO; `HUMAN` approvals and administration occur exclusively outside MCP.
+- **Zero Client Identity Override:** MCP clients cannot supply `actorId`, `actorKind`, `scopes`, or `capabilities` in `tools/call` parameters; server-side `ActorRegistry` is re-verified on every request (enforcing immediate revocation and session expiration).
+- **Fail-Closed HUMAN Bootstrap:** Once any `HUMAN` principal exists in `agent_principals`, registering a new `HUMAN` principal requires an explicit server-verified `HUMAN` registrar.
 - All inputs validated via strict `zod` schemas with explicit size/length limits.
-- Read tools enforce `WorkspaceGuard` (anti-path-traversal, symlink/root boundary checks) and output size limits.
+- Read tools enforce `WorkspaceGuard` (cross-platform POSIX + Windows traversal defense, symlink skip, sensitive-file blocking) and output size limits.
 - `synapse.verify.run` executes only an explicit allowlist (`typecheck`, `lint`, `test`, `build`) via `NodeProcessRunner` with `shell: false` (zero arbitrary shell injection).
 - **Explicitly Prohibited MCP Tools (not exposed):** arbitrary shell execution, unrestricted file write/delete, `git push`, `git merge`, policy mutation, credential reading.
 - Rate limiting / duplicate-call flood guard and `AbortSignal` cancellation enforced per server session.
 
-## 4. Untrusted Data & Prompt Injection Defense
+## 4. Untrusted Data, Cryptographic Trust & Prompt Injection Defense
 
-- All external inputs (Web pages, GitHub text, Handoff Packages, `#synapse-input` Obsidian notes, external tool output) are tagged `untrusted: true`.
+- **Authenticity vs. Integrity (Handoff Packages):**
+  - SHA-256 alone verifies content consistency, NOT authorship.
+  - Schema `v2.0.0` Handoff Packages are cryptographically signed with native **Ed25519** (`node:crypto`) over canonicalized JSON.
+  - Private signing keys are stored exclusively inside OS `CredentialVault` (Windows Credential Manager) — never exported in plaintext, never logged, never committed, and never embedded in packages.
+  - Verification rejects hash-recalculated tampering without the private key, unknown keys, revoked keys, public-key substitution attacks, schema version tampering, extra fields, and package replay (`packageId` ledger).
+  - Legacy `v1.0.0` unsigned packages are never trusted as authentic (`UNVERIFIED_LEGACY`) and are rejected when `requireSignature: true`.
+- All external inputs (Web pages, GitHub text, signed or unsigned Handoff Packages, `#synapse-input` Obsidian notes, external tool output) are tagged `untrusted: true`.
 - Imported content MUST pass:
   1. Schema & version validation
-  2. Unexpected-file / path-traversal rejection
-  3. SHA-256 manifest integrity verification (for Handoff Packages)
+  2. Unexpected-file / path-traversal / symlink rejection
+  3. SHA-256 manifest integrity verification + Ed25519 signature verification (for v2.0.0 Handoff Packages)
   4. `Redactor` secret scrubbing
   5. `PromptInjectionGuard` scanning (high-risk injection directives are flagged/blocked from triggering execution)
   6. Append-only audit recording

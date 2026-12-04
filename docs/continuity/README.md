@@ -24,6 +24,9 @@ This directory provides self-contained operational continuity so any agent or en
 | [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) | Real environment limitations, missing host binaries, and non-live integrations |
 | [TESTING_GUIDE.md](TESTING_GUIDE.md) | How to run unit, integration, security, E2E, and architecture checks |
 | [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) | Pre-push, PR, and release verification checklist |
+| [MCP_TOOLS_AUDIT.md](MCP_TOOLS_AUDIT.md) | Complete security and capability audit of all 17 governed MCP tools |
+| [MCP_ANTIGRAVITY_CONFIG.md](MCP_ANTIGRAVITY_CONFIG.md) | Safe Antigravity local MCP STDIO client configuration template |
+| [CHATGPT_HANDOFF_GUIDE.md](CHATGPT_HANDOFF_GUIDE.md) | Portable Handoff Package format (v2.0.0 Ed25519 signed & v1.0.0 legacy) |
 
 ## Quick Start for Incoming Agents
 
