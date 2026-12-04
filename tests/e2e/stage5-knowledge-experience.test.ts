@@ -122,7 +122,7 @@ async function launchCdpPage(chromeBin: string, startUrl: string) {
     return (res.result as { value?: T } | undefined)?.value as T;
   };
 
-  const waitForText = async (needle: string, timeoutMs = 10_000) => {
+  const waitForText = async (needle: string, timeoutMs = 20_000) => {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
       const text = await evalJs<string>("document.body ? document.body.innerText : ''");

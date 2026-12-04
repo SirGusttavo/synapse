@@ -101,6 +101,7 @@ export class AudioEnvironmentInspector {
   private readonly modelsDir: string;
   private readonly findBin: (candidates: readonly string[]) => string | null;
   private readonly checkPyMod: (pythonPath: string, moduleName: string) => boolean;
+  private cached: { at: number; status: AudioEnvironmentStatus } | null = null;
 
   constructor(options: AudioEnvironmentInspectorOptions) {
     this.modelsDir = options.modelsDir;
@@ -108,7 +109,10 @@ export class AudioEnvironmentInspector {
     this.checkPyMod = options.customPythonModuleChecker ?? checkPythonModule;
   }
 
-  public inspect(): AudioEnvironmentStatus {
+  public inspect(forceRefresh = false): AudioEnvironmentStatus {
+    if (!forceRefresh && this.cached && Date.now() - this.cached.at < 15_000) {
+      return this.cached.status;
+    }
     const ffmpegPath = this.findBin(
       [process.env.SYNAPSE_FFMPEG_PATH, "ffmpeg"].filter((v): v is string => Boolean(v)),
     );
@@ -191,7 +195,7 @@ export class AudioEnvironmentInspector {
       );
     }
 
-    return {
+    const status: AudioEnvironmentStatus = {
       checkedAt: new Date().toISOString(),
       ffmpegInstalled: Boolean(ffmpegPath),
       ffmpegPath,
@@ -202,5 +206,7 @@ export class AudioEnvironmentInspector {
       readyForLocalTranscription: anyEngine,
       limitations,
     };
+    this.cached = { at: Date.now(), status };
+    return status;
   }
 }

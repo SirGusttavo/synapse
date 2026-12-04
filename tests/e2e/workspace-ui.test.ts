@@ -348,13 +348,21 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
     await session.waitForText("Memory Center");
     await clickSelector('[data-action="toggle-add-memory"]');
     await session.waitForText("Add Explicit Memory Entry");
-    await session.evalJs(`(() => {
-      const form = document.getElementById('add-memory-form');
-      form.querySelector('select[name="category"]').value = 'USER_INSTRUCTIONS';
-      form.querySelector('input[name="sourceRef"]').value = 'ui:operator';
-      form.querySelector('input[name="title"]').value = 'Always validate DAG plans before execution';
-      form.querySelector('textarea[name="content"]').value = 'All automated works must pass deterministic DAG checks and policy governance.';
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await waitForCondition(() => true, "memory form ready", 500);
+    await session.evalJs(`(async () => {
+      for (let i = 0; i < 40; i++) {
+        const form = document.getElementById('add-memory-form');
+        if (form) {
+          form.querySelector('select[name="category"]').value = 'USER_INSTRUCTIONS';
+          form.querySelector('input[name="sourceRef"]').value = 'ui:operator';
+          form.querySelector('input[name="title"]').value = 'Always validate DAG plans before execution';
+          form.querySelector('textarea[name="content"]').value = 'All automated works must pass deterministic DAG checks and policy governance.';
+          form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error('add-memory-form not found');
     })()`);
     await session.waitForText("Always validate DAG plans before execution");
     await clickSelector('[data-action="export-memory"][data-fmt="markdown"]');
