@@ -243,7 +243,11 @@ export class ProviderManager {
     return this.repository.delete(id);
   }
 
-  public async testProvider(id: string, signal?: AbortSignal): Promise<ProviderHealthReport> {
+  public async testProvider(
+    id: string,
+    signal?: AbortSignal,
+    opts?: { silent?: boolean },
+  ): Promise<ProviderHealthReport> {
     const cfg = this.getProviderConfig(id);
     if (!cfg) {
       throw new AgentProviderError(`Provider '${id}' not found`, { details: { providerId: id } });
@@ -274,9 +278,11 @@ export class ProviderManager {
 
     if (this.repository.findById(id)) {
       this.repository.updateHealth(id, report);
-      const refreshed = this.repository.findById(id);
-      if (refreshed) {
-        this.eventBus?.emit("provider:updated", refreshed);
+      if (!opts?.silent) {
+        const refreshed = this.repository.findById(id);
+        if (refreshed) {
+          this.eventBus?.emit("provider:updated", refreshed);
+        }
       }
     }
     return report;

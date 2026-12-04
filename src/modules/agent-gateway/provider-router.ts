@@ -432,7 +432,9 @@ export class ProviderRouter {
       }
 
       if (cfg.type === "ollama" || cfg.type === "openai-compatible") {
-        const health = await this.providerManager.testProvider(cfg.id, opts?.signal);
+        const health = await this.providerManager.testProvider(cfg.id, opts?.signal, {
+          silent: true,
+        });
         if (!health.available) {
           candidatesEvaluated.push({
             providerId: cfg.id,
