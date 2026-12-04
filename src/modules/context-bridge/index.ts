@@ -2,6 +2,7 @@ export {
   type BuildContextInput,
   ContextBridge,
   type ContextBridgeOptions,
+  type ContextualKnowledgeSnippet,
   DEFAULT_CONTEXT_MAX_CHARS,
   type IContextBridge,
   MIN_CONTEXT_MAX_CHARS,

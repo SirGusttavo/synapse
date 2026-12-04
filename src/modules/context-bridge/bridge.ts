@@ -29,11 +29,25 @@ export interface IContextBridge {
   buildContext(input: BuildContextInput): ContextBundle;
 }
 
+export interface ContextualKnowledgeSnippet {
+  id: string;
+  title: string;
+  summary: string;
+  sourceUrl: string;
+  accessMode: string;
+  matchReasons: string[];
+}
+
 export interface ContextBridgeOptions {
   projectRegistry: IProjectRegistry;
   workRepository: IWorkRepository;
   memoryStore: IMemoryStore;
   selectionStrategy?: IContextSelectionStrategy;
+  knowledgeRetriever?: (input: {
+    projectId: string;
+    query: string;
+    limit: number;
+  }) => Promise<ContextualKnowledgeSnippet[]>;
 }
 
 function truncateToLimit(text: string, limit: number): { text: string; truncated: boolean } {
@@ -67,12 +81,65 @@ export class ContextBridge implements IContextBridge {
   private readonly workRepository: IWorkRepository;
   private readonly memoryStore: IMemoryStore;
   private readonly selectionStrategy: IContextSelectionStrategy;
+  private readonly knowledgeRetriever?: ContextBridgeOptions["knowledgeRetriever"];
 
   constructor(options: ContextBridgeOptions) {
     this.projectRegistry = options.projectRegistry;
     this.workRepository = options.workRepository;
     this.memoryStore = options.memoryStore;
     this.selectionStrategy = options.selectionStrategy ?? new RelevancePriorityRecencyStrategy();
+    this.knowledgeRetriever = options.knowledgeRetriever;
+  }
+
+  /**
+   * Builds the standard project-scoped ContextBundle and optionally augments it with
+   * semantically retrieved Knowledge Library references (within maxChars budget),
+   * keeping a single ContextBridge authority and full Context Inspector traceability.
+   */
+  public async buildContextWithKnowledge(
+    input: BuildContextInput,
+  ): Promise<ContextBundle & { semanticReferences: ContextualKnowledgeSnippet[] }> {
+    const base = this.buildContext(input);
+    const query = (input.query ?? base.workSummary ?? "").trim();
+    if (!this.knowledgeRetriever || !query) {
+      return { ...base, semanticReferences: [] };
+    }
+
+    const refs = await this.knowledgeRetriever({
+      projectId: input.projectId,
+      query,
+      limit: 5,
+    });
+    if (refs.length === 0) {
+      return { ...base, semanticReferences: [] };
+    }
+
+    const remaining = Math.max(0, base.maxChars - base.systemInstruction.length - 4);
+    if (remaining < 120) {
+      return { ...base, semanticReferences: refs };
+    }
+
+    const lines = refs.map(
+      (r) =>
+        `- [${r.accessMode}] ${redactText(r.title)} (${r.sourceUrl}) — ${redactText(r.summary).slice(0, 180)} [${r.matchReasons.join("; ")}]`,
+    );
+    const block = truncateToLimit(`## Relevant Knowledge Library\n${lines.join("\n")}`, remaining);
+    const mergedInstruction = redactText(`${base.systemInstruction}\n\n${block.text}`);
+    return {
+      ...base,
+      systemInstruction: mergedInstruction,
+      estimatedChars: mergedInstruction.length,
+      includedSections: [
+        ...base.includedSections,
+        {
+          name: "semantic_knowledge",
+          includedChars: block.text.length,
+          truncated: block.truncated,
+          itemCount: refs.length,
+        },
+      ],
+      semanticReferences: refs,
+    };
   }
 
   public buildContext(input: BuildContextInput): ContextBundle {
