@@ -529,4 +529,64 @@ export class KnowledgePipeline {
   public listRelations(itemId?: string): KnowledgeRelationRecord[] {
     return this.options.knowledgeRepository.listRelations(itemId);
   }
+
+  public ingestManualNote(input: {
+    title: string;
+    content: string;
+    summary: string;
+    tags?: string[];
+    sourceRef: string;
+    author?: string | null;
+    metadata?: Record<string, unknown>;
+  }): KnowledgeItemRecord {
+    const nowIso = new Date().toISOString();
+    const cleanTitle = redactText(input.title.trim() || "Untitled Note");
+    const cleanContent = redactText(input.content);
+    const cleanSummary = redactText(input.summary.trim() || cleanTitle);
+    const contentHash = crypto
+      .createHash("sha256")
+      .update(`${cleanTitle}\n${cleanContent}`, "utf8")
+      .digest("hex");
+
+    const candidate: KnowledgeItemRecord = {
+      id: crypto.randomUUID(),
+      sourceId: null,
+      discoveredItemId: null,
+      canonicalUrl: redactText(input.sourceRef),
+      title: cleanTitle,
+      author: input.author ? redactText(input.author) : null,
+      sourceType: "USER_DOCUMENT",
+      contentAccessMode: "DOCUMENT_TEXT",
+      publishedAt: nowIso,
+      analyzedAt: nowIso,
+      contentHash,
+      version: 1,
+      rawTextExcerpt: cleanContent.slice(0, 4_000),
+      extraction: {
+        summary: cleanSummary,
+        mainSubject: cleanTitle,
+        concepts: (input.tags ?? []).slice(0, 20),
+        technologies: [],
+        examples: [],
+        prerequisites: [],
+        practicalApplications: [],
+        keyPoints: [cleanSummary],
+        limitations: ["Untrusted user document; not independently verified."],
+        references: [],
+        sourceFacts: [],
+        modelInterpretations: ["Ingested as untrusted user document; requires verification."],
+      },
+      topicIds: [],
+      relevanceScore: 0.7,
+      metadata: { untrusted: true, ...(input.metadata ?? {}) },
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const upserted = this.options.knowledgeRepository.upsertItem(candidate, crypto.randomUUID());
+    if (upserted.action !== "unchanged") {
+      this.options.eventBus?.emit("knowledge:updated", upserted.item);
+    }
+    return upserted.item;
+  }
 }
