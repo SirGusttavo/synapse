@@ -14,6 +14,7 @@ import type {
   SourceType,
 } from "../../kernel/stage4-types.js";
 import type { SqliteKnowledgeRepository, SqliteResearchRepository } from "../../storage/index.js";
+import type { ProviderRouter } from "../agent-gateway/index.js";
 import type { ResourceManager } from "../autonomy/index.js";
 import { redactText } from "../security/index.js";
 
@@ -326,7 +327,18 @@ export interface KnowledgePipelineOptions {
   resourceManager?: ResourceManager;
   eventBus?: SynapseEventBus;
   semanticAdapter?: ISemanticSearchAdapter;
+  providerRouter?: ProviderRouter;
 }
+
+const LlmKnowledgeEnrichmentSchema = z
+  .object({
+    summary: z.string().min(10).max(2_500),
+    keyPoints: z.array(z.string().min(3).max(350)).min(1).max(12),
+    concepts: z.array(z.string().min(2).max(100)).max(20).default([]),
+    practicalApplications: z.array(z.string().min(3).max(280)).max(10).default([]),
+    modelInterpretations: z.array(z.string().min(3).max(400)).max(12).default([]),
+  })
+  .strict();
 
 /**
  * Structured Ingestion Pipeline:
@@ -343,7 +355,7 @@ export class KnowledgePipeline {
     const sourceType: SourceType = source?.type ?? "URL";
     const nowIso = new Date().toISOString();
 
-    const extraction = extractStructuredKnowledge({
+    let extraction = extractStructuredKnowledge({
       title: discovered.title,
       canonicalUrl: discovered.canonicalUrl,
       sourceType,
@@ -351,6 +363,49 @@ export class KnowledgePipeline {
       text: discovered.rawExcerpt,
       metadata: discovered.metadata,
     });
+
+    // Optional local-LLM synthesis (never overwrites sourceFacts, never used on INACCESSIBLE items)
+    if (
+      this.options.providerRouter &&
+      discovered.contentAccessMode !== "INACCESSIBLE" &&
+      discovered.rawExcerpt.trim().length >= 80
+    ) {
+      const decision = await this.options.providerRouter.route("STRUCTURED_EXTRACTION");
+      if (decision.strategy === "LOCAL_LLM") {
+        try {
+          const { data, result } = await this.options.providerRouter.invokeStructuredJson(
+            {
+              profile: "STRUCTURED_EXTRACTION",
+              systemInstruction:
+                "Extract structured knowledge as strict JSON. Never invent facts absent from the excerpt.",
+              prompt: `Title: ${discovered.title}\nAccessMode: ${discovered.contentAccessMode}\nExcerpt:\n${discovered.rawExcerpt.slice(0, 3_500)}\nReturn JSON: {summary, keyPoints, concepts, practicalApplications, modelInterpretations}`,
+              maxContextChars: 6_000,
+            },
+            LlmKnowledgeEnrichmentSchema,
+          );
+          const merged: KnowledgeExtraction = {
+            ...extraction,
+            summary: redactText(data.summary),
+            keyPoints: data.keyPoints.map((k) => redactText(k)),
+            concepts: [...new Set([...extraction.concepts, ...data.concepts])].slice(0, 20),
+            practicalApplications:
+              data.practicalApplications.length > 0
+                ? data.practicalApplications.map((a) => redactText(a))
+                : extraction.practicalApplications,
+            modelInterpretations: [
+              ...data.modelInterpretations.map((m) => redactText(m)),
+              `Enriched locally by ${result.decision.providerId}/${result.decision.model}.`,
+            ],
+          };
+          const validated = KnowledgeExtractionSchema.safeParse(merged);
+          if (validated.success) {
+            extraction = validated.data;
+          }
+        } catch {
+          // Keep deterministic extraction intact on local model error/timeout
+        }
+      }
+    }
 
     const candidate: KnowledgeItemRecord = {
       id: crypto.randomUUID(),

@@ -4,6 +4,10 @@ export {
   type PlanGenerationInput,
 } from "./deterministic-strategy.js";
 export {
+  LlmAssistedPlanStrategy,
+  type LlmAssistedPlanStrategyOptions,
+} from "./llm-strategy.js";
+export {
   type CreatePlanOptions,
   type IPlanner,
   Planner,

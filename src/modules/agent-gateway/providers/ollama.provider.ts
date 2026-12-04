@@ -378,4 +378,163 @@ export class OllamaProvider implements IAgentProvider {
       },
     };
   }
+
+  /**
+   * Streams chat tokens from Ollama `/api/chat` (`stream: true` NDJSON),
+   * emitting chunks via `onDelta` and honouring AbortSignal + timeout cleanly.
+   */
+  public async streamChat(params: {
+    model: string;
+    systemInstruction: string;
+    prompt: string;
+    formatJson?: boolean;
+    signal?: AbortSignal;
+    onDelta?: (delta: string) => void;
+  }): Promise<{
+    outputText: string;
+    inputTokens: number;
+    outputTokens: number;
+  }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("Stream timed out")), this.timeoutMs);
+    const onExternalAbort = () => controller.abort(params.signal?.reason ?? new Error("Cancelled"));
+    if (params.signal) {
+      if (params.signal.aborted) {
+        clearTimeout(timer);
+        throw new AgentProviderError("Ollama streaming request cancelled before start", {
+          details: { providerId: this.id, cancelled: true },
+        });
+      }
+      params.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    try {
+      const messages: OllamaChatMessage[] = [];
+      if (params.systemInstruction.trim().length > 0) {
+        messages.push({ role: "system", content: params.systemInstruction });
+      }
+      messages.push({ role: "user", content: params.prompt });
+
+      const response = await fetch(`${this.baseUrl}/api/chat`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/x-ndjson" },
+        body: JSON.stringify({
+          model: params.model,
+          messages,
+          stream: true,
+          ...(params.formatJson ? { format: "json" } : {}),
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        const errBody = await response.text().catch(() => "");
+        throw new AgentProviderError(
+          `Ollama streaming error HTTP ${response.status}: ${errBody.slice(0, 240)}`,
+          { details: { providerId: this.id, status: response.status, model: params.model } },
+        );
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let outputText = "";
+      let inputTokens = 0;
+      let outputTokens = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line.length > 0) {
+            try {
+              const parsed = JSON.parse(line) as OllamaChatResponse;
+              const delta = parsed.message?.content ?? "";
+              if (delta.length > 0) {
+                outputText += delta;
+                params.onDelta?.(delta);
+              }
+              if (typeof parsed.prompt_eval_count === "number") {
+                inputTokens = parsed.prompt_eval_count;
+              }
+              if (typeof parsed.eval_count === "number") {
+                outputTokens = parsed.eval_count;
+              }
+            } catch {
+              // ignore partial/non-JSON heartbeat line
+            }
+          }
+          nl = buffer.indexOf("\n");
+        }
+      }
+
+      return { outputText, inputTokens, outputTokens };
+    } catch (error) {
+      if (error instanceof AgentProviderError) throw error;
+      const aborted = controller.signal.aborted;
+      throw new AgentProviderError(
+        aborted
+          ? `Ollama stream cancelled or timed out for model '${params.model}'`
+          : `Ollama stream failed: ${error instanceof Error ? error.message : String(error)}`,
+        { details: { providerId: this.id, model: params.model, cancelled: aborted }, cause: error },
+      );
+    } finally {
+      clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  /**
+   * Generates local dense embeddings via Ollama `/api/embed` (with `/api/embeddings` fallback).
+   */
+  public async generateEmbeddings(
+    model: string,
+    inputs: string[],
+    signal?: AbortSignal,
+  ): Promise<number[][]> {
+    if (inputs.length === 0) return [];
+    try {
+      const { data } = await fetchJsonWithTimeout<{ embeddings?: number[][] }>(
+        `${this.baseUrl}/api/embed`,
+        {
+          method: "POST",
+          body: { model, input: inputs },
+          timeoutMs: this.timeoutMs,
+          signal,
+          providerId: this.id,
+        },
+      );
+      if (Array.isArray(data.embeddings) && data.embeddings.length === inputs.length) {
+        return data.embeddings;
+      }
+    } catch {
+      // Fallback to legacy single-prompt `/api/embeddings` for older Ollama servers
+    }
+
+    const vectors: number[][] = [];
+    for (const prompt of inputs) {
+      const { data } = await fetchJsonWithTimeout<{ embedding?: number[] }>(
+        `${this.baseUrl}/api/embeddings`,
+        {
+          method: "POST",
+          body: { model, prompt },
+          timeoutMs: this.timeoutMs,
+          signal,
+          providerId: this.id,
+        },
+      );
+      if (!Array.isArray(data.embedding) || data.embedding.length === 0) {
+        throw new AgentProviderError(
+          `Ollama returned empty embedding vector for model '${model}'`,
+          { details: { providerId: this.id, model } },
+        );
+      }
+      vectors.push(data.embedding);
+    }
+    return vectors;
+  }
 }

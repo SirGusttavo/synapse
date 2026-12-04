@@ -17,6 +17,14 @@ export {
   SaveProviderConfigSchema,
 } from "./provider-manager.js";
 export {
+  ALL_MODEL_TASK_PROFILES,
+  extractJsonFromLlmOutput,
+  ProviderRouter,
+  type ProviderRouterOptions,
+  type RouteInvocationInput,
+  type RouteInvocationResult,
+} from "./provider-router.js";
+export {
   type GeminiInteractionsClient,
   GeminiProvider,
   type GeminiProviderOptions,

@@ -317,4 +317,142 @@ export class OpenAICompatibleProvider implements IAgentProvider {
       },
     };
   }
+
+  public async streamChat(params: {
+    model: string;
+    systemInstruction: string;
+    prompt: string;
+    signal?: AbortSignal;
+    onDelta?: (delta: string) => void;
+  }): Promise<{ outputText: string; inputTokens: number; outputTokens: number }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("Stream timed out")), this.timeoutMs);
+    const onExternalAbort = () => controller.abort(params.signal?.reason ?? new Error("Cancelled"));
+    if (params.signal) {
+      if (params.signal.aborted) {
+        clearTimeout(timer);
+        throw new AgentProviderError("OpenAI-compatible stream cancelled before start", {
+          details: { providerId: this.id, cancelled: true },
+        });
+      }
+      params.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    try {
+      const apiKey = this.resolveApiKey?.();
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      };
+      if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+      const messages: Array<Record<string, unknown>> = [];
+      if (params.systemInstruction.trim().length > 0) {
+        messages.push({ role: "system", content: params.systemInstruction });
+      }
+      messages.push({ role: "user", content: params.prompt });
+
+      const response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: params.model, messages, stream: true }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        const errBody = await response.text().catch(() => "");
+        throw new AgentProviderError(
+          `OpenAI-compatible streaming HTTP ${response.status}: ${errBody.slice(0, 240)}`,
+          { details: { providerId: this.id, status: response.status, model: params.model } },
+        );
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let outputText = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line.startsWith("data:")) {
+            const payload = line.slice(5).trim();
+            if (payload && payload !== "[DONE]") {
+              try {
+                const parsed = JSON.parse(payload) as {
+                  choices?: Array<{ delta?: { content?: string } }>;
+                };
+                const delta = parsed.choices?.[0]?.delta?.content ?? "";
+                if (delta.length > 0) {
+                  outputText += delta;
+                  params.onDelta?.(delta);
+                }
+              } catch {
+                // ignore malformed SSE chunk
+              }
+            }
+          }
+          nl = buffer.indexOf("\n");
+        }
+      }
+
+      return {
+        outputText,
+        inputTokens: Math.ceil((params.systemInstruction.length + params.prompt.length) / 4),
+        outputTokens: Math.ceil(outputText.length / 4),
+      };
+    } catch (error) {
+      if (error instanceof AgentProviderError) throw error;
+      const aborted = controller.signal.aborted;
+      throw new AgentProviderError(
+        aborted
+          ? `OpenAI-compatible stream cancelled or timed out for model '${params.model}'`
+          : `OpenAI-compatible stream failed: ${error instanceof Error ? error.message : String(error)}`,
+        { details: { providerId: this.id, model: params.model, cancelled: aborted }, cause: error },
+      );
+    } finally {
+      clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  public async generateEmbeddings(
+    model: string,
+    inputs: string[],
+    signal?: AbortSignal,
+  ): Promise<number[][]> {
+    if (inputs.length === 0) return [];
+    const apiKey = this.resolveApiKey?.();
+    const headers: Record<string, string> = {};
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+    const { data } = await fetchJsonWithTimeout<{
+      data?: Array<{ embedding?: number[]; index?: number }>;
+    }>(`${this.baseUrl}/v1/embeddings`, {
+      method: "POST",
+      headers,
+      body: { model, input: inputs },
+      timeoutMs: this.timeoutMs,
+      signal,
+      providerId: this.id,
+    });
+
+    const items = Array.isArray(data.data) ? [...data.data] : [];
+    items.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    const vectors = items
+      .map((item) => item.embedding)
+      .filter((v): v is number[] => Array.isArray(v) && v.length > 0);
+    if (vectors.length !== inputs.length) {
+      throw new AgentProviderError(
+        `OpenAI-compatible provider '${this.id}' returned ${vectors.length} embeddings for ${inputs.length} inputs`,
+        { details: { providerId: this.id, model } },
+      );
+    }
+    return vectors;
+  }
 }
