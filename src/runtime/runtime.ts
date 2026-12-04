@@ -58,6 +58,7 @@ import { ActorRegistry, HandoffLedgerService } from "../modules/handoff-ledger/i
 import { KnowledgePipeline } from "../modules/knowledge-pipeline/index.js";
 import { AutonomousKnowledgeRadar } from "../modules/knowledge-radar/index.js";
 import { LearningIntelligenceEngine } from "../modules/learning-intelligence/index.js";
+import { SynapseMcpServer } from "../modules/mcp-server/index.js";
 import { MemoryStore } from "../modules/memory-store/index.js";
 import { LlmAssistedPlanStrategy, Planner } from "../modules/planner/index.js";
 import { ProjectRegistry } from "../modules/project-registry/index.js";
@@ -1057,6 +1058,35 @@ export class SynapseRuntime {
 
   public listRecentTasks(limit = 20): TaskRecord[] {
     return this.taskManager.listRecentTasks(limit);
+  }
+
+  public createMcpServer(options?: {
+    actorId?: string;
+    rateLimitMaxPerMinute?: number;
+    duplicateCallWindowMs?: number;
+    maxDuplicateCallsInWindow?: number;
+  }): SynapseMcpServer {
+    return new SynapseMcpServer({
+      workspaceDir: this.config.workspaceDir,
+      boundActorId: options?.actorId ?? "antigravity-implementer",
+      actorRegistry: this.actorRegistry,
+      handoffLedger: this.handoffLedger,
+      projectRegistry: this.projectRegistry,
+      workEngine: this.workEngine,
+      auditService: this.auditService,
+      diagnosticsService: this.diagnosticsService,
+      getSystemStatus: () => ({
+        workspaceDir: this.config.workspaceDir,
+        securityMode: this.config.security.mode,
+        allowPaidProviders: this.providerRouter.isPaidAllowed(),
+        registeredToolsCount: this.toolRegistry.list().length,
+        projectsCount: this.projectRegistry.listProjects().length,
+        workOrdersCount: this.handoffLedger.listWorkOrders({ limit: 200 }).length,
+      }),
+      rateLimitMaxPerMinute: options?.rateLimitMaxPerMinute,
+      duplicateCallWindowMs: options?.duplicateCallWindowMs,
+      maxDuplicateCallsInWindow: options?.maxDuplicateCallsInWindow,
+    });
   }
 
   public close(): void {

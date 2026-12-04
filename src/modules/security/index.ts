@@ -40,6 +40,7 @@ export {
   type OperationPolicyContext,
   OperationPolicyRegistry,
 } from "./policy-registry.js";
+export { scanForPromptInjection } from "./prompt-injection-guard.js";
 export { isSensitiveKey, redactText, redactValue } from "./redactor.js";
 export {
   type ApprovalRequest,
