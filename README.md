@@ -16,9 +16,10 @@
 - **Etapa 2 (Work Management & Context Architecture):** Concluída localmente e validada com projetos sintéticos isolados — `ProjectRegistry`, `WorkRepository` (transações `BEGIN IMMEDIATE` + CAS otimista + máquinas de estado fechadas), `Planner` determinístico offline com validação Zod/DAG, `MemoryStore` isolado por projeto (8 categorias + origem + redaction + invalidação), `ContextBridge` (seleção por relevância/prioridade/recência + orçamento rastreável), `WorkEngine` com execução isolada por projeto (`ProjectExecutionScopeFactory`), `WorkRecoveryService` (reconciliação sem reexecução cega de efeitos colaterais) e CLI `synapse project` / `synapse work`. *(Integração com projeto externo real THE CUBE permanece pendente por ausência de acesso ao repositório nesta etapa.)*
 - **Etapa 3 (Operational Workspace & Local Intelligence):** Concluída localmente — Operational Workspace Web UI (`synapse ui`, 8 áreas de navegação + Command Center `Ctrl+K` + Grafo DAG SVG + Context Inspector + Kanban + Dark/Light Mode sem dependências pesadas), Local API segura em `127.0.0.1` (Host/Origin + cookie `HttpOnly; SameSite=Strict` + `X-Synapse-CSRF` + SSE em tempo real), provedores locais (`OllamaProvider` + `OpenAICompatibleProvider` + `ProviderManager` sem fallback pago), **OS Credential Vault** nativo *fail-closed* (Windows Credential Manager DPAPI via `advapi32.dll`/STDIN), `CommandAnalyzer` NL→WorkPlan com aprovação explícita, `ApprovalCenter` persistente (Migration `007`, prevenção de autoaprovação), CLI `synapse memory` (`list|search|show|add|update|invalidate|export`) e testes E2E em navegador Chromium real via CDP.
 - **Etapa 4 (Autonomous Operations & Knowledge Intelligence):** Concluída localmente — `SynapseDaemon` single-instance com leases multi-processo em SQLite (`ProcessLeaseManager`), `PersistentScheduler` (`ONCE|INTERVAL|DAILY|WEEKLY|EVENT`, missed-run policies, retries/backoff, encaminhando todo trabalho ao `WorkEngine`), governança de autonomia (`OBSERVE|PREPARE|EXECUTE`) + `ResourceManager` (`allowPaidProviders: false` por padrão), `ResearchEngine` extensível (`RSS`, `ATOM`, `OFFICIAL_DOCS`, `TECH_BLOG`, `GITHUB_REPO`, `YOUTUBE_CHANNEL`, `YOUTUBE_PLAYLIST`, `URL`, `USER_DOCUMENT`) com honestidade estrita de `ContentAccessMode` (sem bypass de DRM/paywall/CAPTCHA), `KnowledgePipeline` incremental com deduplicação SHA-256, versionamento e busca full-text nativa **SQLite FTS5** (`knowledge_fts`, Migrations `008`–`011`), `LearningIntelligenceEngine` com trilhas fundamentadas, rubricas e revisões adaptativas baseadas em evidência, `DailyBriefingService` (Markdown/HTML) + `NotificationCenter`, **Autonomous Knowledge Radar** validado com fontes reais da internet e expansão completa da Workspace UI (12 áreas organizadas em 3 grupos) e CLI (`daemon`, `schedule`, `radar`, `briefing`).
+- **Etapa 5 (Local Intelligence, Multimodal Understanding & Computer Use):** Concluída localmente — `ProviderRouter` orientado por perfis (`ModelTaskProfile`, streaming NDJSON/SSE + cancelamento, telemetria real em `model_telemetry` e bloqueio estrito `allowPaidProviders = false`), `LlmAssistedPlanStrategy` e `LlmAssistedCommandAnalysisStrategy` com validação Zod/DAG e guardrails não contornáveis, **Audiovisual Intelligence** (`AudioEnvironmentInspector`, `LocalWhisperTranscriptionProvider` para `whisper.cpp`/`faster-whisper`/`openai-whisper` + FFmpeg sem downloads silenciosos e `AudiovisualPipeline` com timestamps reais), **Semantic Knowledge & Hybrid Search** (`SqliteSemanticSearchAdapter` sobre `knowledge_embeddings` + `HybridKnowledgeSearch` combinando FTS5 + vetores locais com `matchReasons` + `ContextBridge.buildContextWithKnowledge`), **Computer Use Gateway** (`CdpBrowserDriver` nativo em Chromium/Edge sem Playwright, `WindowsDesktopAdapter`, `DomainPolicyGuard` pós-redirect, `PromptInjectionGuard`, verificação pós-ação e kill switch), **Windows Startup** opt-in sem elevação (`schtasks.exe` + fallback por usuário `HKCU\Run` + `runControlledBootRecovery`), `GoalManager`, `AutonomousDiagnosticsService`, **Autonomous Knowledge Experience** ponta a ponta, CLI (`media`, `semantic`, `browser`, `diagnostics`, `daemon install-startup|uninstall-startup|startup-status`), Migrations `012`–`015` e 4 novas telas na Workspace UI (`Intelligence Center`, `Audio & Video Studio`, `Computer Use`, `System & Goals` + Hybrid Explorer).
 - **Repositório oficial:** `https://github.com/SirGusttavo/synapse.git`
 
-## O que está implementado (Fases 1–3 + Etapas 1–4)
+## O que está implementado (Fases 1–3 + Etapas 1–5)
 
 - **Kernel Puro & Composition Root Acíclico** (`src/kernel/`, `src/runtime/`):
   - `src/kernel/` concentra exclusivamente tipos de domínio (incluindo `work-types.ts`), hierarquia de erros, `SynapseEventBus`, contratos compartilhados (`ResolvedWorkspacePath`, `WorkspacePathInspector`) e `SYNAPSE_VERSION` (`0.3.0`), sem qualquer dependência de módulos concretos;
@@ -108,10 +109,18 @@ node dist/cli/main.js memory export --project <id-ou-nome> --format markdown
 
 # Operações autônomas: Daemon, Scheduler, Knowledge Radar e Daily Briefing
 node dist/cli/main.js daemon status
+node dist/cli/main.js daemon startup-status
 node dist/cli/main.js daemon run --interval-ms 15000
 node dist/cli/main.js schedule list
 node dist/cli/main.js radar run
 node dist/cli/main.js briefing generate --format markdown
+
+# Etapa 5: Inteligência Multimodal, Busca Híbrida, Computer Use e Diagnóstico
+node dist/cli/main.js media env
+node dist/cli/main.js semantic status
+node dist/cli/main.js semantic search "SQLite FTS5" --mode HYBRID
+node dist/cli/main.js browser status
+node dist/cli/main.js diagnostics
 
 # Executar ciclo agêntico com Google Gemini (requer GEMINI_API_KEY no .env ou ambiente)
 node dist/cli/main.js agent run "Liste os arquivos do projeto e resuma o README.md"
@@ -170,8 +179,10 @@ $env:SYNAPSE_LIVE_GEMINI_TESTS="1"; npm test
 | [14 — Provedores Locais, OS Vault, Command Analyzer & Memory CLI](docs/14-local-providers-vault-and-command-analyzer.md) | Ollama, OpenAI-compatible, Windows Credential Manager *fail-closed*, NL→WorkPlan, Approval Center e `synapse memory` |
 | [15 — Autonomy Daemon, Scheduler & Governance](docs/15-autonomy-daemon-and-scheduler.md) | `SynapseDaemon`, `ProcessLeaseManager`, `PersistentScheduler`, `AutonomyPolicyEngine`, `ResourceManager` e CLI `daemon`/`schedule` |
 | [16 — Research Engine, Knowledge FTS5, Learning & Daily Briefing](docs/16-research-knowledge-learning-and-briefing.md) | Conectores de pesquisa/YouTube, pipeline FTS5, trilhas adaptativas baseadas em evidência, Daily Briefing, Radar e limitações honestas |
+| [17 — Local AI Intelligence, Audiovisual Studio & Semantic Hybrid Search](docs/17-local-ai-audiovisual-and-semantic-search.md) | `ProviderRouter`, LLMs locais no Planner/CommandAnalyzer, Whisper local/FFmpeg, embeddings em SQLite e busca híbrida FTS5+vetorial |
+| [18 — Computer Use Gateway, Windows Startup & Autonomous Diagnostics](docs/18-computer-use-windows-startup-and-diagnostics.md) | Browser Agent nativo via CDP, proteção contra prompt injection, Windows Startup opt-in sem elevação, Goal Manager e Diagnóstico Autônomo |
 | [Análise Visual de Referências](docs/design/visual-reference-analysis.md) | Análise individual e comparativa das 9 referências visuais e diretrizes de design do workspace |
-| [ADRs (`docs/adr/`)](docs/adr/ADR-001-kernel-runtime-separation.md) | Registros de decisão arquitetural (`ADR-001` a `ADR-012`) |
+| [ADRs (`docs/adr/`)](docs/adr/ADR-001-kernel-runtime-separation.md) | Registros de decisão arquitetural (`ADR-001` a `ADR-015`) |
 
 ---
 

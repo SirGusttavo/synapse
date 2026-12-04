@@ -103,14 +103,24 @@ Para evitar qualquer conflito entre essas diretrizes, o plano adota **Segurança
 
 ---
 
-### ETAPA 5+ — Endurecimento Multi-Plataforma, Embeddings Locais e Validação em Projetos Reais
+### ETAPA 5 — Local Intelligence, Multimodal Understanding & Computer Use *(Concluída Localmente)*
+- [x] Contratos Stage 5 em `src/kernel/stage5-types.ts`, erros dedicados e Migrations `012`–`015` (`model_routing_rules`, `model_telemetry`, `long_term_goals`, `media_assets`, `knowledge_embeddings`, `semantic_search_config`, `computer_use_policies`, `browser_sessions`, `computer_use_actions`, `windows_startup_config`).
+- [x] **Frente A (Local AI Intelligence):** `ProviderRouter` (8 perfis `ModelTaskProfile`, telemetria real, bloqueio estrito `allowPaidProviders=false`), streaming NDJSON/SSE + cancelamento e endpoints de embeddings em `OllamaProvider`/`OpenAICompatibleProvider`, `LlmAssistedPlanStrategy` e `LlmAssistedCommandAnalysisStrategy` com validação Zod/DAG e guardrails não contornáveis.
+- [x] **Frente B (Audiovisual Intelligence):** `AudioEnvironmentInspector` (detecção real de FFmpeg/FFprobe/Whisper + catálogo de modelos sem auto-download), `LocalWhisperTranscriptionProvider` (`whisper.cpp`, `faster-whisper`, `openai-whisper` via `shell: false`) e `AudiovisualPipeline` (timestamps reais, status `PARTIAL`, análise estruturada, proveniência honesta e ingestão FTS5).
+- [x] **Frente C (Semantic Knowledge):** `SqliteSemanticSearchAdapter` (vetores locais em SQLite com deduplicação por hash, detecção `STALE`/`INCOMPATIBLE` e isolamento por projeto), `HybridKnowledgeSearch` (FTS5 + vetores + recência + afinidade + proveniência + fallback `FTS_ONLY` + `matchReasons`) e `ContextBridge.buildContextWithKnowledge()`.
+- [x] **Frente D (Computer Use):** `ComputerUseGateway`, `CdpBrowserDriver` nativo via Chromium/Edge CDP (perfis temporários isolados, downloads bloqueados), `WindowsDesktopAdapter`, `DomainPolicyGuard` pós-redirect, `PromptInjectionGuard`, verificação pós-ação e integração com `ApprovalCenter`.
+- [x] **Frente E (Windows System Integration):** `WindowsStartupManager` opt-in sem elevação (`schtasks.exe /RL LIMITED` + fallback `HKCU\Run`), CLI `daemon install-startup|uninstall-startup|startup-status`, e `runControlledBootRecovery()`.
+- [x] **Frente F & Expansões:** `GoalManager`, `AutonomousDiagnosticsService`, `AutonomousKnowledgeRadar.runKnowledgeExperience()` (8 etapas ponta a ponta), `DailyBriefingService` expandido, Local API/SSE Stage 5, CLI (`media`, `semantic`, `browser`, `diagnostics`), 4 novas telas UI (`Intelligence Center`, `Audio & Video Studio`, `Computer Use`, `System & Goals` + Hybrid Explorer), documentação `docs/17`–`18` e ADRs `013`–`015`.
+
+---
+
+### ETAPA 6+ — Validação em Projetos Reais, UI Automation Completa e Multi-Plataforma
 - **Escopo técnico planejado (ainda não implementado):**
-  - Validação assistida em projetos externos reais quando disponibilizados explicitamente (ex.: THE CUBE).
+  - Validação assistida e Project Intelligence em projetos externos reais quando disponibilizados explicitamente (ex.: THE CUBE).
   - Backends nativos de OS Credential Vault para macOS Keychain e Linux Secret Service (atualmente *fail-closed* `unavailable` fora do Windows).
-  - Implementação concreta do `ISemanticSearchAdapter` com embeddings locais (ex.: Ollama local) complementar ao SQLite FTS5.
-  - Processamento audiovisual local opcional (ex.: transcrição local via Whisper) para vídeos sem legendas oficiais, sempre sob opt-in explícito e limites do `ResourceManager`.
-  - `CommandAnalyzer` aprofundado para análise estrutural avançada de pipelines PowerShell e operações em lote + estratégia opcional assistida por LLM local.
-  - Registro opcional de serviço de inicialização do SO (Windows Task Scheduler / systemd) sob confirmação explícita do operador.
+  - Execução real end-to-end com servidor Ollama e binários `whisper.cpp`/`ffmpeg` instalados no host do operador.
+  - Evolução da camada Windows Desktop UI Automation para interação controlada por elementos semânticos (com aprovação humana e verificação visual contínua).
+  - Registro de inicialização multi-plataforma (systemd / launchd) sob opt-in explícito.
 - **Critério de conclusão:** validação integral com novos testes unitários, integração e segurança.
 
 ---
