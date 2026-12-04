@@ -4,11 +4,14 @@ import path from "node:path";
 import { z } from "zod";
 import { HandoffError, PolicyDeniedError, ValidationError } from "../../kernel/errors.js";
 import {
-  HANDOFF_PACKAGE_SCHEMA_VERSION,
+  HANDOFF_PACKAGE_SCHEMA_VERSION_V1,
+  HANDOFF_PACKAGE_SCHEMA_VERSION_V2,
   type HandoffPackageFileEntry,
   type HandoffPackageImportResult,
   type HandoffPackageManifest,
+  type HandoffPackageSignature,
   type HandoffPackageVerifyResult,
+  type HandoffTrustStatus,
   type WorkOrderRecord,
 } from "../../kernel/stage6-types.js";
 import type { AuditService } from "../audit/index.js";
@@ -20,6 +23,7 @@ import {
   redactValue,
   scanForPromptInjection,
 } from "../security/index.js";
+import { canonicalizeJson, type HandoffSigningKeyManager } from "./signing-keys.js";
 
 const ALLOWED_ROOT_FILES = new Set([
   "manifest.json",
@@ -35,6 +39,18 @@ const ManifestFileEntrySchema = z
     relativePath: z.string().min(1).max(260),
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
     sizeBytes: z.number().int().min(0).max(5_000_000),
+  })
+  .strict();
+
+const ManifestSignatureSchema = z
+  .object({
+    algorithm: z.literal("Ed25519"),
+    keyId: z.string().min(1).max(128),
+    signerActorId: z.string().min(1).max(128),
+    publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+    signedAt: z.string().min(1),
+    canonicalPayloadSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    signatureBase64: z.string().min(32).max(512),
   })
   .strict();
 
@@ -65,6 +81,7 @@ const HandoffManifestSchema = z
     untrustedSourceTag: z.string().min(1).max(256),
     files: z.array(ManifestFileEntrySchema).min(1).max(100),
     manifestContentSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    signature: ManifestSignatureSchema.optional(),
   })
   .strict();
 
@@ -73,6 +90,8 @@ export interface ExportHandoffPackageInput {
   actorId: string;
   projectId?: string | null;
   workOrderId?: string | null;
+  /** Ed25519 keyId from HandoffSigningKeyManager to produce a signed schema v2.0.0 package. */
+  signingKeyId?: string | null;
   gitState?: {
     branch: string | null;
     headCommit: string | null;
@@ -92,6 +111,12 @@ export interface ImportHandoffPackageInput {
   requireProjectMatch?: boolean;
   registerWorkOrder?: boolean;
   rejectOnHighInjection?: boolean;
+  /** When true, rejects unsigned legacy v1.0.0 packages (enforces Ed25519 cryptographic authenticity). */
+  requireSignature?: boolean;
+  /** Explicit opt-in for importing legacy v1.0.0 unsigned packages as UNVERIFIED_LEGACY (default true unless requireSignature is true). */
+  allowUnsignedLegacy?: boolean;
+  /** Prevents importing the same packageId more than once (default true). */
+  rejectReplay?: boolean;
 }
 
 export interface HandoffPackageServiceOptions {
@@ -99,6 +124,7 @@ export interface HandoffPackageServiceOptions {
   actorRegistry: ActorRegistry;
   handoffLedger: HandoffLedgerService;
   projectRegistry: ProjectRegistry;
+  signingKeyManager?: HandoffSigningKeyManager;
   auditService?: AuditService;
 }
 
@@ -107,12 +133,30 @@ function sha256Buffer(data: Buffer): string {
 }
 
 function computeManifestDigest(
-  manifestWithoutHash: Omit<HandoffPackageManifest, "manifestContentSha256">,
+  manifestWithoutHash: Omit<HandoffPackageManifest, "manifestContentSha256" | "signature">,
+): string {
+  return crypto
+    .createHash("sha256")
+    .update(canonicalizeJson(manifestWithoutHash), "utf8")
+    .digest("hex");
+}
+
+function computeLegacyV1Digest(
+  manifestWithoutHash: Omit<HandoffPackageManifest, "manifestContentSha256" | "signature">,
 ): string {
   return crypto
     .createHash("sha256")
     .update(JSON.stringify(manifestWithoutHash), "utf8")
     .digest("hex");
+}
+
+function buildSignedCanonicalPayload(manifest: HandoffPackageManifest, signedAt: string): string {
+  const { signature: _omit, ...unsignedBody } = manifest;
+  return canonicalizeJson({
+    domain: "synapse-handoff-package-v2",
+    signedAt,
+    manifest: unsignedBody,
+  });
 }
 
 function normalizeRelative(root: string, full: string): string {
@@ -146,14 +190,17 @@ function sanitizeAttachmentName(filename: string): string {
 
 /**
  * Portable ChatGPT Context Bridge (Handoff Package exporter, verifier, and importer).
- * Produces SHA-256-verified, redacted packages that can be attached directly to ChatGPT
- * conversations and safely re-imported as untrusted data.
+ * Supports:
+ *  - Schema v2.0.0: Ed25519 cryptographic signature over canonicalized manifest + SHA-256 file digests
+ *    (defeats hash-recalculation tampering by an attacker without the private key).
+ *  - Schema v1.0.0: Explicit legacy compatibility policy (imported strictly as UNVERIFIED_LEGACY).
  */
 export class HandoffPackageService {
   private readonly workspaceDir: string;
   private readonly actorRegistry: ActorRegistry;
   private readonly handoffLedger: HandoffLedgerService;
   private readonly projectRegistry: ProjectRegistry;
+  private readonly signingKeyManager?: HandoffSigningKeyManager;
   private readonly auditService?: AuditService;
 
   constructor(options: HandoffPackageServiceOptions) {
@@ -161,6 +208,7 @@ export class HandoffPackageService {
     this.actorRegistry = options.actorRegistry;
     this.handoffLedger = options.handoffLedger;
     this.projectRegistry = options.projectRegistry;
+    this.signingKeyManager = options.signingKeyManager;
     this.auditService = options.auditService;
   }
 
@@ -173,6 +221,11 @@ export class HandoffPackageService {
       requiredScope: "handoff:export",
       requiredCapability: "handoff.package.export",
     });
+
+    const isSigned = Boolean(input.signingKeyId?.trim());
+    if (isSigned && !this.signingKeyManager) {
+      throw new HandoffError("HandoffSigningKeyManager is not configured for signed exports");
+    }
 
     const outputDir = path.resolve(input.outputDir);
     fs.mkdirSync(outputDir, { recursive: true });
@@ -288,9 +341,11 @@ export class HandoffPackageService {
       });
     }
 
-    const baseManifest: Omit<HandoffPackageManifest, "manifestContentSha256"> = {
+    const baseManifest: Omit<HandoffPackageManifest, "manifestContentSha256" | "signature"> = {
       packageId,
-      schemaVersion: HANDOFF_PACKAGE_SCHEMA_VERSION,
+      schemaVersion: isSigned
+        ? HANDOFF_PACKAGE_SCHEMA_VERSION_V2
+        : HANDOFF_PACKAGE_SCHEMA_VERSION_V1,
       projectId: project?.id ?? orderDetails?.order.projectId ?? null,
       projectName: project?.name ?? null,
       createdAt: new Date().toISOString(),
@@ -308,6 +363,32 @@ export class HandoffPackageService {
       manifestContentSha256: computeManifestDigest(baseManifest),
     };
 
+    if (isSigned && input.signingKeyId && this.signingKeyManager) {
+      const signedAt = new Date().toISOString();
+      const canonicalPayload = buildSignedCanonicalPayload(manifest, signedAt);
+      const canonicalPayloadSha256 = crypto
+        .createHash("sha256")
+        .update(canonicalPayload, "utf8")
+        .digest("hex");
+
+      const { signatureBase64, key } = this.signingKeyManager.signCanonicalPayload({
+        keyId: input.signingKeyId.trim(),
+        signerActorId: actor.actorId,
+        canonicalPayload,
+      });
+
+      const signature: HandoffPackageSignature = {
+        algorithm: "Ed25519",
+        keyId: key.keyId,
+        signerActorId: actor.actorId,
+        publicKeyFingerprint: key.publicKeyFingerprint,
+        signedAt,
+        canonicalPayloadSha256,
+        signatureBase64,
+      };
+      manifest.signature = signature;
+    }
+
     fs.writeFileSync(
       path.join(outputDir, "manifest.json"),
       `${JSON.stringify(manifest, null, 2)}\n`,
@@ -316,6 +397,9 @@ export class HandoffPackageService {
 
     this.recordAudit("handoff.package.export", actor.actorId, {
       packageId,
+      schemaVersion: manifest.schemaVersion,
+      signed: Boolean(manifest.signature),
+      keyId: manifest.signature?.keyId ?? null,
       outputDir,
       filesCount: fileEntries.length,
       workOrderId: manifest.workOrderId,
@@ -333,78 +417,72 @@ export class HandoffPackageService {
     const hashMismatches: string[] = [];
     const injectionFindings: string[] = [];
 
+    const failResult = (
+      errs: string[],
+      extra?: Partial<HandoffPackageVerifyResult>,
+    ): HandoffPackageVerifyResult => ({
+      valid: false,
+      trustStatus: "REJECTED",
+      signatureValid: false,
+      signerActorId: null,
+      keyId: null,
+      publicKeyFingerprint: null,
+      packageId: null,
+      schemaVersion: null,
+      errors: errs,
+      warnings,
+      unexpectedFiles,
+      missingFiles,
+      hashMismatches,
+      injectionFindings,
+      ...extra,
+    });
+
     if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
-      return {
-        valid: false,
-        packageId: null,
-        schemaVersion: null,
-        errors: [`Handoff package directory not found: '${root}'`],
-        warnings,
-        unexpectedFiles,
-        missingFiles,
-        hashMismatches,
-        injectionFindings,
-      };
+      return failResult([`Handoff package directory not found: '${root}'`]);
     }
 
     const manifestPath = path.join(root, "manifest.json");
     if (!fs.existsSync(manifestPath)) {
-      return {
-        valid: false,
-        packageId: null,
-        schemaVersion: null,
-        errors: ["Missing required 'manifest.json'"],
-        warnings,
-        unexpectedFiles,
-        missingFiles: ["manifest.json"],
-        hashMismatches,
-        injectionFindings,
-      };
+      missingFiles.push("manifest.json");
+      return failResult(["Missing required 'manifest.json'"]);
     }
 
     let rawManifest: unknown;
     try {
       rawManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
     } catch {
-      return {
-        valid: false,
-        packageId: null,
-        schemaVersion: null,
-        errors: ["Invalid JSON in 'manifest.json'"],
-        warnings,
-        unexpectedFiles,
-        missingFiles,
-        hashMismatches,
-        injectionFindings,
-      };
+      return failResult(["Invalid JSON in 'manifest.json'"]);
     }
 
     const parsed = HandoffManifestSchema.safeParse(rawManifest);
     if (!parsed.success) {
-      return {
-        valid: false,
-        packageId: null,
-        schemaVersion: null,
-        errors: [`Manifest schema validation failed: ${parsed.error.message}`],
-        warnings,
-        unexpectedFiles,
-        missingFiles,
-        hashMismatches,
-        injectionFindings,
-      };
+      return failResult([`Manifest schema validation failed: ${parsed.error.message}`]);
     }
 
     const manifest = parsed.data;
-    if (manifest.schemaVersion !== HANDOFF_PACKAGE_SCHEMA_VERSION) {
+    const isV1 = manifest.schemaVersion === HANDOFF_PACKAGE_SCHEMA_VERSION_V1;
+    const isV2 = manifest.schemaVersion === HANDOFF_PACKAGE_SCHEMA_VERSION_V2;
+    if (!isV1 && !isV2) {
       errors.push(
-        `Unsupported handoff schemaVersion '${manifest.schemaVersion}' (expected '${HANDOFF_PACKAGE_SCHEMA_VERSION}')`,
+        `Unsupported handoff schemaVersion '${manifest.schemaVersion}' (expected '${HANDOFF_PACKAGE_SCHEMA_VERSION_V1}' or '${HANDOFF_PACKAGE_SCHEMA_VERSION_V2}')`,
       );
     }
+    if (isV1 && manifest.signature) {
+      errors.push("Schema v1.0.0 must not contain a v2.0.0 signature block");
+    }
+    if (isV2 && !manifest.signature) {
+      errors.push("Schema v2.0.0 requires an Ed25519 signature block");
+    }
 
-    // Verify manifest self-integrity hash
-    const { manifestContentSha256, ...withoutHash } = manifest;
-    const expectedManifestHash = computeManifestDigest(withoutHash);
-    if (manifestContentSha256 !== expectedManifestHash) {
+    // Verify manifest content SHA-256 (supports canonical digest + legacy v1 JSON.stringify digest)
+    const { manifestContentSha256, signature: sigBlock, ...withoutHash } = manifest;
+    const expectedCanonicalHash = computeManifestDigest(withoutHash);
+    const expectedLegacyHash = isV1 ? computeLegacyV1Digest(withoutHash) : null;
+    if (
+      manifestContentSha256 !== expectedCanonicalHash &&
+      manifestContentSha256 !== expectedLegacyHash
+    ) {
       errors.push("Manifest integrity check failed: manifestContentSha256 mismatch (tampered)");
     }
 
@@ -467,8 +545,59 @@ export class HandoffPackageService {
       }
     }
 
+    // Cryptographic Ed25519 authenticity verification for v2.0.0
+    let signatureValid = false;
+    let trustStatus: HandoffTrustStatus = "REJECTED";
+
+    if (isV2 && sigBlock) {
+      if (!this.signingKeyManager) {
+        errors.push("Cannot verify Ed25519 signature: HandoffSigningKeyManager not configured");
+      } else {
+        if (sigBlock.signerActorId !== manifest.authorActorId) {
+          errors.push(
+            `Signer mismatch: signature.signerActorId ('${sigBlock.signerActorId}') does not match manifest.authorActorId ('${manifest.authorActorId}')`,
+          );
+        }
+        const canonicalPayload = buildSignedCanonicalPayload(manifest, sigBlock.signedAt);
+        const actualCanonicalSha = crypto
+          .createHash("sha256")
+          .update(canonicalPayload, "utf8")
+          .digest("hex");
+        if (actualCanonicalSha !== sigBlock.canonicalPayloadSha256) {
+          errors.push(
+            "Signed canonical payload SHA-256 mismatch (manifest tampered after signing)",
+          );
+        }
+        const sigCheck = this.signingKeyManager.verifySignature({
+          keyId: sigBlock.keyId,
+          signerActorId: sigBlock.signerActorId,
+          publicKeyFingerprint: sigBlock.publicKeyFingerprint,
+          canonicalPayload,
+          signatureBase64: sigBlock.signatureBase64,
+        });
+        if (!sigCheck.valid) {
+          errors.push(sigCheck.reason ?? "Ed25519 cryptographic signature invalid");
+        } else {
+          signatureValid = true;
+        }
+      }
+    } else if (isV1) {
+      warnings.push(
+        "Legacy schema v1.0.0 package has SHA-256 integrity only and NO cryptographic authenticity signature (UNVERIFIED_LEGACY).",
+      );
+    }
+
+    if (errors.length === 0) {
+      trustStatus = isV2 && signatureValid ? "VERIFIED_SIGNED" : "UNVERIFIED_LEGACY";
+    }
+
     return {
       valid: errors.length === 0,
+      trustStatus,
+      signatureValid,
+      signerActorId: sigBlock?.signerActorId ?? null,
+      keyId: sigBlock?.keyId ?? null,
+      publicKeyFingerprint: sigBlock?.publicKeyFingerprint ?? null,
       packageId: manifest.packageId,
       schemaVersion: manifest.schemaVersion,
       errors,
@@ -493,6 +622,7 @@ export class HandoffPackageService {
         sourceOrigin: input.sourceOrigin,
         packageDir: input.packageDir,
         accepted: false,
+        trustStatus: verification.trustStatus,
         errors: verification.errors,
       });
       throw new HandoffError(
@@ -501,10 +631,43 @@ export class HandoffPackageService {
       );
     }
 
+    const requireSignature = input.requireSignature === true;
+    const allowUnsignedLegacy = input.allowUnsignedLegacy ?? !requireSignature;
+    if (
+      verification.trustStatus === "UNVERIFIED_LEGACY" &&
+      (requireSignature || !allowUnsignedLegacy)
+    ) {
+      this.recordAudit("handoff.package.import", actor.actorId, {
+        packageId: verification.packageId,
+        sourceOrigin: input.sourceOrigin,
+        accepted: false,
+        reason: "Unsigned legacy v1.0.0 package rejected by requireSignature policy",
+      });
+      throw new PolicyDeniedError(
+        `Rejected unsigned legacy handoff package '${verification.packageId}': cryptographic Ed25519 signature required`,
+      );
+    }
+
     const root = path.resolve(input.packageDir);
     const manifest = JSON.parse(
       fs.readFileSync(path.join(root, "manifest.json"), "utf8"),
     ) as HandoffPackageManifest;
+
+    // Replay protection
+    if (
+      (input.rejectReplay ?? true) &&
+      this.signingKeyManager?.hasImportedPackage(manifest.packageId)
+    ) {
+      this.recordAudit("handoff.package.import", actor.actorId, {
+        packageId: manifest.packageId,
+        sourceOrigin: input.sourceOrigin,
+        accepted: false,
+        reason: "Handoff package replay detected (packageId already imported)",
+      });
+      throw new PolicyDeniedError(
+        `Handoff package replay denied: package '${manifest.packageId}' was already imported`,
+      );
+    }
 
     // Validate project reference if requested
     if (input.requireProjectMatch && manifest.projectId) {
@@ -516,7 +679,7 @@ export class HandoffPackageService {
       }
     }
 
-    // Scan combined content for prompt injection and secrets
+    // Scan combined content for prompt injection and secrets (even cryptographically signed packages are untrusted data!)
     let redactionsApplied = 0;
     let maxSeverity: HandoffPackageImportResult["injectionRiskLevel"] = "NONE";
     const rank = { NONE: 0, LOW: 1, MEDIUM: 2, HIGH: 3 };
@@ -567,17 +730,22 @@ export class HandoffPackageService {
             parsedWo.order.acceptanceCriteria && parsedWo.order.acceptanceCriteria.length > 0
               ? parsedWo.order.acceptanceCriteria
               : ["Imported from external Handoff Package; verify against repository state"],
-          contextSummary: `[UNTRUSTED_IMPORT origin=${redactText(input.sourceOrigin)} package=${manifest.packageId}] ${redactText(parsedWo.order.contextSummary ?? "")}`,
+          contextSummary: `[UNTRUSTED_IMPORT origin=${redactText(input.sourceOrigin)} trust=${verification.trustStatus} package=${manifest.packageId}] ${redactText(parsedWo.order.contextSummary ?? "")}`,
           riskLevel: parsedWo.order.riskLevel ?? "MEDIUM",
         });
         importedOrderId = created.orderId;
       }
     }
 
+    this.signingKeyManager?.markPackageImported(manifest.packageId);
+
     this.recordAudit("handoff.package.import", actor.actorId, {
       packageId: manifest.packageId,
       sourceOrigin: input.sourceOrigin,
       accepted: true,
+      trustStatus: verification.trustStatus,
+      signatureVerified: verification.signatureValid,
+      keyId: verification.keyId,
       redactionsApplied,
       injectionRiskLevel: maxSeverity,
       importedOrderId,
@@ -585,6 +753,10 @@ export class HandoffPackageService {
 
     return {
       imported: true,
+      trustStatus: verification.trustStatus,
+      signatureVerified: verification.signatureValid,
+      signerActorId: verification.signerActorId,
+      keyId: verification.keyId,
       packageId: manifest.packageId,
       sourceOrigin: redactText(input.sourceOrigin),
       untrusted: true,

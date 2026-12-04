@@ -178,7 +178,35 @@ export interface WorkOrderDetails {
 
 // --- Portable ChatGPT Handoff Package Contracts ---
 
-export const HANDOFF_PACKAGE_SCHEMA_VERSION = "1.0.0";
+export const HANDOFF_PACKAGE_SCHEMA_VERSION_V1 = "1.0.0";
+export const HANDOFF_PACKAGE_SCHEMA_VERSION_V2 = "2.0.0";
+export const HANDOFF_PACKAGE_SCHEMA_VERSION = HANDOFF_PACKAGE_SCHEMA_VERSION_V1;
+
+export type HandoffSigningKeyStatus = "ACTIVE" | "REVOKED";
+
+export interface HandoffSigningKeyRecord {
+  keyId: string;
+  algorithm: "Ed25519";
+  publicKeyPem: string;
+  publicKeyFingerprint: string;
+  ownerActorId: string;
+  createdAt: string;
+  revokedAt: string | null;
+  status: HandoffSigningKeyStatus;
+  vaultCredentialKey: string | null;
+}
+
+export interface HandoffPackageSignature {
+  algorithm: "Ed25519";
+  keyId: string;
+  signerActorId: string;
+  publicKeyFingerprint: string;
+  signedAt: string;
+  canonicalPayloadSha256: string;
+  signatureBase64: string;
+}
+
+export type HandoffTrustStatus = "VERIFIED_SIGNED" | "UNVERIFIED_LEGACY" | "REJECTED";
 
 export interface HandoffPackageFileEntry {
   relativePath: string;
@@ -204,10 +232,16 @@ export interface HandoffPackageManifest {
   untrustedSourceTag: string;
   files: HandoffPackageFileEntry[];
   manifestContentSha256: string;
+  signature?: HandoffPackageSignature;
 }
 
 export interface HandoffPackageVerifyResult {
   valid: boolean;
+  trustStatus: HandoffTrustStatus;
+  signatureValid: boolean;
+  signerActorId: string | null;
+  keyId: string | null;
+  publicKeyFingerprint: string | null;
   packageId: string | null;
   schemaVersion: string | null;
   errors: string[];
@@ -220,6 +254,10 @@ export interface HandoffPackageVerifyResult {
 
 export interface HandoffPackageImportResult {
   imported: boolean;
+  trustStatus: HandoffTrustStatus;
+  signatureVerified: boolean;
+  signerActorId: string | null;
+  keyId: string | null;
   packageId: string;
   sourceOrigin: string;
   untrusted: true;

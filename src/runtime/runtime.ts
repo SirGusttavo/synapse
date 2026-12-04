@@ -55,7 +55,10 @@ import {
 import { createFileTools, FileManager } from "../modules/file-manager/index.js";
 import { createGitTools, GitManager } from "../modules/git-manager/index.js";
 import { ActorRegistry, HandoffLedgerService } from "../modules/handoff-ledger/index.js";
-import { HandoffPackageService } from "../modules/handoff-package/index.js";
+import {
+  HandoffPackageService,
+  HandoffSigningKeyManager,
+} from "../modules/handoff-package/index.js";
 import { KnowledgePipeline } from "../modules/knowledge-pipeline/index.js";
 import { AutonomousKnowledgeRadar } from "../modules/knowledge-radar/index.js";
 import { LearningIntelligenceEngine } from "../modules/learning-intelligence/index.js";
@@ -215,6 +218,7 @@ export class SynapseRuntime {
   public readonly handoffRepository: SqliteHandoffRepository;
   public readonly actorRegistry: ActorRegistry;
   public readonly handoffLedger: HandoffLedgerService;
+  public readonly handoffSigningKeys: HandoffSigningKeyManager;
   public readonly handoffPackage: HandoffPackageService;
   public readonly obsidianBridge: ObsidianBridgeService;
 
@@ -271,6 +275,7 @@ export class SynapseRuntime {
     handoffRepository: SqliteHandoffRepository;
     actorRegistry: ActorRegistry;
     handoffLedger: HandoffLedgerService;
+    handoffSigningKeys: HandoffSigningKeyManager;
     handoffPackage: HandoffPackageService;
     obsidianBridge: ObsidianBridgeService;
   }) {
@@ -324,6 +329,7 @@ export class SynapseRuntime {
     this.handoffRepository = params.handoffRepository;
     this.actorRegistry = params.actorRegistry;
     this.handoffLedger = params.handoffLedger;
+    this.handoffSigningKeys = params.handoffSigningKeys;
     this.handoffPackage = params.handoffPackage;
     this.obsidianBridge = params.obsidianBridge;
   }
@@ -884,11 +890,20 @@ export class SynapseRuntime {
       },
     });
 
+    const handoffSigningKeys = new HandoffSigningKeyManager({
+      credentialVault,
+      actorRegistry,
+      trustStorePath: options.inMemoryDb
+        ? null
+        : path.join(path.dirname(dbPath), "handoff-trust-store.json"),
+    });
+
     const handoffPackage = new HandoffPackageService({
       workspaceDir: config.workspaceDir,
       actorRegistry,
       handoffLedger,
       projectRegistry,
+      signingKeyManager: handoffSigningKeys,
       auditService,
     });
 
@@ -985,6 +1000,7 @@ export class SynapseRuntime {
       handoffRepository,
       actorRegistry,
       handoffLedger,
+      handoffSigningKeys,
       handoffPackage,
       obsidianBridge,
     });

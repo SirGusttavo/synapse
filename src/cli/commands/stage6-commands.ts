@@ -115,12 +115,64 @@ export function registerStage6Commands(program: Command, ctx: Stage6CommandConte
     .description("Export, verify, and import portable ChatGPT Handoff Packages");
 
   handoff
+    .command("keygen")
+    .description(
+      "Generate an Ed25519 Handoff signing keypair (private key stored ONLY in OS CredentialVault)",
+    )
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("--owner <actorId>", "Actor ID that owns this signing key", "antigravity-implementer")
+    .option("--operator <actorId>", "Operator actor ID authorizing key generation", "human-owner")
+    .action((opts: { workspace?: string; owner: string; operator: string }) => {
+      const runtime = SynapseRuntime.create({
+        workspaceDir: opts.workspace,
+        overrides: { logging: { level: "silent", pretty: false } },
+      });
+      try {
+        const key = runtime.handoffSigningKeys.generateSigningKey({
+          ownerActorId: opts.owner,
+          operatorActorId: opts.operator,
+        });
+        const pub = runtime.handoffSigningKeys.exportPublicKey(key.keyId);
+        ctx.stdout(`${JSON.stringify(pub, null, 2)}\n`);
+        ctx.setExitCode(0);
+      } finally {
+        runtime.close();
+      }
+    });
+
+  handoff
+    .command("pubkey <keyId>")
+    .description(
+      "Export public key metadata and SPKI PEM for external verification (never exports private key)",
+    )
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .action((keyId: string, opts: { workspace?: string }) => {
+      const runtime = SynapseRuntime.create({
+        workspaceDir: opts.workspace,
+        overrides: { logging: { level: "silent", pretty: false } },
+      });
+      try {
+        const pub = runtime.handoffSigningKeys.exportPublicKey(keyId);
+        ctx.stdout(`${JSON.stringify(pub, null, 2)}\n`);
+        ctx.setExitCode(0);
+      } finally {
+        runtime.close();
+      }
+    });
+
+  handoff
     .command("export")
-    .description("Export a redacted, SHA-256-verified Handoff Package")
+    .description(
+      "Export a redacted, SHA-256-verified (and optionally Ed25519-signed) Handoff Package",
+    )
     .requiredOption("-o, --out <dir>", "Destination package directory")
     .option("-w, --workspace <dir>", "Workspace root directory")
     .option("--project <projectId>", "Project ID")
     .option("--workorder <orderId>", "Associated WorkOrder ID")
+    .option(
+      "--sign-key <keyId>",
+      "Ed25519 keyId to cryptographically sign the package (schema v2.0.0)",
+    )
     .option("--actor <actorId>", "Actor principal ID", "antigravity-implementer")
     .action(
       (opts: {
@@ -128,6 +180,7 @@ export function registerStage6Commands(program: Command, ctx: Stage6CommandConte
         workspace?: string;
         project?: string;
         workorder?: string;
+        signKey?: string;
         actor: string;
       }) => {
         const runtime = SynapseRuntime.create({
@@ -140,6 +193,7 @@ export function registerStage6Commands(program: Command, ctx: Stage6CommandConte
             actorId: opts.actor,
             projectId: opts.project ?? null,
             workOrderId: opts.workorder ?? null,
+            signingKeyId: opts.signKey ?? null,
           });
           ctx.stdout(`${JSON.stringify(result, null, 2)}\n`);
           ctx.setExitCode(0);
