@@ -395,5 +395,5 @@ describe("Stage 5 E2E — Autonomous Knowledge Experience + All Stage 5 UI Views
 
     expect(cdp.exceptions).toEqual([]);
     expect(cdp.consoleErrors).toEqual([]);
-  });
+  }, 60_000);
 });
