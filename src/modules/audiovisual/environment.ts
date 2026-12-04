@@ -116,7 +116,7 @@ export class AudioEnvironmentInspector {
       [process.env.SYNAPSE_FFPROBE_PATH, "ffprobe"].filter((v): v is string => Boolean(v)),
     );
     const whisperCppPath = this.findBin(
-      [process.env.SYNAPSE_WHISPER_CPP_PATH, "whisper-cli", "whisper-cpp", "main"].filter(
+      [process.env.SYNAPSE_WHISPER_CPP_PATH, "whisper-cli", "whisper-cpp"].filter(
         (v): v is string => Boolean(v),
       ),
     );
