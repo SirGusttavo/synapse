@@ -245,8 +245,7 @@ export class SqliteSemanticSearchAdapter implements ISemanticSearchAdapter {
     return results.map((r) => ({
       item: r.item,
       rank: r.similarity,
-      snippet: r.item.extraction.summary.slice(0, 260),
-      matchedTerms: r.item.extraction.concepts.slice(0, 5),
+      matchedSnippet: r.item.extraction.summary.slice(0, 260),
     }));
   }
 

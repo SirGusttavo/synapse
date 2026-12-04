@@ -67,7 +67,16 @@ export class HybridKnowledgeSearch {
   }
 
   public updateWeights(patch: Partial<HybridSearchWeights>): HybridSearchWeights {
-    return this.options.semanticRepository.saveConfig({ weights: patch }).weights;
+    const current = this.getWeights();
+    return this.options.semanticRepository.saveConfig({
+      weights: {
+        ftsWeight: patch.ftsWeight ?? current.ftsWeight,
+        semanticWeight: patch.semanticWeight ?? current.semanticWeight,
+        recencyWeight: patch.recencyWeight ?? current.recencyWeight,
+        projectAffinityWeight: patch.projectAffinityWeight ?? current.projectAffinityWeight,
+        provenanceWeight: patch.provenanceWeight ?? current.provenanceWeight,
+      },
+    }).weights;
   }
 
   public getIndexStatus(signal?: AbortSignal): Promise<SemanticIndexStatus> {
@@ -87,7 +96,14 @@ export class HybridKnowledgeSearch {
 
     const limit = input.limit ?? 20;
     const baseWeights = this.getWeights();
-    const weights: HybridSearchWeights = { ...baseWeights, ...(input.weights ?? {}) };
+    const weights: HybridSearchWeights = {
+      ftsWeight: input.weights?.ftsWeight ?? baseWeights.ftsWeight,
+      semanticWeight: input.weights?.semanticWeight ?? baseWeights.semanticWeight,
+      recencyWeight: input.weights?.recencyWeight ?? baseWeights.recencyWeight,
+      projectAffinityWeight:
+        input.weights?.projectAffinityWeight ?? baseWeights.projectAffinityWeight,
+      provenanceWeight: input.weights?.provenanceWeight ?? baseWeights.provenanceWeight,
+    };
 
     // 1. FTS5 retrieval (unless SEMANTIC_ONLY)
     const ftsHits =
@@ -130,8 +146,8 @@ export class HybridKnowledgeSearch {
         item: hit.item,
         ftsScore: Math.round(normalizedFts * 1000) / 1000,
         semanticScore: 0,
-        snippet: hit.snippet,
-        matchedTerms: hit.matchedTerms,
+        snippet: hit.matchedSnippet,
+        matchedTerms: hit.item.extraction.concepts.slice(0, 5),
         embeddingModel: null,
       });
     }
