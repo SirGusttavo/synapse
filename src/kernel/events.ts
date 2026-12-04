@@ -12,6 +12,17 @@ import type {
   NotificationRecord,
   ScheduleRecord,
 } from "./stage4-types.js";
+import type {
+  BrowserSessionRecord,
+  ComputerUseActionRecord,
+  LlmStreamChunkEvent,
+  LongTermGoalRecord,
+  MediaAssetRecord,
+  ModelRouteDecision,
+  SemanticIndexStatus,
+  SystemDiagnosticReport,
+  WindowsStartupStatus,
+} from "./stage5-types.js";
 import type { AuditEventRecord, TaskRecord } from "./types.js";
 import type { MemoryEntryRecord, ProjectRecord, WorkEventRecord } from "./work-types.js";
 
@@ -32,6 +43,15 @@ export interface SynapseEventMap {
   "learning:updated": LearningGoalRecord;
   "briefing:created": DailyBriefingRecord;
   "notification:created": NotificationRecord;
+  "router:routed": ModelRouteDecision;
+  "llm:stream": LlmStreamChunkEvent;
+  "media:updated": MediaAssetRecord;
+  "semantic:indexed": SemanticIndexStatus;
+  "computer-use:session": BrowserSessionRecord;
+  "computer-use:action": ComputerUseActionRecord;
+  "startup:updated": WindowsStartupStatus;
+  "goal:updated": LongTermGoalRecord;
+  "diagnostics:completed": SystemDiagnosticReport;
 }
 
 type EventListener<T> = (payload: T) => void;

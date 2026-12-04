@@ -9,6 +9,10 @@ import { MIGRATION_008_AUTONOMY_SCHEDULER } from "./008-autonomy-scheduler.js";
 import { MIGRATION_009_RESEARCH_KNOWLEDGE } from "./009-research-knowledge.js";
 import { MIGRATION_010_LEARNING_INTELLIGENCE } from "./010-learning-intelligence.js";
 import { MIGRATION_011_BRIEFINGS_NOTIFICATIONS } from "./011-briefings-notifications.js";
+import { MIGRATION_012_STAGE5_INTELLIGENCE_GOALS } from "./012-stage5-intelligence-goals.js";
+import { MIGRATION_013_STAGE5_AUDIOVISUAL } from "./013-stage5-audiovisual.js";
+import { MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS } from "./014-stage5-semantic-embeddings.js";
+import { MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP } from "./015-stage5-computer-use-startup.js";
 import type { Migration } from "./types.js";
 
 export { MIGRATION_001_INITIAL } from "./001-initial.js";
@@ -22,6 +26,10 @@ export { MIGRATION_008_AUTONOMY_SCHEDULER } from "./008-autonomy-scheduler.js";
 export { MIGRATION_009_RESEARCH_KNOWLEDGE } from "./009-research-knowledge.js";
 export { MIGRATION_010_LEARNING_INTELLIGENCE } from "./010-learning-intelligence.js";
 export { MIGRATION_011_BRIEFINGS_NOTIFICATIONS } from "./011-briefings-notifications.js";
+export { MIGRATION_012_STAGE5_INTELLIGENCE_GOALS } from "./012-stage5-intelligence-goals.js";
+export { MIGRATION_013_STAGE5_AUDIOVISUAL } from "./013-stage5-audiovisual.js";
+export { MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS } from "./014-stage5-semantic-embeddings.js";
+export { MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP } from "./015-stage5-computer-use-startup.js";
 export type { Migration } from "./types.js";
 
 export const ALL_MIGRATIONS: readonly Migration[] = [
@@ -36,4 +44,8 @@ export const ALL_MIGRATIONS: readonly Migration[] = [
   MIGRATION_009_RESEARCH_KNOWLEDGE,
   MIGRATION_010_LEARNING_INTELLIGENCE,
   MIGRATION_011_BRIEFINGS_NOTIFICATIONS,
+  MIGRATION_012_STAGE5_INTELLIGENCE_GOALS,
+  MIGRATION_013_STAGE5_AUDIOVISUAL,
+  MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS,
+  MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP,
 ];

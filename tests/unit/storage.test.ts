@@ -261,8 +261,10 @@ describe("SynapseDatabase and repositories", () => {
     },
   );
 
-  it("configures PRAGMA busy_timeout, applies ordered migrations [1..11], and creates indexes", () => {
-    expect(ALL_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  it("configures PRAGMA busy_timeout, applies ordered migrations [1..15], and creates indexes", () => {
+    expect(ALL_MIGRATIONS.map((m) => m.version)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ]);
 
     const database = new SynapseDatabase(":memory:");
     try {
@@ -277,7 +279,9 @@ describe("SynapseDatabase and repositories", () => {
       const appliedRows = database.db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version ASC")
         .all() as Array<{ version: number; name: string }>;
-      expect(appliedRows.map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+      expect(appliedRows.map((r) => r.version)).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      ]);
 
       const indexRows = database.db
         .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")
@@ -294,6 +298,10 @@ describe("SynapseDatabase and repositories", () => {
       expect(indexNames.has("idx_schedules_status_next")).toBe(true);
       expect(indexNames.has("idx_knowledge_items_updated")).toBe(true);
       expect(indexNames.has("idx_daily_briefings_created")).toBe(true);
+      expect(indexNames.has("idx_model_telemetry_profile")).toBe(true);
+      expect(indexNames.has("idx_media_assets_sha256")).toBe(true);
+      expect(indexNames.has("idx_knowledge_embeddings_status")).toBe(true);
+      expect(indexNames.has("idx_cu_actions_session")).toBe(true);
     } finally {
       database.close();
     }

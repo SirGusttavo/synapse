@@ -21,7 +21,12 @@ export type SynapseErrorCode =
   | "RESEARCH_ERROR"
   | "KNOWLEDGE_ERROR"
   | "LEARNING_ERROR"
-  | "RESOURCE_LIMIT_ERROR";
+  | "RESOURCE_LIMIT_ERROR"
+  | "ROUTER_ERROR"
+  | "AUDIO_PROCESSING_ERROR"
+  | "SEMANTIC_SEARCH_ERROR"
+  | "COMPUTER_USE_ERROR"
+  | "SYSTEM_INTEGRATION_ERROR";
 
 export class SynapseError extends Error {
   public readonly code: SynapseErrorCode;
@@ -181,5 +186,35 @@ export class LearningError extends SynapseError {
 export class ResourceLimitError extends SynapseError {
   constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
     super("RESOURCE_LIMIT_ERROR", message, options);
+  }
+}
+
+export class RouterError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("ROUTER_ERROR", message, options);
+  }
+}
+
+export class AudioProcessingError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("AUDIO_PROCESSING_ERROR", message, options);
+  }
+}
+
+export class SemanticSearchError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("SEMANTIC_SEARCH_ERROR", message, options);
+  }
+}
+
+export class ComputerUseError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("COMPUTER_USE_ERROR", message, options);
+  }
+}
+
+export class SystemIntegrationError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("SYSTEM_INTEGRATION_ERROR", message, options);
   }
 }

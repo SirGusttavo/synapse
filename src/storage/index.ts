@@ -19,6 +19,10 @@ export {
   MIGRATION_009_RESEARCH_KNOWLEDGE,
   MIGRATION_010_LEARNING_INTELLIGENCE,
   MIGRATION_011_BRIEFINGS_NOTIFICATIONS,
+  MIGRATION_012_STAGE5_INTELLIGENCE_GOALS,
+  MIGRATION_013_STAGE5_AUDIOVISUAL,
+  MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS,
+  MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP,
   type Migration,
 } from "./migrations/index.js";
 export {
@@ -36,14 +40,20 @@ export {
   SqliteNotificationRepository,
 } from "./repositories/briefing-repository.js";
 export {
+  DEFAULT_DOMAIN_POLICY,
+  SqliteComputerUseRepository,
+} from "./repositories/computer-use-repository.js";
+export {
   type ICredentialMetadataRepository,
   SqliteCredentialMetadataRepository,
 } from "./repositories/credential-metadata-repository.js";
+export { SqliteIntelligenceRepository } from "./repositories/intelligence-repository.js";
 export {
   SqliteKnowledgeRepository,
   SqliteResearchRepository,
 } from "./repositories/knowledge-repository.js";
 export { SqliteLearningRepository } from "./repositories/learning-repository.js";
+export { SqliteMediaRepository } from "./repositories/media-repository.js";
 export {
   type IMemoryRepository,
   type MemoryQueryFilter,
@@ -63,6 +73,11 @@ export {
   SqliteResourceRepository,
   SqliteSchedulerRepository,
 } from "./repositories/scheduler-repository.js";
+export {
+  DEFAULT_HYBRID_WEIGHTS,
+  type PersistedSemanticConfig,
+  SqliteSemanticRepository,
+} from "./repositories/semantic-repository.js";
 export {
   type AgentProtocolStepType,
   type AgentSessionRecord,
