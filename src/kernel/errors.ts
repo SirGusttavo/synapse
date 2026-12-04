@@ -26,7 +26,11 @@ export type SynapseErrorCode =
   | "AUDIO_PROCESSING_ERROR"
   | "SEMANTIC_SEARCH_ERROR"
   | "COMPUTER_USE_ERROR"
-  | "SYSTEM_INTEGRATION_ERROR";
+  | "SYSTEM_INTEGRATION_ERROR"
+  | "IDENTITY_ERROR"
+  | "HANDOFF_ERROR"
+  | "MCP_ERROR"
+  | "OBSIDIAN_BRIDGE_ERROR";
 
 export class SynapseError extends Error {
   public readonly code: SynapseErrorCode;
@@ -216,5 +220,29 @@ export class ComputerUseError extends SynapseError {
 export class SystemIntegrationError extends SynapseError {
   constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
     super("SYSTEM_INTEGRATION_ERROR", message, options);
+  }
+}
+
+export class IdentityError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("IDENTITY_ERROR", message, options);
+  }
+}
+
+export class HandoffError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("HANDOFF_ERROR", message, options);
+  }
+}
+
+export class McpError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("MCP_ERROR", message, options);
+  }
+}
+
+export class ObsidianBridgeError extends SynapseError {
+  constructor(message: string, options?: { details?: Record<string, unknown>; cause?: unknown }) {
+    super("OBSIDIAN_BRIDGE_ERROR", message, options);
   }
 }

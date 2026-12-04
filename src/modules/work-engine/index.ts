@@ -4,11 +4,16 @@ export {
   type ProjectAgentLoopResolver,
 } from "./agent-task-executor.js";
 export {
+  type ActorIdentityLookup,
   ApprovalCenter,
   type ApprovalCenterHooks,
   type ApprovalCenterOptions,
   type CreateApprovalRequestInput,
+  classifyApprovalRiskLevel,
+  computeApprovalContentDigest,
+  DEFAULT_APPROVAL_TTL_MS,
   type DecideApprovalInput,
+  type RevalidateApprovalInput,
 } from "./approval-center.js";
 export {
   type ResumeWorkOptions,

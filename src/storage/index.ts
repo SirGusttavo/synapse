@@ -23,6 +23,7 @@ export {
   MIGRATION_013_STAGE5_AUDIOVISUAL,
   MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS,
   MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP,
+  MIGRATION_016_STAGE6_HANDOFF_LEDGER,
   type Migration,
 } from "./migrations/index.js";
 export {
@@ -47,6 +48,11 @@ export {
   type ICredentialMetadataRepository,
   SqliteCredentialMetadataRepository,
 } from "./repositories/credential-metadata-repository.js";
+export {
+  type IHandoffRepository,
+  SqliteHandoffRepository,
+  type WorkOrderQueryFilter,
+} from "./repositories/handoff-repository.js";
 export { SqliteIntelligenceRepository } from "./repositories/intelligence-repository.js";
 export {
   SqliteKnowledgeRepository,

@@ -1,9 +1,21 @@
 import crypto from "node:crypto";
-import { ValidationError, WorkError } from "../../kernel/errors.js";
+import { ApprovalDeniedError, ValidationError, WorkError } from "../../kernel/errors.js";
 import type { SynapseEventBus } from "../../kernel/events.js";
 import type { WorkApprovalRecord, WorkApprovalStatus } from "../../kernel/stage3-types.js";
-import type { ApprovalQueryFilter, IApprovalRepository } from "../../storage/index.js";
+import type {
+  ActorKind,
+  ActorPrincipal,
+  ApprovalGovernanceRecord,
+  GovernanceRiskLevel,
+} from "../../kernel/stage6-types.js";
+import type {
+  ApprovalQueryFilter,
+  IApprovalRepository,
+  IHandoffRepository,
+} from "../../storage/index.js";
 import { redactText } from "../security/index.js";
+
+export const DEFAULT_APPROVAL_TTL_MS = 30 * 60 * 1000;
 
 export interface CreateApprovalRequestInput {
   workId: string;
@@ -14,13 +26,33 @@ export interface CreateApprovalRequestInput {
   expectedImpact: string;
   reason: string;
   requestedBy: string;
+  riskLevel?: GovernanceRiskLevel;
+  payloadDigest?: string;
+  ttlMs?: number;
+  expiresAt?: string;
 }
 
 export interface DecideApprovalInput {
   approvalId: string;
   decision: Exclude<WorkApprovalStatus, "PENDING">;
   decidedBy: string;
+  /** Optional client-claimed kind — verified against server-side registry to detect spoofing. */
+  claimedActorKind?: ActorKind;
   note?: string;
+}
+
+export interface RevalidateApprovalInput {
+  approvalId: string;
+  operation: string;
+  affectedResources?: string[];
+  expectedImpact: string;
+  reason: string;
+  payloadDigest?: string;
+  consumedBy: string;
+}
+
+export interface ActorIdentityLookup {
+  getPrincipal(actorId: string): ActorPrincipal | null;
 }
 
 export interface ApprovalCenterHooks {
@@ -30,21 +62,84 @@ export interface ApprovalCenterHooks {
 
 export interface ApprovalCenterOptions {
   repository: IApprovalRepository;
+  governanceRepository?: IHandoffRepository;
+  actorLookup?: ActorIdentityLookup;
   eventBus?: SynapseEventBus;
   hooks?: ApprovalCenterHooks;
 }
 
+const HIGH_RISK_OPERATION_PATTERNS: readonly RegExp[] = [
+  /\bgit\.?push\b|\bpush\b/i,
+  /\bgit\.?merge\b|\bmerge\b/i,
+  /\bpolicy\b|\bsecurity[_.-]?policy\b/i,
+  /\bexpose\b|\btunnel\b|\bbind\b|\bfirewall\b/i,
+  /\bcredential\b|\bvault\b|\bsecret\b/i,
+  /\bdestructive\b|\bdelete\b|\bdrop\b|\btruncate\b|\breset\s+--hard\b|\brm\s+-rf\b/i,
+  /\bpermission\b|\bscope[_.-]?elevat|\bprivilege\b/i,
+  /\bapproval[_.-]?(?:mechanism|config|bypass|policy)\b/i,
+];
+
+export function classifyApprovalRiskLevel(
+  operation: string,
+  expectedImpact: string,
+  reason: string,
+): GovernanceRiskLevel {
+  const combined = `${operation} ${expectedImpact} ${reason}`;
+  if (
+    /\b(?:critical|approval[_.-]?mechanism|credential|vault|drop\s+table|reset\s+--hard)\b/i.test(
+      combined,
+    )
+  ) {
+    return "CRITICAL";
+  }
+  if (HIGH_RISK_OPERATION_PATTERNS.some((re) => re.test(combined))) {
+    return "HIGH";
+  }
+  return "MEDIUM";
+}
+
+export function computeApprovalContentDigest(params: {
+  workId: string;
+  taskId: string | null;
+  projectId: string;
+  operation: string;
+  affectedResources: string[];
+  expectedImpact: string;
+  reason: string;
+  payloadDigest?: string;
+}): string {
+  const canonical = JSON.stringify({
+    workId: params.workId,
+    taskId: params.taskId,
+    projectId: params.projectId,
+    operation: redactText(params.operation),
+    affectedResources: params.affectedResources.map((r) => redactText(r)),
+    expectedImpact: redactText(params.expectedImpact),
+    reason: redactText(params.reason),
+    payloadDigest: params.payloadDigest ?? null,
+  });
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
 /**
  * Persistent Approval Center managing human-in-the-loop decisions for works and tasks.
- * Security invariant: an actor or operation can NEVER approve its own approval request.
+ * Security invariants:
+ *  1. An actor or operation can NEVER approve its own approval request.
+ *  2. HIGH and CRITICAL operations REQUIRE approval from a server-verified HUMAN principal.
+ *  3. Client-claimed actorKind is checked against server-side identity to block spoofing.
+ *  4. Approvals expire, bind a SHA-256 content digest against tampering, and are single-use.
  */
 export class ApprovalCenter {
   private readonly repository: IApprovalRepository;
+  private readonly governanceRepository?: IHandoffRepository;
+  private readonly actorLookup?: ActorIdentityLookup;
   private readonly eventBus?: SynapseEventBus;
   private hooks: ApprovalCenterHooks;
 
   constructor(options: ApprovalCenterOptions) {
     this.repository = options.repository;
+    this.governanceRepository = options.governanceRepository;
+    this.actorLookup = options.actorLookup;
     this.eventBus = options.eventBus;
     this.hooks = options.hooks ?? {};
   }
@@ -61,24 +156,68 @@ export class ApprovalCenter {
       }
     }
 
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const sanitizedOperation = redactText(input.operation);
+    const sanitizedResources = (input.affectedResources ?? []).map((r) => redactText(r));
+    const sanitizedImpact = redactText(input.expectedImpact);
+    const sanitizedReason = redactText(input.reason);
+    const sanitizedRequester = redactText(input.requestedBy);
+
     const record: WorkApprovalRecord = {
       id: crypto.randomUUID(),
       workId: input.workId,
       taskId: input.taskId ?? null,
       projectId: input.projectId,
-      operation: redactText(input.operation),
-      affectedResources: (input.affectedResources ?? []).map((r) => redactText(r)),
-      expectedImpact: redactText(input.expectedImpact),
-      reason: redactText(input.reason),
-      requestedBy: redactText(input.requestedBy),
+      operation: sanitizedOperation,
+      affectedResources: sanitizedResources,
+      expectedImpact: sanitizedImpact,
+      reason: sanitizedReason,
+      requestedBy: sanitizedRequester,
       status: "PENDING",
       decidedBy: null,
       decisionNote: null,
-      createdAt: new Date().toISOString(),
+      createdAt,
       decidedAt: null,
     };
 
     const created = this.repository.create(record);
+
+    if (this.governanceRepository) {
+      const riskLevel =
+        input.riskLevel ??
+        classifyApprovalRiskLevel(sanitizedOperation, sanitizedImpact, sanitizedReason);
+      const requiresHumanOnly = riskLevel === "HIGH" || riskLevel === "CRITICAL";
+      const requesterPrincipal = this.actorLookup?.getPrincipal(sanitizedRequester) ?? null;
+      const ttlMs = input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
+      const expiresAt = input.expiresAt ?? new Date(nowMs + ttlMs).toISOString();
+
+      const governance: ApprovalGovernanceRecord = {
+        approvalId: created.id,
+        riskLevel,
+        requiresHumanOnly,
+        requesterActorId: sanitizedRequester,
+        requesterActorKind: requesterPrincipal?.actorKind ?? null,
+        deciderActorKind: null,
+        contentDigest: computeApprovalContentDigest({
+          workId: created.workId,
+          taskId: created.taskId,
+          projectId: created.projectId,
+          operation: created.operation,
+          affectedResources: created.affectedResources,
+          expectedImpact: created.expectedImpact,
+          reason: created.reason,
+          payloadDigest: input.payloadDigest,
+        }),
+        nonce: crypto.randomUUID(),
+        expiresAt,
+        consumedAt: null,
+        consumedBy: null,
+        revalidatedAt: null,
+      };
+      this.governanceRepository.createApprovalGovernance(governance);
+    }
+
     this.eventBus?.emit("approval:updated", created);
     this.eventBus?.emit("execution:progress", {
       timestamp: created.createdAt,
@@ -94,6 +233,10 @@ export class ApprovalCenter {
       error: null,
     });
     return created;
+  }
+
+  public getGovernance(approvalId: string): ApprovalGovernanceRecord | null {
+    return this.governanceRepository?.findApprovalGovernance(approvalId) ?? null;
   }
 
   public listApprovals(filter?: ApprovalQueryFilter): WorkApprovalRecord[] {
@@ -129,6 +272,86 @@ export class ApprovalCenter {
       );
     }
 
+    const governance = this.governanceRepository?.findApprovalGovernance(input.approvalId) ?? null;
+    const nowMs = Date.now();
+
+    // Enforce approval expiration
+    if (governance && Date.parse(governance.expiresAt) <= nowMs) {
+      throw new ApprovalDeniedError(
+        `Approval '${input.approvalId}' expired at ${governance.expiresAt} and cannot be decided`,
+        { details: { approvalId: input.approvalId, expiresAt: governance.expiresAt } },
+      );
+    }
+
+    // Server-side principal verification
+    const verifiedPrincipal = this.actorLookup?.getPrincipal(actor) ?? null;
+
+    if (verifiedPrincipal) {
+      if (verifiedPrincipal.revokedAt) {
+        throw new ApprovalDeniedError(
+          `Actor '${actor}' has been revoked and cannot decide approvals`,
+          { details: { approvalId: input.approvalId, actor } },
+        );
+      }
+      if (verifiedPrincipal.expiresAt && Date.parse(verifiedPrincipal.expiresAt) <= nowMs) {
+        throw new ApprovalDeniedError(
+          `Actor '${actor}' principal expired at ${verifiedPrincipal.expiresAt}`,
+          { details: { approvalId: input.approvalId, actor } },
+        );
+      }
+      // Detect identity spoofing if caller claimed a different actorKind than server registry
+      if (input.claimedActorKind && input.claimedActorKind !== verifiedPrincipal.actorKind) {
+        throw new ApprovalDeniedError(
+          `Identity spoofing denied: actor '${actor}' claimed '${input.claimedActorKind}' but server registry records '${verifiedPrincipal.actorKind}'`,
+          {
+            details: {
+              approvalId: input.approvalId,
+              actor,
+              claimedActorKind: input.claimedActorKind,
+              verifiedActorKind: verifiedPrincipal.actorKind,
+            },
+          },
+        );
+      }
+    }
+
+    // Human-Only Approval enforcement for HIGH / CRITICAL operations (and agent-to-agent block)
+    const requiresHumanOnly =
+      governance?.requiresHumanOnly ??
+      classifyApprovalRiskLevel(existing.operation, existing.expectedImpact, existing.reason) !==
+        "MEDIUM";
+
+    if (input.decision === "APPROVED" && requiresHumanOnly) {
+      if (!verifiedPrincipal) {
+        throw new ApprovalDeniedError(
+          `Human-only approval required: actor '${actor}' is not a server-verified HUMAN principal`,
+          { details: { approvalId: input.approvalId, actor, requiresHumanOnly: true } },
+        );
+      }
+      if (verifiedPrincipal.actorKind !== "HUMAN") {
+        throw new ApprovalDeniedError(
+          `Human-only approval denied: '${actor}' (${verifiedPrincipal.actorKind}) cannot approve HIGH/CRITICAL operation '${existing.operation}'`,
+          {
+            details: {
+              approvalId: input.approvalId,
+              actor,
+              actorKind: verifiedPrincipal.actorKind,
+              operation: existing.operation,
+            },
+          },
+        );
+      }
+      if (
+        !verifiedPrincipal.scopes.includes("approve:high_risk") ||
+        !verifiedPrincipal.capabilities.includes("approval.decide.high_risk")
+      ) {
+        throw new ApprovalDeniedError(
+          `Human principal '${actor}' lacks 'approve:high_risk' scope/capability`,
+          { details: { approvalId: input.approvalId, actor } },
+        );
+      }
+    }
+
     const cleanNote = input.note ? redactText(input.note.trim()) : null;
     const resolved = this.repository.decide({
       id: input.approvalId,
@@ -136,6 +359,13 @@ export class ApprovalCenter {
       decidedBy: redactText(actor),
       decisionNote: cleanNote,
     });
+
+    if (governance && this.governanceRepository) {
+      this.governanceRepository.recordApprovalDeciderKind(
+        input.approvalId,
+        verifiedPrincipal?.actorKind ?? null,
+      );
+    }
 
     if (resolved.taskId) {
       try {
@@ -160,5 +390,100 @@ export class ApprovalCenter {
 
     this.eventBus?.emit("approval:updated", resolved);
     return resolved;
+  }
+
+  /**
+   * Revalidates an approved request right before execution and atomically consumes it
+   * (prevents replay attacks, expired reuse, and post-approval payload tampering).
+   */
+  public revalidateAndConsume(input: RevalidateApprovalInput): {
+    approval: WorkApprovalRecord;
+    governance: ApprovalGovernanceRecord;
+  } {
+    const approval = this.repository.findById(input.approvalId);
+    if (!approval) {
+      throw new ApprovalDeniedError(`Approval '${input.approvalId}' not found`);
+    }
+    if (approval.status !== "APPROVED") {
+      throw new ApprovalDeniedError(
+        `Approval '${input.approvalId}' is not APPROVED (status: ${approval.status})`,
+      );
+    }
+    if (!this.governanceRepository) {
+      throw new ApprovalDeniedError(
+        `Approval governance repository unavailable to revalidate '${input.approvalId}'`,
+      );
+    }
+
+    const governance = this.governanceRepository.findApprovalGovernance(input.approvalId);
+    if (!governance) {
+      throw new ApprovalDeniedError(`Governance record missing for approval '${input.approvalId}'`);
+    }
+
+    const nowMs = Date.now();
+    if (Date.parse(governance.expiresAt) <= nowMs) {
+      throw new ApprovalDeniedError(
+        `Approval '${input.approvalId}' has expired (${governance.expiresAt}) and cannot be reused`,
+      );
+    }
+
+    if (governance.consumedAt) {
+      throw new ApprovalDeniedError(
+        `Approval replay denied: '${input.approvalId}' was already consumed at ${governance.consumedAt}`,
+      );
+    }
+
+    if (governance.requiresHumanOnly && governance.deciderActorKind !== "HUMAN") {
+      throw new ApprovalDeniedError(
+        `Approval '${input.approvalId}' lacks verified HUMAN decider for ${governance.riskLevel} operation`,
+      );
+    }
+
+    const recomputedDigest = computeApprovalContentDigest({
+      workId: approval.workId,
+      taskId: approval.taskId,
+      projectId: approval.projectId,
+      operation: input.operation,
+      affectedResources: input.affectedResources ?? [],
+      expectedImpact: input.expectedImpact,
+      reason: input.reason,
+      payloadDigest: input.payloadDigest,
+    });
+
+    if (recomputedDigest !== governance.contentDigest) {
+      throw new ApprovalDeniedError(
+        `Post-approval tampering detected for '${input.approvalId}': execution payload digest does not match approved digest`,
+        {
+          details: {
+            approvalId: input.approvalId,
+            expectedDigest: governance.contentDigest,
+            actualDigest: recomputedDigest,
+          },
+        },
+      );
+    }
+
+    const consumedAt = new Date(nowMs).toISOString();
+    const consumed = this.governanceRepository.consumeApprovalGovernance({
+      approvalId: input.approvalId,
+      consumedBy: redactText(input.consumedBy.trim() || "executor"),
+      consumedAt,
+    });
+    if (!consumed) {
+      throw new ApprovalDeniedError(
+        `Approval replay/race denied: '${input.approvalId}' was concurrently consumed`,
+      );
+    }
+
+    const updatedGovernance = this.governanceRepository.findApprovalGovernance(input.approvalId);
+    return {
+      approval,
+      governance: updatedGovernance ?? {
+        ...governance,
+        consumedAt,
+        consumedBy: input.consumedBy,
+        revalidatedAt: consumedAt,
+      },
+    };
   }
 }

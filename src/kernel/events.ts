@@ -23,6 +23,12 @@ import type {
   SystemDiagnosticReport,
   WindowsStartupStatus,
 } from "./stage5-types.js";
+import type {
+  ObsidianExportResult,
+  ReviewVerdictRecord,
+  RunReceiptRecord,
+  WorkOrderRecord,
+} from "./stage6-types.js";
 import type { AuditEventRecord, TaskRecord } from "./types.js";
 import type { MemoryEntryRecord, ProjectRecord, WorkEventRecord } from "./work-types.js";
 
@@ -52,6 +58,10 @@ export interface SynapseEventMap {
   "startup:updated": WindowsStartupStatus;
   "goal:updated": LongTermGoalRecord;
   "diagnostics:completed": SystemDiagnosticReport;
+  "handoff:order_updated": WorkOrderRecord;
+  "handoff:receipt_recorded": RunReceiptRecord;
+  "handoff:verdict_recorded": ReviewVerdictRecord;
+  "obsidian:synced": ObsidianExportResult;
 }
 
 type EventListener<T> = (payload: T) => void;

@@ -54,6 +54,7 @@ import {
 } from "../modules/execution-engine/index.js";
 import { createFileTools, FileManager } from "../modules/file-manager/index.js";
 import { createGitTools, GitManager } from "../modules/git-manager/index.js";
+import { ActorRegistry, HandoffLedgerService } from "../modules/handoff-ledger/index.js";
 import { KnowledgePipeline } from "../modules/knowledge-pipeline/index.js";
 import { AutonomousKnowledgeRadar } from "../modules/knowledge-radar/index.js";
 import { LearningIntelligenceEngine } from "../modules/learning-intelligence/index.js";
@@ -101,6 +102,7 @@ import {
   SqliteBriefingRepository,
   SqliteComputerUseRepository,
   SqliteCredentialMetadataRepository,
+  SqliteHandoffRepository,
   SqliteIntelligenceRepository,
   SqliteKnowledgeRepository,
   SqliteLearningRepository,
@@ -206,6 +208,10 @@ export class SynapseRuntime {
   public readonly windowsStartupManager: WindowsStartupManager;
   public readonly goalManager: GoalManager;
   public readonly diagnosticsService: AutonomousDiagnosticsService;
+  // Stage 6: Ecosystem Integration, Agent Identity & Multi-Agent Handoff Ledger
+  public readonly handoffRepository: SqliteHandoffRepository;
+  public readonly actorRegistry: ActorRegistry;
+  public readonly handoffLedger: HandoffLedgerService;
 
   private readonly database: SynapseDatabase;
 
@@ -257,6 +263,9 @@ export class SynapseRuntime {
     windowsStartupManager: WindowsStartupManager;
     goalManager: GoalManager;
     diagnosticsService: AutonomousDiagnosticsService;
+    handoffRepository: SqliteHandoffRepository;
+    actorRegistry: ActorRegistry;
+    handoffLedger: HandoffLedgerService;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -305,6 +314,9 @@ export class SynapseRuntime {
     this.windowsStartupManager = params.windowsStartupManager;
     this.goalManager = params.goalManager;
     this.diagnosticsService = params.diagnosticsService;
+    this.handoffRepository = params.handoffRepository;
+    this.actorRegistry = params.actorRegistry;
+    this.handoffLedger = params.handoffLedger;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -335,6 +347,9 @@ export class SynapseRuntime {
     const providerConfigRepository = new SqliteProviderConfigRepository(database.db);
     const credentialMetaRepository = new SqliteCredentialMetadataRepository(database.db);
     const approvalRepository = new SqliteApprovalRepository(database.db);
+    const handoffRepository = new SqliteHandoffRepository(database.db);
+    const actorRegistry = new ActorRegistry(handoffRepository);
+    actorRegistry.ensureDefaultPrincipals();
 
     const auditService = new AuditService({
       repository: auditRepository,
@@ -495,6 +510,8 @@ export class SynapseRuntime {
 
     const approvalCenter = new ApprovalCenter({
       repository: approvalRepository,
+      governanceRepository: handoffRepository,
+      actorLookup: actorRegistry,
       eventBus,
       hooks: {
         onTaskApproved: (workId, taskId, actor) => {
@@ -504,6 +521,13 @@ export class SynapseRuntime {
           workEngine.denyTask(workId, taskId, actor, reason);
         },
       },
+    });
+
+    const handoffLedger = new HandoffLedgerService({
+      repository: handoffRepository,
+      actorRegistry,
+      auditService,
+      eventBus,
     });
 
     const commandAnalyzer = new CommandAnalyzer({
@@ -931,6 +955,9 @@ export class SynapseRuntime {
       windowsStartupManager,
       goalManager,
       diagnosticsService,
+      handoffRepository,
+      actorRegistry,
+      handoffLedger,
     });
   }
 

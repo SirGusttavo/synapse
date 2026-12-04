@@ -4,6 +4,7 @@ export * from "./events.js";
 export * from "./stage3-types.js";
 export * from "./stage4-types.js";
 export * from "./stage5-types.js";
+export * from "./stage6-types.js";
 export * from "./types.js";
 export * from "./version.js";
 export * from "./work-types.js";

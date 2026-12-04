@@ -261,9 +261,9 @@ describe("SynapseDatabase and repositories", () => {
     },
   );
 
-  it("configures PRAGMA busy_timeout, applies ordered migrations [1..15], and creates indexes", () => {
+  it("configures PRAGMA busy_timeout, applies ordered migrations [1..16], and creates indexes", () => {
     expect(ALL_MIGRATIONS.map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     ]);
 
     const database = new SynapseDatabase(":memory:");
@@ -280,7 +280,7 @@ describe("SynapseDatabase and repositories", () => {
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version ASC")
         .all() as Array<{ version: number; name: string }>;
       expect(appliedRows.map((r) => r.version)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
       ]);
 
       const indexRows = database.db
