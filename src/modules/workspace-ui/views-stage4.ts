@@ -241,18 +241,28 @@ export async function renderAutonomyView(container, ctx) {
 export async function renderKnowledgeView(container, ctx) {
   const tab = ctx.state.knowledgeTab || "research";
   const q = ctx.state.knowledgeQuery || "";
-  const [srcData, topicData, discData, knowData] = await Promise.all([
+  const searchMode = ctx.state.knowledgeSearchMode || "HYBRID";
+  const [srcData, topicData, discData, knowData, semStatusData, hybridRes] = await Promise.all([
     apiRequest("/api/research/sources"),
     apiRequest("/api/research/topics"),
     apiRequest("/api/research/discoveries?limit=30"),
-    apiRequest("/api/knowledge" + (q ? "?q=" + encodeURIComponent(q) : "")),
+    apiRequest("/api/knowledge" + (q && searchMode === "FTS_ONLY" ? "?q=" + encodeURIComponent(q) : "")),
+    apiRequest("/api/semantic/status").catch(() => ({ status: null })),
+    q
+      ? apiRequest("/api/semantic/search", {
+          method: "POST",
+          body: { query: q, mode: searchMode, projectId: ctx.state.selectedProjectId || null, limit: 25 },
+        }).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const sources = srcData.sources || [];
   const topics = topicData.topics || [];
   const discoveries = discData.discoveries || [];
-  const items = knowData.items || [];
+  const hybridHits = hybridRes && Array.isArray(hybridRes.hits) ? hybridRes.hits : null;
+  const items = hybridHits ? hybridHits.map((h) => ({ ...h.item, _hybrid: h })) : (knowData.items || []);
   const relations = knowData.relations || [];
+  const semStatus = semStatusData.status || null;
 
   let bodyHtml = "";
   if (tab === "research") {
@@ -319,12 +329,26 @@ export async function renderKnowledgeView(container, ctx) {
   } else {
     bodyHtml =
       '<div class="stack">' +
+        (semStatus
+          ? '<div class="card row" style="justify-content:space-between;padding:10px 14px;">' +
+              '<div class="row" style="gap:8px;">' +
+                '<span class="badge ' + (semStatus.providerAvailable ? "active" : "warn") + '">Semantic Index: ' + semStatus.indexedCount + "/" + semStatus.totalKnowledgeItems + "</span>" +
+                '<span class="subtle mono" style="font-size:11.5px;">model=' + esc(semStatus.activeModel || "FTS5-fallback") + " · stale=" + esc(semStatus.staleCount) + " · incompatible=" + esc(semStatus.incompatibleCount) + "</span>" +
+              "</div>" +
+              '<button class="btn btn-sm" data-action="semantic-reindex">Reindex Vectors</button>' +
+            "</div>"
+          : "") +
         '<div class="row" style="justify-content:space-between;">' +
-          '<form id="knowledge-search-form" class="row" style="flex:1;max-width:560px;flex-wrap:nowrap;">' +
-            '<input id="knowledge-search-input" type="text" value="' + esc(q) + '" placeholder="Search Knowledge Library via SQLite FTS5 (concepts, technologies, summaries)..." style="flex:1;" />' +
-            '<button type="submit" class="btn btn-primary">Search FTS5</button>' +
+          '<form id="knowledge-search-form" class="row" style="flex:1;max-width:680px;flex-wrap:nowrap;">' +
+            '<input id="knowledge-search-input" type="text" value="' + esc(q) + '" placeholder="Search via Hybrid FTS5 + Local Semantic Embeddings..." style="flex:1;" />' +
+            '<select id="knowledge-search-mode" style="width:140px;">' +
+              '<option value="HYBRID"' + (searchMode === "HYBRID" ? " selected" : "") + '>Hybrid</option>' +
+              '<option value="FTS_ONLY"' + (searchMode === "FTS_ONLY" ? " selected" : "") + '>FTS5 Only</option>' +
+              '<option value="SEMANTIC_ONLY"' + (searchMode === "SEMANTIC_ONLY" ? " selected" : "") + '>Semantic</option>' +
+            "</select>" +
+            '<button type="submit" class="btn btn-primary">Search</button>' +
           "</form>" +
-          '<span class="subtle mono">' + items.length + " item(s) · " + relations.length + " concept link(s)</span>" +
+          '<span class="subtle mono">' + items.length + " item(s) · " + relations.length + " concept link(s)" + (hybridRes ? " · mode=" + esc(hybridRes.modeUsed) : "") + "</span>" +
         "</div>" +
         (items.length === 0
           ? '<div class="empty-state"><h3>Knowledge Library is empty</h3><p>Run <strong>Knowledge Radar</strong> from Research Hub to ingest, normalize, validate, and FTS5-index verified sources.</p></div>'
@@ -333,12 +357,15 @@ export async function renderKnowledgeView(container, ctx) {
               '<div class="card stack">' +
                 '<div class="row" style="justify-content:space-between;align-items:flex-start;">' +
                   '<div>' +
-                    '<div class="row" style="gap:6px;margin-bottom:4px;"><strong>' + esc(it.title) + '</strong><span class="badge infra">' + esc(it.sourceType) + '</span><span class="badge orchestrate">' + esc(it.contentAccessMode) + '</span><span class="badge">v' + esc(it.version) + "</span></div>" +
+                    '<div class="row" style="gap:6px;margin-bottom:4px;"><strong>' + esc(it.title) + '</strong><span class="badge infra">' + esc(it.sourceType) + '</span><span class="badge orchestrate">' + esc(it.contentAccessMode) + '</span><span class="badge">v' + esc(it.version) + "</span>" + (it._hybrid ? '<span class="badge active">score ' + esc(it._hybrid.finalScore.toFixed(2)) + "</span>" : "") + "</div>" +
                     '<div class="subtle mono" style="font-size:11.5px;">' + esc(it.canonicalUrl) + (it.author ? " · " + esc(it.author) : "") + "</div>" +
                   "</div>" +
                   '<span class="subtle mono">' + esc(fmtTime(it.analyzedAt)) + "</span>" +
                 "</div>" +
                 '<div class="muted" style="font-size:13px;">' + esc(it.extraction.summary) + "</div>" +
+                (it._hybrid && (it._hybrid.matchReasons || []).length > 0
+                  ? '<div class="subtle mono" style="font-size:11px;">Why retrieved: ' + esc(it._hybrid.matchReasons.join(" · ")) + "</div>"
+                  : "") +
                 '<div class="row" style="gap:6px;">' +
                   (it.extraction.technologies || []).map((tech) => '<span class="badge ok">' + esc(tech) + "</span>").join("") +
                   (it.extraction.concepts || []).slice(0, 6).map((c) => '<span class="badge">' + esc(c) + "</span>").join("") +
@@ -405,7 +432,9 @@ export async function renderKnowledgeView(container, ctx) {
   container.querySelector("#knowledge-search-form")?.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const input = container.querySelector("#knowledge-search-input");
+    const modeSel = container.querySelector("#knowledge-search-mode");
     ctx.state.knowledgeQuery = input ? input.value.trim() : "";
+    ctx.state.knowledgeSearchMode = modeSel ? modeSel.value : "HYBRID";
     ctx.refresh();
   });
 
@@ -414,6 +443,13 @@ export async function renderKnowledgeView(container, ctx) {
     if (!btn) return;
     const action = btn.getAttribute("data-action");
     try {
+      if (action === "semantic-reindex") {
+        toast("Reindexing local semantic vectors...");
+        const r = await apiRequest("/api/semantic/reindex", { method: "POST", body: {} });
+        toast("Indexed " + r.indexed + " vector(s) (skipped " + r.skipped + ")");
+        ctx.refresh();
+        return;
+      }
       if (action === "know-tab") {
         ctx.state.knowledgeTab = btn.getAttribute("data-tab");
         ctx.refresh();

@@ -336,6 +336,12 @@ html, body {
   gap: 16px;
 }
 
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
 .grid-dual-ledger {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);

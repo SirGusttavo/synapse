@@ -15,6 +15,12 @@ import {
   renderKnowledgeView,
   renderLearningView,
 } from "/assets/views-stage4.js";
+import {
+  renderAudioStudioView,
+  renderComputerUseView,
+  renderIntelligenceView,
+  renderSystemDiagnosticsView,
+} from "/assets/views-stage5.js";
 
 const NAV_GROUPS = [
   {
@@ -31,7 +37,9 @@ const NAV_GROUPS = [
     label: "Autonomy & Knowledge",
     items: [
       { id: "autonomy", label: "Autonomy & Ops", icon: ICONS.autonomy },
+      { id: "intelligence", label: "Intelligence Center", icon: ICONS.intelligence },
       { id: "knowledge", label: "Research & Knowledge", icon: ICONS.knowledge },
+      { id: "media", label: "Audio & Video Studio", icon: ICONS.media },
       { id: "learning", label: "Learning Center", icon: ICONS.learning },
       { id: "briefing", label: "Daily Briefing", icon: ICONS.briefing },
     ],
@@ -39,8 +47,10 @@ const NAV_GROUPS = [
   {
     label: "Governance & System",
     items: [
+      { id: "computer-use", label: "Computer Use", icon: ICONS.computer },
       { id: "activity", label: "Activity & Audit", icon: ICONS.activity },
       { id: "providers", label: "Providers", icon: ICONS.providers },
+      { id: "system", label: "System & Goals", icon: ICONS.diagnostics },
       { id: "settings", label: "Settings & Vault", icon: ICONS.settings },
     ],
   },
@@ -55,11 +65,15 @@ const VIEW_RENDERERS = {
   planner: renderPlannerView,
   memory: renderMemoryView,
   autonomy: renderAutonomyView,
+  intelligence: renderIntelligenceView,
   knowledge: renderKnowledgeView,
+  media: renderAudioStudioView,
   learning: renderLearningView,
   briefing: renderBriefingView,
+  "computer-use": renderComputerUseView,
   activity: renderActivityView,
   providers: renderProvidersView,
+  system: renderSystemDiagnosticsView,
   settings: renderSettingsView,
 };
 
