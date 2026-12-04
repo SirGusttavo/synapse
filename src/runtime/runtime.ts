@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { DestinationStream, Logger } from "pino";
 import {
   type LoadConfigOptions,
@@ -15,10 +16,17 @@ import {
   GeminiProvider,
   type IAgentProvider,
   ProviderManager,
+  ProviderRouter,
   type RunAgentPromptOptions,
   ToolCallDispatcher,
   ToolSchemaConverter,
 } from "../modules/agent-gateway/index.js";
+import {
+  AudioEnvironmentInspector,
+  AudiovisualPipeline,
+  type IAudioTranscriptionProvider,
+  LocalWhisperTranscriptionProvider,
+} from "../modules/audiovisual/index.js";
 import { AuditService, createSynapseLogger } from "../modules/audit/index.js";
 import {
   AutonomyGovernance,
@@ -28,7 +36,15 @@ import {
   SynapseDaemon,
 } from "../modules/autonomy/index.js";
 import { DailyBriefingService, NotificationCenter } from "../modules/briefing/index.js";
-import { CommandAnalyzer } from "../modules/command-analyzer/index.js";
+import {
+  CommandAnalyzer,
+  LlmAssistedCommandAnalysisStrategy,
+} from "../modules/command-analyzer/index.js";
+import {
+  ComputerUseGateway,
+  type IBrowserSessionDriver,
+  type IDesktopAdapter,
+} from "../modules/computer-use/index.js";
 import { ContextBridge } from "../modules/context-bridge/index.js";
 import {
   ExecutionEngine,
@@ -42,7 +58,7 @@ import { KnowledgePipeline } from "../modules/knowledge-pipeline/index.js";
 import { AutonomousKnowledgeRadar } from "../modules/knowledge-radar/index.js";
 import { LearningIntelligenceEngine } from "../modules/learning-intelligence/index.js";
 import { MemoryStore } from "../modules/memory-store/index.js";
-import { Planner } from "../modules/planner/index.js";
+import { LlmAssistedPlanStrategy, Planner } from "../modules/planner/index.js";
 import { ProjectRegistry } from "../modules/project-registry/index.js";
 import { ResearchEngine } from "../modules/research-engine/index.js";
 import {
@@ -57,12 +73,20 @@ import {
   redactText,
 } from "../modules/security/index.js";
 import {
+  HybridKnowledgeSearch,
+  type IEmbeddingProvider,
+  ProviderRouterEmbeddingProvider,
+  SqliteSemanticSearchAdapter,
+} from "../modules/semantic-knowledge/index.js";
+import {
   createShellExecTool,
   PowerShellAdapter,
   type ShellDetectionResult,
   ShellManager,
 } from "../modules/shell-manager/index.js";
+import { AutonomousDiagnosticsService, GoalManager } from "../modules/system-diagnostics/index.js";
 import { TaskManager, type TaskRunOutcome } from "../modules/task-manager/index.js";
+import { WindowsStartupManager } from "../modules/windows-integration/index.js";
 import {
   AgentLoopTaskExecutor,
   ApprovalCenter,
@@ -75,10 +99,13 @@ import {
   SqliteApprovalRepository,
   SqliteAuditRepository,
   SqliteBriefingRepository,
+  SqliteComputerUseRepository,
   SqliteCredentialMetadataRepository,
+  SqliteIntelligenceRepository,
   SqliteKnowledgeRepository,
   SqliteLearningRepository,
   SqliteLeaseRepository,
+  SqliteMediaRepository,
   SqliteMemoryRepository,
   SqliteNotificationRepository,
   SqliteProjectRepository,
@@ -86,6 +113,7 @@ import {
   SqliteResearchRepository,
   SqliteResourceRepository,
   SqliteSchedulerRepository,
+  SqliteSemanticRepository,
   SqliteSessionRepository,
   SqliteTaskRepository,
   SqliteWorkRepository,
@@ -100,6 +128,10 @@ export interface CreateRuntimeOptions extends LoadConfigOptions {
   workTaskExecutor?: IWorkTaskExecutor;
   credentialVaultBackend?: ICredentialVaultBackend;
   fetchImpl?: typeof fetch;
+  transcriptionProvider?: IAudioTranscriptionProvider;
+  embeddingProvider?: IEmbeddingProvider;
+  browserDriverFactory?: (opts: { allowDownloads: boolean }) => Promise<IBrowserSessionDriver>;
+  desktopAdapter?: IDesktopAdapter;
   logDestination?: DestinationStream;
   inMemoryDb?: boolean;
   globalPolicy?: PolicyDocument | null;
@@ -165,6 +197,15 @@ export class SynapseRuntime {
   public readonly knowledgeRadar: AutonomousKnowledgeRadar;
   public readonly scheduler: PersistentScheduler;
   public readonly daemon: SynapseDaemon;
+  // Stage 5: Local AI Intelligence, Audiovisual, Semantic Search, Computer Use & Windows System
+  public readonly providerRouter: ProviderRouter;
+  public readonly semanticAdapter: SqliteSemanticSearchAdapter;
+  public readonly hybridSearch: HybridKnowledgeSearch;
+  public readonly audiovisualPipeline: AudiovisualPipeline;
+  public readonly computerUseGateway: ComputerUseGateway;
+  public readonly windowsStartupManager: WindowsStartupManager;
+  public readonly goalManager: GoalManager;
+  public readonly diagnosticsService: AutonomousDiagnosticsService;
 
   private readonly database: SynapseDatabase;
 
@@ -208,6 +249,14 @@ export class SynapseRuntime {
     knowledgeRadar: AutonomousKnowledgeRadar;
     scheduler: PersistentScheduler;
     daemon: SynapseDaemon;
+    providerRouter: ProviderRouter;
+    semanticAdapter: SqliteSemanticSearchAdapter;
+    hybridSearch: HybridKnowledgeSearch;
+    audiovisualPipeline: AudiovisualPipeline;
+    computerUseGateway: ComputerUseGateway;
+    windowsStartupManager: WindowsStartupManager;
+    goalManager: GoalManager;
+    diagnosticsService: AutonomousDiagnosticsService;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -248,6 +297,14 @@ export class SynapseRuntime {
     this.knowledgeRadar = params.knowledgeRadar;
     this.scheduler = params.scheduler;
     this.daemon = params.daemon;
+    this.providerRouter = params.providerRouter;
+    this.semanticAdapter = params.semanticAdapter;
+    this.hybridSearch = params.hybridSearch;
+    this.audiovisualPipeline = params.audiovisualPipeline;
+    this.computerUseGateway = params.computerUseGateway;
+    this.windowsStartupManager = params.windowsStartupManager;
+    this.goalManager = params.goalManager;
+    this.diagnosticsService = params.diagnosticsService;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -545,7 +602,7 @@ export class SynapseRuntime {
       });
     });
 
-    // Stage 4: Autonomous Operations, Scheduler, Daemon, Research, Knowledge, Learning & Briefing
+    // Stage 4 & 5: Autonomous Operations, Local AI Intelligence, Audiovisual, Semantic Search, Computer Use & Windows
     const leaseRepository = new SqliteLeaseRepository(database.db);
     const schedulerRepository = new SqliteSchedulerRepository(database.db);
     const resourceRepository = new SqliteResourceRepository(database.db);
@@ -554,10 +611,42 @@ export class SynapseRuntime {
     const learningRepository = new SqliteLearningRepository(database.db);
     const briefingRepository = new SqliteBriefingRepository(database.db);
     const notificationRepository = new SqliteNotificationRepository(database.db);
+    const intelligenceRepository = new SqliteIntelligenceRepository(database.db);
+    const mediaRepository = new SqliteMediaRepository(database.db);
+    const semanticRepository = new SqliteSemanticRepository(database.db);
+    const computerUseRepository = new SqliteComputerUseRepository(database.db);
 
     const leaseManager = new ProcessLeaseManager(leaseRepository);
     const resourceManager = new ResourceManager(resourceRepository);
     const autonomyGovernance = new AutonomyGovernance();
+
+    const providerRouter = new ProviderRouter({
+      providerManager,
+      gateway: agentGateway,
+      intelligenceRepository,
+      eventBus,
+      allowPaidProviders: () => resourceManager.getLimits().allowPaidProviders,
+    });
+
+    // Register local-LLM-assisted strategies (deterministic remains default/fallback offline)
+    planner.registerStrategy(new LlmAssistedPlanStrategy({ router: providerRouter }));
+    commandAnalyzer.registerStrategy(
+      new LlmAssistedCommandAnalysisStrategy({ router: providerRouter }),
+    );
+
+    const embeddingProvider =
+      options.embeddingProvider ?? new ProviderRouterEmbeddingProvider(providerRouter);
+    const semanticAdapter = new SqliteSemanticSearchAdapter({
+      semanticRepository,
+      knowledgeRepository,
+      embeddingProvider,
+      eventBus,
+    });
+    const hybridSearch = new HybridKnowledgeSearch({
+      knowledgeRepository,
+      semanticRepository,
+      semanticAdapter,
+    });
 
     const researchEngine = new ResearchEngine({
       repository: researchRepository,
@@ -571,7 +660,42 @@ export class SynapseRuntime {
       researchRepository,
       resourceManager,
       eventBus,
+      semanticAdapter,
+      providerRouter,
     });
+
+    const audioInspector = new AudioEnvironmentInspector({
+      modelsDir: path.join(config.workspaceDir, ".synapse", "models", "whisper"),
+    });
+    const audiovisualPipeline = new AudiovisualPipeline({
+      mediaRepository,
+      researchRepository,
+      knowledgePipeline,
+      inspector: audioInspector,
+      transcriptionProvider:
+        options.transcriptionProvider ?? new LocalWhisperTranscriptionProvider(audioInspector),
+      resourceManager,
+      providerRouter,
+      eventBus,
+    });
+
+    const computerUseGateway = new ComputerUseGateway({
+      repository: computerUseRepository,
+      screenshotsDir: path.join(config.workspaceDir, ".synapse", "screenshots"),
+      approvalCenter,
+      resourceManager,
+      eventBus,
+      driverFactory: options.browserDriverFactory,
+      desktopAdapter: options.desktopAdapter,
+    });
+
+    const windowsStartupManager = new WindowsStartupManager({
+      repository: computerUseRepository,
+      workspacePath: config.workspaceDir,
+      eventBus,
+    });
+
+    const goalManager = new GoalManager(intelligenceRepository, eventBus);
 
     const learningEngine = new LearningIntelligenceEngine({
       learningRepository,
@@ -590,6 +714,10 @@ export class SynapseRuntime {
       workEngine,
       approvalCenter,
       providerManager,
+      mediaRepository,
+      semanticRepository,
+      computerUseRepository,
+      intelligenceRepository,
       notificationCenter,
       eventBus,
     });
@@ -601,6 +729,10 @@ export class SynapseRuntime {
       learningEngine,
       briefingService: dailyBriefing,
       notificationCenter,
+      commandAnalyzer,
+      audiovisualPipeline,
+      semanticAdapter,
+      hybridSearch,
     });
 
     const scheduler = new PersistentScheduler({
@@ -682,6 +814,21 @@ export class SynapseRuntime {
           summary: `Scheduled work '${created.title}' planned and ready in ${schedule.autonomyMode} mode (awaiting operator run).`,
         };
       },
+    });
+
+    knowledgeRadar.attachScheduler(scheduler);
+
+    const diagnosticsService = new AutonomousDiagnosticsService({
+      providerManager,
+      providerRouter,
+      leaseManager,
+      scheduler,
+      resourceManager,
+      audiovisualPipeline,
+      hybridSearch,
+      computerUseGateway,
+      windowsStartupManager,
+      eventBus,
     });
 
     const daemon = new SynapseDaemon({
@@ -776,6 +923,14 @@ export class SynapseRuntime {
       knowledgeRadar,
       scheduler,
       daemon,
+      providerRouter,
+      semanticAdapter,
+      hybridSearch,
+      audiovisualPipeline,
+      computerUseGateway,
+      windowsStartupManager,
+      goalManager,
+      diagnosticsService,
     });
   }
 
@@ -878,6 +1033,7 @@ export class SynapseRuntime {
   }
 
   public close(): void {
+    void this.computerUseGateway.stopAllSessions("Runtime closing");
     this.database.close();
   }
 }

@@ -12,7 +12,7 @@ export {
 export {
   type AudioTranscriptionRequest,
   type AudioTranscriptionResult,
-  formatTimecode,
+  formatAudioTimecode,
   type IAudioTranscriptionProvider,
   LocalWhisperTranscriptionProvider,
   parseTimecodeToSeconds,

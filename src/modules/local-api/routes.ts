@@ -14,6 +14,7 @@ import { CreateMemoryInputSchema, UpdateMemoryInputSchema } from "../memory-stor
 import { RegisterProjectInputSchema, UpdateProjectInputSchema } from "../project-registry/index.js";
 import { redactText } from "../security/index.js";
 import { handleStage4ApiRoute } from "./routes-stage4.js";
+import { handleStage5ApiRoute } from "./routes-stage5.js";
 import { readJsonBody, sendJson } from "./security.js";
 import type { SseBroker } from "./sse.js";
 
@@ -745,6 +746,11 @@ export async function handleApiRoute(
 
   // --- Stage 4 Autonomous Operations & Knowledge Intelligence routes ---
   if (await handleStage4ApiRoute(req, res, url, runtime)) {
+    return true;
+  }
+
+  // --- Stage 5 Local AI, Audiovisual, Semantic, Computer Use, Startup & Diagnostics routes ---
+  if (await handleStage5ApiRoute(req, res, url, runtime)) {
     return true;
   }
 

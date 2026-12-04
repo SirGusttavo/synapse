@@ -8,6 +8,7 @@ import type { IApprovalHandler } from "../modules/security/index.js";
 import { SynapseRuntime } from "../runtime/runtime.js";
 import { registerAutonomyAndDaemonCommands } from "./commands/daemon-commands.js";
 import { registerMemoryCommands } from "./commands/memory-commands.js";
+import { registerStage5Commands } from "./commands/stage5-commands.js";
 import { registerUiCommand } from "./commands/ui-command.js";
 import { registerProjectAndWorkCommands } from "./commands/work-commands.js";
 import { CliApprovalHandler } from "./prompts/cli-approval-handler.js";
@@ -789,6 +790,12 @@ export function createCliProgram(io: CliIo = DEFAULT_IO): {
   });
 
   registerAutonomyAndDaemonCommands(program, {
+    stdout: io.stdout,
+    stderr: io.stderr,
+    setExitCode,
+  });
+
+  registerStage5Commands(program, {
     stdout: io.stdout,
     stderr: io.stderr,
     setExitCode,

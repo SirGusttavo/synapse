@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
 import type { AutonomyMode, ScheduleJobKind, ScheduleKind } from "../../kernel/stage4-types.js";
+import type { WindowsStartupMode } from "../../kernel/stage5-types.js";
 import { DaemonProcessController } from "../../modules/autonomy/index.js";
 import { SynapseRuntime } from "../../runtime/runtime.js";
 
@@ -45,44 +46,58 @@ export function registerAutonomyAndDaemonCommands(program: Command, deps: Autono
     .option("-c, --config <path>", "Path to JSON/JSONC configuration file")
     .option("--mode <mode>", "Autonomy mode (OBSERVE, PREPARE, EXECUTE)", "OBSERVE")
     .option("--once", "Run startup recovery + a single scheduler tick and exit cleanly")
-    .action(async (opts: BaseOpts & { mode: AutonomyMode; once?: boolean }) => {
-      const runtime = createRuntime(opts);
-      try {
-        runtime.daemon.setAutonomyMode(opts.mode);
-        await runtime.daemon.start();
-        const runs = await runtime.daemon.tickOnce();
-        deps.stdout(
-          `SYNAPSE daemon running (pid=${process.pid}, mode=${opts.mode}, initialRuns=${runs.length})\n`,
-        );
+    .option("--boot-recovery", "Record Windows boot event and apply missed-run policies safely")
+    .option("--with-ui", "Hint flag indicating Workspace UI was requested on boot")
+    .action(
+      async (
+        opts: BaseOpts & {
+          mode: AutonomyMode;
+          once?: boolean;
+          bootRecovery?: boolean;
+          withUi?: boolean;
+        },
+      ) => {
+        const runtime = createRuntime(opts);
+        try {
+          runtime.daemon.setAutonomyMode(opts.mode);
+          if (opts.bootRecovery) {
+            runtime.windowsStartupManager.recordBootEvent(null);
+          }
+          await runtime.daemon.start();
+          const runs = await runtime.daemon.tickOnce();
+          deps.stdout(
+            `SYNAPSE daemon running (pid=${process.pid}, mode=${opts.mode}, initialRuns=${runs.length})\n`,
+          );
 
-        if (opts.once) {
-          await runtime.daemon.stop();
-          return;
+          if (opts.once) {
+            await runtime.daemon.stop();
+            return;
+          }
+
+          await new Promise<void>((resolve) => {
+            let stopping = false;
+            const shutdown = async () => {
+              if (stopping) return;
+              stopping = true;
+              process.off("SIGINT", onSig);
+              process.off("SIGTERM", onSig);
+              try {
+                await runtime.daemon.stop();
+              } finally {
+                resolve();
+              }
+            };
+            const onSig = () => {
+              void shutdown();
+            };
+            process.on("SIGINT", onSig);
+            process.on("SIGTERM", onSig);
+          });
+        } finally {
+          runtime.close();
         }
-
-        await new Promise<void>((resolve) => {
-          let stopping = false;
-          const shutdown = async () => {
-            if (stopping) return;
-            stopping = true;
-            process.off("SIGINT", onSig);
-            process.off("SIGTERM", onSig);
-            try {
-              await runtime.daemon.stop();
-            } finally {
-              resolve();
-            }
-          };
-          const onSig = () => {
-            void shutdown();
-          };
-          process.on("SIGINT", onSig);
-          process.on("SIGTERM", onSig);
-        });
-      } finally {
-        runtime.close();
-      }
-    });
+      },
+    );
 
   daemonCmd
     .command("start")
@@ -137,6 +152,76 @@ export function registerAutonomyAndDaemonCommands(program: Command, deps: Autono
             ? `Sinal SIGTERM enviado ao daemon SYNAPSE (pid=${status.pid}).\n`
             : `Não foi possível sinalizar o processo pid=${status.pid}.\n`,
         );
+      } finally {
+        runtime.close();
+      }
+    });
+
+  daemonCmd
+    .command("install-startup")
+    .description("Explicitly register optional per-user Windows logon startup (least privilege)")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("-c, --config <path>", "Path to JSON/JSONC configuration file")
+    .option("--mode <mode>", "Startup mode (DAEMON_ONLY or DAEMON_AND_UI)", "DAEMON_ONLY")
+    .option("--json", "Output structured JSON")
+    .action((opts: BaseOpts & { mode: WindowsStartupMode }) => {
+      const runtime = createRuntime(opts);
+      try {
+        const status = runtime.windowsStartupManager.installStartup({
+          mode: opts.mode,
+          cliPath: resolveCliMainPath(),
+        });
+        if (opts.json) {
+          deps.stdout(`${JSON.stringify(status, null, 2)}\n`);
+        } else {
+          deps.stdout(
+            `Windows startup installed: task=${status.taskName}, mode=${status.mode}, installed=${String(status.installed)}\n`,
+          );
+        }
+      } finally {
+        runtime.close();
+      }
+    });
+
+  daemonCmd
+    .command("uninstall-startup")
+    .description("Remove per-user Windows logon startup registration safely")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("-c, --config <path>", "Path to JSON/JSONC configuration file")
+    .option("--json", "Output structured JSON")
+    .action((opts: BaseOpts) => {
+      const runtime = createRuntime(opts);
+      try {
+        const status = runtime.windowsStartupManager.uninstallStartup();
+        if (opts.json) {
+          deps.stdout(`${JSON.stringify(status, null, 2)}\n`);
+        } else {
+          deps.stdout(
+            `Windows startup uninstalled: task=${status.taskName}, installed=${String(status.installed)}\n`,
+          );
+        }
+      } finally {
+        runtime.close();
+      }
+    });
+
+  daemonCmd
+    .command("startup-status")
+    .description("Check per-user Windows logon startup state and last boot status")
+    .option("-w, --workspace <dir>", "Workspace root directory")
+    .option("-c, --config <path>", "Path to JSON/JSONC configuration file")
+    .option("--json", "Output structured JSON")
+    .action((opts: BaseOpts) => {
+      const runtime = createRuntime(opts);
+      try {
+        const status = runtime.windowsStartupManager.getStatus();
+        if (opts.json) {
+          deps.stdout(`${JSON.stringify(status, null, 2)}\n`);
+        } else {
+          deps.stdout(
+            `Windows Startup (${status.taskName}): supported=${String(status.supported)}, installed=${String(status.installed)}, enabled=${String(status.enabled)}, mode=${status.mode}\n`,
+          );
+        }
       } finally {
         runtime.close();
       }

@@ -7,10 +7,14 @@ import type {
 } from "../../kernel/stage4-types.js";
 import type {
   SqliteBriefingRepository,
+  SqliteComputerUseRepository,
+  SqliteIntelligenceRepository,
   SqliteKnowledgeRepository,
   SqliteLearningRepository,
+  SqliteMediaRepository,
   SqliteResearchRepository,
   SqliteSchedulerRepository,
+  SqliteSemanticRepository,
 } from "../../storage/index.js";
 import type { ProviderManager } from "../agent-gateway/index.js";
 import type { ApprovalCenter, WorkEngine } from "../work-engine/index.js";
@@ -25,6 +29,10 @@ export interface DailyBriefingServiceOptions {
   workEngine: WorkEngine;
   approvalCenter: ApprovalCenter;
   providerManager: ProviderManager;
+  mediaRepository?: SqliteMediaRepository;
+  semanticRepository?: SqliteSemanticRepository;
+  computerUseRepository?: SqliteComputerUseRepository;
+  intelligenceRepository?: SqliteIntelligenceRepository;
   notificationCenter?: NotificationCenter;
   eventBus?: SynapseEventBus;
 }
@@ -191,6 +199,55 @@ export class DailyBriefingService {
       entityType: "work",
     }));
 
+    // Stage 5: Transcribed videos / audiovisual media processed in period
+    const mediaAssets = this.options.mediaRepository?.list({ since: periodStart, limit: 15 }) ?? [];
+    for (const m of mediaAssets) {
+      knowledge.push({
+        title: `[Mídia ${m.accessMode}] ${m.title}`,
+        detail: `${m.status} · ${m.segments.length} segmento(s) com timestamps${m.language ? ` · idioma=${m.language}` : ""}${m.analysis ? ` — ${m.analysis.executiveSummary.slice(0, 180)}` : ""}`,
+        sourceUrl: m.sourceUrl ?? undefined,
+        entityId: m.id,
+        entityType: "knowledge",
+      });
+    }
+
+    // Stage 5: Semantic vector index summary
+    const semanticEmbeddings = this.options.semanticRepository?.listEmbeddings() ?? [];
+    const indexedVectors = semanticEmbeddings.filter((e) => e.status === "INDEXED").length;
+    if (indexedVectors > 0) {
+      const firstModel = semanticEmbeddings[0]?.model ?? "local";
+      knowledge.push({
+        title: `Índice Semântico Híbrido (${indexedVectors} vetor(es))`,
+        detail: `Embeddings locais ativos (${firstModel}) combinados com SQLite FTS5.`,
+        entityType: "knowledge",
+      });
+    }
+
+    // Stage 5: Computer Use actions — strictly separate EXECUTED vs PENDING_APPROVAL proposals
+    const cuActions =
+      this.options.computerUseRepository?.listActions({ since: periodStart, limit: 20 }) ?? [];
+    const executedCu = cuActions.filter((a) => a.status === "COMPLETED");
+    const pendingCu = cuActions.filter((a) => a.status === "PENDING_APPROVAL");
+    for (const act of executedCu.slice(0, 6)) {
+      projects.push({
+        title: `[Browser/Desktop EXECUTADO] ${act.actionType}`,
+        detail: `Alvo: ${act.target} · verificação: ${act.verification?.passed ? "APROVADA" : "N/A"}${act.promptInjection.detected ? " · ALERTA prompt-injection isolado" : ""}`,
+        entityId: act.id,
+        entityType: "work",
+      });
+    }
+
+    // Stage 5: Long-term goals progress
+    const ltGoals = this.options.intelligenceRepository?.listLongTermGoals("ACTIVE") ?? [];
+    for (const lg of ltGoals.slice(0, 5)) {
+      studies.push({
+        title: `[Objetivo de Longo Prazo] ${lg.title}`,
+        detail: `Progresso verificado: ${lg.progressPercent}% (${lg.milestones.filter((m) => m.completed).length}/${lg.milestones.length} marcos concluídos).`,
+        entityId: lg.id,
+        entityType: "goal",
+      });
+    }
+
     const opportunities: BriefingEntry[] = knowledgeItems
       .filter((k) => k.relevanceScore >= 60 && k.extraction.practicalApplications.length > 0)
       .slice(0, 6)
@@ -208,6 +265,14 @@ export class DailyBriefingService {
         title: `Aprovação pendente: ${ap.operation}`,
         detail: `${ap.reason} (impacto: ${ap.expectedImpact})`,
         entityId: ap.id,
+        entityType: "approval",
+      });
+    }
+    for (const pcu of pendingCu.slice(0, 6)) {
+      attentionNeeded.push({
+        title: `[Proposta NÃO executada] ${pcu.actionType} (${pcu.riskLevel})`,
+        detail: `Alvo: ${pcu.target} — aguardando aprovação humana explícita (${pcu.error ?? "política Computer Use"}).`,
+        entityId: pcu.id,
         entityType: "approval",
       });
     }

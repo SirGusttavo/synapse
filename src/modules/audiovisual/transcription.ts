@@ -20,7 +20,7 @@ export const SUPPORTED_AUDIO_FORMATS: readonly AudioMediaFormat[] = [
   "flac",
 ];
 
-export function formatTimecode(seconds: number): string {
+export function formatAudioTimecode(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
   const hrs = Math.floor(safe / 3600);
   const mins = Math.floor((safe % 3600) / 60);
@@ -63,7 +63,7 @@ export function parseTranscriptToSegments(raw: string): AudioTranscriptSegment[]
         index: idx,
         startSeconds: startSec,
         endSeconds: endSec,
-        timecode: formatTimecode(startSec),
+        timecode: formatAudioTimecode(startSec),
         text,
         confidence: null,
         incomplete: /\[inaudible\]|\[unintelligible\]|\.\.\.\s*$/i.test(text),
@@ -85,7 +85,7 @@ export function parseTranscriptToSegments(raw: string): AudioTranscriptSegment[]
         index: segments.length,
         startSeconds: startSec,
         endSeconds: startSec + 15,
-        timecode: formatTimecode(startSec),
+        timecode: formatAudioTimecode(startSec),
         text: m[2].trim(),
         confidence: null,
         incomplete: /\[inaudible\]|\[unintelligible\]/i.test(m[2]),
@@ -354,7 +354,7 @@ export class LocalWhisperTranscriptionProvider implements IAudioTranscriptionPro
           index: idx,
           startSeconds: s.start,
           endSeconds: s.end,
-          timecode: formatTimecode(s.start),
+          timecode: formatAudioTimecode(s.start),
           text: s.text,
           confidence: null,
           incomplete: /\[inaudible\]/i.test(s.text),

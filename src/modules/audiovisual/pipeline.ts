@@ -20,7 +20,7 @@ import { extractStructuredKnowledge, type KnowledgePipeline } from "../knowledge
 import { redactText } from "../security/index.js";
 import type { AudioEnvironmentInspector } from "./environment.js";
 import {
-  formatTimecode,
+  formatAudioTimecode,
   type IAudioTranscriptionProvider,
   parseTranscriptToSegments,
   SUPPORTED_AUDIO_FORMATS,
@@ -92,7 +92,7 @@ function buildTimestampedChapters(
     const cleanText = redactText(seg.text).trim();
     const title = cleanText.length > 72 ? `${cleanText.slice(0, 69)}...` : cleanText;
     chapters.push({
-      timecode: seg.timecode || formatTimecode(seg.startSeconds),
+      timecode: seg.timecode || formatAudioTimecode(seg.startSeconds),
       startSeconds: seg.startSeconds,
       title,
       summary: cleanText.slice(0, 220),
