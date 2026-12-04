@@ -771,7 +771,9 @@ export class SqliteHandoffRepository implements IHandoffRepository {
   public listRunReceipts(orderId: string): RunReceiptRecord[] {
     try {
       const rows = this.db
-        .prepare("SELECT * FROM agent_run_receipts WHERE order_id = ? ORDER BY created_at DESC")
+        .prepare(
+          "SELECT * FROM agent_run_receipts WHERE order_id = ? ORDER BY created_at DESC, rowid DESC",
+        )
         .all(orderId) as unknown as RunReceiptRow[];
       return rows.map(mapReceipt);
     } catch (error) {
@@ -835,7 +837,9 @@ export class SqliteHandoffRepository implements IHandoffRepository {
   public listReviewVerdicts(orderId: string): ReviewVerdictRecord[] {
     try {
       const rows = this.db
-        .prepare("SELECT * FROM agent_review_verdicts WHERE order_id = ? ORDER BY created_at DESC")
+        .prepare(
+          "SELECT * FROM agent_review_verdicts WHERE order_id = ? ORDER BY created_at DESC, rowid DESC",
+        )
         .all(orderId) as unknown as ReviewVerdictRow[];
       return rows.map(mapVerdict);
     } catch (error) {
