@@ -81,12 +81,18 @@ function createTestPipeline(options?: {
 }
 
 describe("Integration — PowerShellAdapter, NodeProcessRunner and TaskManager", () => {
-  it("detects PowerShell on Windows and executes an allowlisted UTF-8 command end-to-end", async () => {
+  it("detects PowerShell (required on Windows, pwsh on POSIX) and executes an allowlisted UTF-8 command end-to-end", async () => {
     const { db, auditService, psAdapter, taskManager } = createTestPipeline();
 
     try {
       const detected = await psAdapter.detect();
-      expect(detected.available).toBe(true);
+      if (process.platform === "win32") {
+        expect(detected.available).toBe(true);
+      }
+      if (!detected.available) {
+        await expect(psAdapter.buildInvocation("Write-Output 'test'")).rejects.toThrow();
+        return;
+      }
       expect(detected.version).toBeTruthy();
 
       const outcome = await taskManager.submitAndRun({
@@ -110,15 +116,23 @@ describe("Integration — PowerShellAdapter, NodeProcessRunner and TaskManager",
     }
   });
 
-  it("captures stderr and non-zero exit codes faithfully from PowerShell", async () => {
+  it("captures stderr and non-zero exit codes faithfully from PowerShell when available", async () => {
     const approveOnce: IApprovalHandler = {
       async requestApproval() {
         return { approved: true, approvedBy: "test-operator" };
       },
     };
-    const { db, taskManager } = createTestPipeline({ approvalHandler: approveOnce });
+    const { db, psAdapter, taskManager } = createTestPipeline({ approvalHandler: approveOnce });
 
     try {
+      const detected = await psAdapter.detect();
+      if (process.platform === "win32") {
+        expect(detected.available).toBe(true);
+      }
+      if (!detected.available) {
+        return;
+      }
+
       const outcome = await taskManager.submitAndRun({
         toolName: "shell.exec",
         category: "shell",
@@ -138,15 +152,37 @@ describe("Integration — PowerShellAdapter, NodeProcessRunner and TaskManager",
     }
   });
 
-  it("enforces timeout and terminates child process tree cleanly", async () => {
+  it("enforces timeout and terminates child processes cleanly via NodeProcessRunner and PowerShell", async () => {
     const approveOnce: IApprovalHandler = {
       async requestApproval() {
         return { approved: true, approvedBy: "test-operator" };
       },
     };
-    const { db, taskManager } = createTestPipeline({ approvalHandler: approveOnce });
+    const { db, processRunner, psAdapter, taskManager } = createTestPipeline({
+      approvalHandler: approveOnce,
+    });
 
     try {
+      // Unconditional cross-platform NodeProcessRunner timeout check
+      const nodeTimeoutRes = await processRunner.run({
+        executable: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 15000)"],
+        cwd: process.cwd(),
+        timeoutMs: 600,
+        maxOutputBytes: 4_096,
+      });
+      expect(nodeTimeoutRes.status).toBe("timed_out");
+      expect(nodeTimeoutRes.durationMs).toBeLessThan(6_000);
+
+      // Real PowerShell timeout check (mandatory on Windows; also runs on Linux if pwsh is installed)
+      const detected = await psAdapter.detect();
+      if (process.platform === "win32") {
+        expect(detected.available).toBe(true);
+      }
+      if (!detected.available) {
+        return;
+      }
+
       const outcome = await taskManager.submitAndRun(
         {
           toolName: "shell.exec",

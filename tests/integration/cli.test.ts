@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manager, Agent Gateway)", () => {
-  it("executes authorized PowerShell commands, audits in SQLite, blocks denied commands and exposes status/config", async () => {
+  it("blocks denied commands, audits in SQLite, exposes status/config without secret leakage, and runs PowerShell when available", async () => {
     const ws = createTempWorkspace();
     fs.writeFileSync(
       path.join(ws, ".env"),
@@ -36,35 +36,35 @@ describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manag
       "utf8",
     );
 
-    // 1. Authorized execution via CLI
-    let out1 = "";
-    let err1 = "";
-    const code1 = await runCli(
-      [
-        "node",
-        "synapse",
-        "exec",
-        "Write-Output 'SYNAPSE CLI OK'",
-        "-w",
-        ws,
-        "--log-level",
-        "silent",
-      ],
-      {
-        stdout: (t) => {
-          out1 += t;
-        },
-        stderr: (t) => {
-          err1 += t;
-        },
+    // 1. Inspect status via CLI (all 21 tools registered + Agent Gateway default model gemini-3.8-flash!)
+    let statusJson = "";
+    const codeStatus = await runCli(["node", "synapse", "status", "-w", ws, "--json"], {
+      stdout: (t) => {
+        statusJson += t;
       },
-    );
+      stderr: () => {},
+    });
 
-    expect(code1).toBe(0);
-    expect(out1.trim()).toBe("SYNAPSE CLI OK");
-    expect(err1).toBe("");
+    expect(codeStatus).toBe(0);
+    const status = JSON.parse(statusJson) as {
+      shell: { available: boolean };
+      agent: { provider: string; defaultModel: string; store: boolean };
+      registeredTools: string[];
+      singleFileDeletePermission: string;
+    };
+    if (process.platform === "win32") {
+      expect(status.shell.available).toBe(true);
+    }
+    expect(status.agent.provider).toBe("gemini");
+    expect(status.agent.defaultModel).toBe("gemini-3.8-flash");
+    expect(status.agent.store).toBe(false);
+    expect(status.registeredTools).toHaveLength(21);
+    expect(status.registeredTools).toContain("shell.exec");
+    expect(status.registeredTools).toContain("file.create");
+    expect(status.registeredTools).toContain("git.commit");
+    expect(status.singleFileDeletePermission).toBe("HUMAN_APPROVAL");
 
-    // 2. Blocked command via CLI
+    // 2. Blocked command via CLI (cross-platform: PolicyEngine blocks before spawning shell)
     let out2 = "";
     let err2 = "";
     const code2 = await runCli(
@@ -92,7 +92,39 @@ describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manag
     expect(out2).toBe("");
     expect(err2).toContain("[DENIED]");
 
-    // 3. Query audit trail via CLI
+    // 3. Authorized PowerShell execution via CLI (mandatory on Windows; also runs on Linux if pwsh is installed)
+    let expectedAuditStatuses = ["DENIED"];
+    if (status.shell.available) {
+      let out1 = "";
+      let err1 = "";
+      const code1 = await runCli(
+        [
+          "node",
+          "synapse",
+          "exec",
+          "Write-Output 'SYNAPSE CLI OK'",
+          "-w",
+          ws,
+          "--log-level",
+          "silent",
+        ],
+        {
+          stdout: (t) => {
+            out1 += t;
+          },
+          stderr: (t) => {
+            err1 += t;
+          },
+        },
+      );
+
+      expect(code1).toBe(0);
+      expect(out1.trim()).toBe("SYNAPSE CLI OK");
+      expect(err1).toBe("");
+      expectedAuditStatuses = ["COMPLETED", "DENIED"];
+    }
+
+    // 4. Query audit trail via CLI
     let auditJson = "";
     const code3 = await runCli(["node", "synapse", "audit", "-w", ws, "--json"], {
       stdout: (t) => {
@@ -103,34 +135,8 @@ describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manag
 
     expect(code3).toBe(0);
     const events = JSON.parse(auditJson) as Array<{ status: string; operation: string }>;
-    expect(events).toHaveLength(2);
-    expect(events.map((e) => e.status).sort()).toEqual(["COMPLETED", "DENIED"]);
-
-    // 4. Inspect status via CLI (all 21 tools registered + Agent Gateway default model gemini-3.8-flash!)
-    let statusJson = "";
-    const code4 = await runCli(["node", "synapse", "status", "-w", ws, "--json"], {
-      stdout: (t) => {
-        statusJson += t;
-      },
-      stderr: () => {},
-    });
-
-    expect(code4).toBe(0);
-    const status = JSON.parse(statusJson) as {
-      shell: { available: boolean };
-      agent: { provider: string; defaultModel: string; store: boolean };
-      registeredTools: string[];
-      singleFileDeletePermission: string;
-    };
-    expect(status.shell.available).toBe(true);
-    expect(status.agent.provider).toBe("gemini");
-    expect(status.agent.defaultModel).toBe("gemini-3.8-flash");
-    expect(status.agent.store).toBe(false);
-    expect(status.registeredTools).toHaveLength(21);
-    expect(status.registeredTools).toContain("shell.exec");
-    expect(status.registeredTools).toContain("file.create");
-    expect(status.registeredTools).toContain("git.commit");
-    expect(status.singleFileDeletePermission).toBe("HUMAN_APPROVAL");
+    expect(events).toHaveLength(expectedAuditStatuses.length);
+    expect(events.map((e) => e.status).sort()).toEqual(expectedAuditStatuses);
 
     // 5. Inspect config via CLI (never leaks .env secrets)
     let configOut = "";

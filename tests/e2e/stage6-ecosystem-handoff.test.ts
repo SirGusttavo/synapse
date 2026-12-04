@@ -407,7 +407,9 @@ describe("Stage 6 End-to-End Verification — Ecosystem Scenarios A through F", 
     expect(ciContent).toContain("npm test");
     expect(ciContent).toContain("npm run build");
     expect(ciContent).toContain("scripts/audit-deps.mjs");
-    expect(ciContent).toContain("timeout-minutes: 15");
+    expect(ciContent).toContain("ubuntu-latest");
+    expect(ciContent).toContain("windows-latest");
+    expect(ciContent).toContain("timeout-minutes: 20");
 
     // Verify scripts/audit-deps.mjs exits 0 with 0 cycles
     const auditOut = execFileSync(

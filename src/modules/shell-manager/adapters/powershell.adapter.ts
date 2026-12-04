@@ -8,6 +8,8 @@ export interface PowerShellAdapterOptions {
   processRunner: IProcessRunner;
   preferred?: PreferredShell;
   executionPolicy?: "Bypass" | "RemoteSigned" | "Default";
+  /** Optional OS platform override (defaults to process.platform) for deterministic testing. */
+  platform?: NodeJS.Platform;
 }
 
 function buildWrappedPowerShellScript(command: string): string {
@@ -40,22 +42,32 @@ export class PowerShellAdapter implements IShellAdapter {
   private readonly processRunner: IProcessRunner;
   private readonly preferred: PreferredShell;
   private readonly executionPolicy: "Bypass" | "RemoteSigned" | "Default";
+  private readonly platform: NodeJS.Platform;
   private cachedDetection: ShellDetectionResult | null = null;
 
   constructor(options: PowerShellAdapterOptions) {
     this.processRunner = options.processRunner;
     this.preferred = options.preferred ?? "auto";
     this.executionPolicy = options.executionPolicy ?? "Bypass";
+    this.platform = options.platform ?? process.platform;
   }
 
   private getCandidates(): string[] {
-    if (this.preferred === "pwsh") {
-      return ["pwsh.exe"];
+    if (this.platform === "win32") {
+      if (this.preferred === "pwsh") {
+        return ["pwsh.exe"];
+      }
+      if (this.preferred === "powershell") {
+        return ["powershell.exe"];
+      }
+      return ["pwsh.exe", "powershell.exe"];
     }
+
+    // POSIX (Linux / macOS): PowerShell 7 binary is `pwsh` (no .exe suffix)
     if (this.preferred === "powershell") {
-      return ["powershell.exe"];
+      return ["powershell"];
     }
-    return ["pwsh.exe", "powershell.exe"];
+    return ["pwsh"];
   }
 
   public async detect(): Promise<ShellDetectionResult> {
@@ -100,7 +112,8 @@ export class PowerShellAdapter implements IShellAdapter {
     }
 
     const args: string[] = ["-NoProfile", "-NonInteractive"];
-    if (this.executionPolicy !== "Default") {
+    // -ExecutionPolicy is only supported by PowerShell on Windows; passing it on Linux/macOS causes exit failure
+    if (this.platform === "win32" && this.executionPolicy !== "Default") {
       args.push("-ExecutionPolicy", this.executionPolicy);
     }
     args.push("-Command", buildWrappedPowerShellScript(command));

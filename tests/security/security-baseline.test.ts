@@ -84,17 +84,30 @@ describe("Security Baseline — EnvSanitizer", () => {
 });
 
 describe("Security Baseline — WorkspaceGuard", () => {
-  it("blocks path traversal, UNC paths and detects sensitive files", () => {
+  it("blocks path traversal (POSIX & Windows separators), UNC paths, symlinks, and detects sensitive files", () => {
     const ws = createTempDir("synapse-ws-");
     const outside = createTempDir("synapse-out-");
 
     expect(isPathWithinWorkspace(ws, ".")).toBe(true);
     expect(isPathWithinWorkspace(ws, "src/index.ts")).toBe(true);
+    expect(isPathWithinWorkspace(ws, "src\\nested\\file.ts")).toBe(true);
     expect(isPathWithinWorkspace(ws, outside)).toBe(false);
+    expect(isPathWithinWorkspace(ws, "../outside")).toBe(false);
     expect(isPathWithinWorkspace(ws, "..\\outside")).toBe(false);
+    expect(isPathWithinWorkspace(ws, "src\\..\\..\\outside")).toBe(false);
     expect(isPathWithinWorkspace(ws, "\\\\server\\share\\file")).toBe(false);
+    expect(isPathWithinWorkspace(ws, "//server/share/file")).toBe(false);
+    if (process.platform !== "win32") {
+      expect(isPathWithinWorkspace(ws, "C:\\Windows\\System32")).toBe(false);
+    }
+
+    const linkPath = path.join(ws, "escape-link");
+    fs.symlinkSync(outside, linkPath, process.platform === "win32" ? "junction" : "dir");
+    expect(isPathWithinWorkspace(ws, linkPath)).toBe(false);
+    expect(isPathWithinWorkspace(ws, path.join(linkPath, "secret.txt"))).toBe(false);
 
     expect(() => assertWorkingDirectoryAllowed(ws, outside, false)).toThrow();
+    expect(() => assertWorkingDirectoryAllowed(ws, "..\\outside", false)).toThrow();
     expect(() => assertWorkingDirectoryAllowed(ws, "\\\\server\\share", true)).toThrow();
 
     expect(isSensitiveFilePath(path.join(ws, ".env"))).toBe(true);

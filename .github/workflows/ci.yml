@@ -19,10 +19,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Typecheck, Lint, Architecture Audit, Test & Build
+  static-quality:
+    name: Static Quality (Typecheck, Lint, Architecture Audit, Build)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -46,7 +46,42 @@ jobs:
       - name: Architecture & dependency cycle audit
         run: node scripts/audit-deps.mjs
 
-      - name: Run automated test suite
+      - name: Production build
+        run: npm run build
+
+  verify-matrix:
+    name: Test & Build (${{ matrix.os }})
+    needs: static-quality
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (>=22.13 for node:sqlite)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies cleanly
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint (Biome)
+        run: npm run lint
+
+      - name: Architecture & dependency cycle audit
+        run: node scripts/audit-deps.mjs
+
+      - name: Run full test suite (Unit, Integration, Security, E2E)
         run: npm test
         env:
           CI: "true"

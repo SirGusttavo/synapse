@@ -23,9 +23,24 @@ const SENSITIVE_CONFIG_PATTERNS: readonly RegExp[] = [
 ];
 
 const UNC_OR_DEVICE_PREFIX = /^[/\\]{2}/;
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:(?:[\\/]|$)/;
 
 function containsNullByte(value: string): boolean {
   return value.includes("\0");
+}
+
+function isWindowsDrivePath(rawPath: string): boolean {
+  return WINDOWS_DRIVE_PREFIX.test(rawPath);
+}
+
+function normalizeTargetForPlatform(rawPath: string): string {
+  // On POSIX, backslashes are valid filename characters, so a Windows-style traversal string
+  // such as "..\outside" would otherwise resolve inside workspaceDir. Normalize backslashes
+  // when checking workspace containment so mixed-separator traversal is blocked on every OS.
+  if (process.platform !== "win32" && rawPath.includes("\\")) {
+    return rawPath.replace(/\\/g, "/");
+  }
+  return rawPath;
 }
 
 function isUncOrDevicePath(rawPath: string, resolvedPath?: string): boolean {
@@ -197,8 +212,12 @@ export function isPathWithinWorkspace(workspaceDir: string, targetPath: string):
   if (containsNullByte(workspaceDir) || containsNullByte(targetPath)) {
     return false;
   }
-  const resolved = path.resolve(workspaceDir, targetPath);
-  if (isUncOrDevicePath(targetPath, resolved)) {
+  if (process.platform !== "win32" && isWindowsDrivePath(targetPath)) {
+    return false;
+  }
+  const normalizedTarget = normalizeTargetForPlatform(targetPath);
+  const resolved = path.resolve(workspaceDir, normalizedTarget);
+  if (isUncOrDevicePath(targetPath, resolved) || isUncOrDevicePath(normalizedTarget, resolved)) {
     return false;
   }
 
@@ -232,14 +251,18 @@ export function assertWorkingDirectoryAllowed(
     });
   }
 
-  const resolved = path.resolve(workspaceDir, candidateDir);
-  if (isUncOrDevicePath(candidateDir, resolved)) {
+  const normalizedCandidate = normalizeTargetForPlatform(candidateDir);
+  const resolved = path.resolve(workspaceDir, normalizedCandidate);
+  if (
+    isUncOrDevicePath(candidateDir, resolved) ||
+    isUncOrDevicePath(normalizedCandidate, resolved)
+  ) {
     throw new PolicyDeniedError("UNC and device paths are blocked by workspace policy", {
       details: { candidateDir, resolved },
     });
   }
 
-  const insideWorkspace = isPathWithinWorkspace(workspaceDir, resolved);
+  const insideWorkspace = isPathWithinWorkspace(workspaceDir, candidateDir);
 
   if (!insideWorkspace && !allowOutsideWorkspace) {
     throw new PolicyDeniedError(`Working directory escapes authorized workspace: ${resolved}`, {
@@ -266,15 +289,18 @@ export function inspectWorkspacePath(
     });
   }
 
-  const resolved = path.resolve(baseDir, targetPath);
-  if (isUncOrDevicePath(targetPath, resolved)) {
+  const normalizedTarget = normalizeTargetForPlatform(targetPath);
+  const resolved = path.resolve(baseDir, normalizedTarget);
+  if (isUncOrDevicePath(targetPath, resolved) || isUncOrDevicePath(normalizedTarget, resolved)) {
     throw new PolicyDeniedError("UNC and device paths are blocked by workspace policy", {
       details: { targetPath, resolved },
     });
   }
 
   const canonicalPath = resolveCanonicalPath(resolved);
-  const insideWorkspace = isPathWithinWorkspace(workspaceDir, resolved);
+  const insideWorkspace =
+    !(process.platform !== "win32" && isWindowsDrivePath(targetPath)) &&
+    isPathWithinWorkspace(workspaceDir, resolved);
 
   return {
     canonicalPath,

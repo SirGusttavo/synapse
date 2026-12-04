@@ -114,7 +114,14 @@ export function killProcessTree(pid: number | undefined): void {
     return;
   }
 
-  fallbackForceKill(pid);
+  // On POSIX, children are spawned in their own process group (detached: true),
+  // so killing -pid terminates the entire descendant process tree cleanly.
+  try {
+    process.kill(-pid, "SIGKILL");
+    return;
+  } catch {
+    fallbackForceKill(pid);
+  }
 }
 
 /**
@@ -159,6 +166,7 @@ export class NodeProcessRunner implements IProcessRunner {
         cwd: options.cwd,
         env: sanitizedEnv,
         shell: false,
+        detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });

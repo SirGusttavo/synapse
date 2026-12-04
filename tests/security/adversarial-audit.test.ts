@@ -285,9 +285,52 @@ describe("Adversarial Audit — ProcessRunner, PowerShellAdapter & TaskManager r
     ).rejects.toThrow(ExecutionError);
   });
 
-  it("prevents PowerShell try/catch breakout, detects non-terminating errors and kills Windows grandchild trees", async () => {
+  it("terminates grandchild process trees on timeout across platforms via NodeProcessRunner", async () => {
+    const runner = new NodeProcessRunner();
+    const spawnGrandchildScript = [
+      "const { spawn } = require('node:child_process');",
+      "const c = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], { stdio: 'ignore' });",
+      "console.log(c.pid);",
+      "setTimeout(() => {}, 20000);",
+    ].join(" ");
+
+    const res = await runner.run({
+      executable: process.execPath,
+      args: ["-e", spawnGrandchildScript],
+      cwd: process.cwd(),
+      timeoutMs: 1_500,
+      maxOutputBytes: 4_096,
+    });
+
+    expect(res.status).toBe("timed_out");
+    const grandchildPid = Number(res.stdout.trim());
+    expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 350));
+    let stillAlive = false;
+    try {
+      process.kill(grandchildPid, 0);
+      stillAlive = true;
+      process.kill(grandchildPid, "SIGKILL");
+    } catch {
+      stillAlive = false;
+    }
+    expect(stillAlive).toBe(false);
+  });
+
+  it("prevents PowerShell try/catch breakout, detects non-terminating errors and kills grandchild trees", async () => {
     const runner = new NodeProcessRunner();
     const ps = new PowerShellAdapter({ processRunner: runner, preferred: "auto" });
+    const detected = await ps.detect();
+
+    // On Windows, PowerShell MUST be available (never silently bypass on Windows)
+    if (process.platform === "win32") {
+      expect(detected.available).toBe(true);
+    }
+    if (!detected.available) {
+      await expect(ps.buildInvocation("Write-Output 'ok'")).rejects.toThrow();
+      return;
+    }
 
     // 1. try/catch breakout must fail cleanly with ParseException (never execute ESCAPED)
     const breakoutInv = await ps.buildInvocation(
@@ -317,9 +360,11 @@ describe("Adversarial Audit — ProcessRunner, PowerShellAdapter & TaskManager r
     expect(errRes.exitCode).toBe(1);
     expect(errRes.stderr).toContain("boom");
 
-    // 3. Real Windows grandchild process must be terminated on timeout
+    // 3. Real grandchild process spawned by PowerShell must be terminated on timeout
+    const startProcFlags =
+      process.platform === "win32" ? "-PassThru -WindowStyle Hidden" : "-PassThru";
     const treeInv = await ps.buildInvocation(
-      "$p = Start-Process node -ArgumentList '-e','setTimeout(()=>{},30000)' -PassThru -WindowStyle Hidden; Write-Output $p.Id; Start-Sleep -Seconds 20",
+      `$p = Start-Process node -ArgumentList '-e','setTimeout(()=>{},30000)' ${startProcFlags}; Write-Output $p.Id; Start-Sleep -Seconds 20`,
     );
     const treeRes = await runner.run({
       executable: treeInv.executable,
@@ -332,7 +377,7 @@ describe("Adversarial Audit — ProcessRunner, PowerShellAdapter & TaskManager r
     const grandchildPid = Number(treeRes.stdout.trim());
     expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
 
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 350));
     let stillAlive = false;
     try {
       process.kill(grandchildPid, 0);
