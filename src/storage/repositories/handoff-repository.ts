@@ -51,6 +51,7 @@ export interface IHandoffRepository {
   updateWorkOrderWithTransition(
     order: WorkOrderRecord,
     transition: HandoffTransitionRecord,
+    expectedFromStatus?: WorkOrderStatus,
   ): WorkOrderRecord;
 
   createRunReceipt(receipt: RunReceiptRecord): RunReceiptRecord;
@@ -60,6 +61,8 @@ export interface IHandoffRepository {
     verdict: ReviewVerdictRecord;
     updatedOrder: WorkOrderRecord;
     transition: HandoffTransitionRecord;
+    expectedFromStatus?: WorkOrderStatus;
+    expectedReviewCycleCount?: number;
   }): ReviewVerdictRecord;
   listReviewVerdicts(orderId: string): ReviewVerdictRecord[];
 
@@ -643,7 +646,21 @@ export class SqliteHandoffRepository implements IHandoffRepository {
     return this.listWorkOrders({ parentOrderId, limit: 200 });
   }
 
-  private updateWorkOrderRaw(order: WorkOrderRecord): void {
+  private updateWorkOrderRaw(
+    order: WorkOrderRecord,
+    cas?: { expectedFromStatus?: WorkOrderStatus; expectedReviewCycleCount?: number },
+  ): void {
+    const clauses = ["order_id = ?"];
+    const whereParams: Array<string | number> = [order.orderId];
+    if (cas?.expectedFromStatus) {
+      clauses.push("status = ?");
+      whereParams.push(cas.expectedFromStatus);
+    }
+    if (cas?.expectedReviewCycleCount !== undefined) {
+      clauses.push("review_cycle_count = ?");
+      whereParams.push(cas.expectedReviewCycleCount);
+    }
+
     const res = this.db
       .prepare(
         `UPDATE agent_work_orders SET
@@ -662,7 +679,7 @@ export class SqliteHandoffRepository implements IHandoffRepository {
           closure_summary = ?,
           updated_at = ?,
           closed_at = ?
-        WHERE order_id = ?`,
+        WHERE ${clauses.join(" AND ")}`,
       )
       .run(
         order.assignedTo,
@@ -680,20 +697,24 @@ export class SqliteHandoffRepository implements IHandoffRepository {
         order.closureSummary,
         order.updatedAt,
         order.closedAt,
-        order.orderId,
+        ...whereParams,
       );
     if (Number(res.changes) === 0) {
-      throw new HandoffError(`WorkOrder '${order.orderId}' not found during update`);
+      throw new HandoffError(
+        `Concurrent modification conflict or missing WorkOrder '${order.orderId}'`,
+        { details: { orderId: order.orderId, conflict: true } },
+      );
     }
   }
 
   public updateWorkOrderWithTransition(
     order: WorkOrderRecord,
     transition: HandoffTransitionRecord,
+    expectedFromStatus?: WorkOrderStatus,
   ): WorkOrderRecord {
     try {
       return this.runInTransaction(() => {
-        this.updateWorkOrderRaw(order);
+        this.updateWorkOrderRaw(order, { expectedFromStatus });
         this.insertTransitionRaw(transition);
         return order;
       });
@@ -765,9 +786,15 @@ export class SqliteHandoffRepository implements IHandoffRepository {
     verdict: ReviewVerdictRecord;
     updatedOrder: WorkOrderRecord;
     transition: HandoffTransitionRecord;
+    expectedFromStatus?: WorkOrderStatus;
+    expectedReviewCycleCount?: number;
   }): ReviewVerdictRecord {
     try {
       return this.runInTransaction(() => {
+        this.updateWorkOrderRaw(params.updatedOrder, {
+          expectedFromStatus: params.expectedFromStatus,
+          expectedReviewCycleCount: params.expectedReviewCycleCount,
+        });
         this.db
           .prepare(
             `INSERT INTO agent_review_verdicts (
@@ -791,7 +818,6 @@ export class SqliteHandoffRepository implements IHandoffRepository {
             params.verdict.requiresReexecution ? 1 : 0,
             params.verdict.createdAt,
           );
-        this.updateWorkOrderRaw(params.updatedOrder);
         this.insertTransitionRaw(params.transition);
         return params.verdict;
       });

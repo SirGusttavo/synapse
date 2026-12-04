@@ -248,8 +248,20 @@ export class HandoffLedgerService {
     return this.repository.listWorkOrders(filter);
   }
 
+  private assertOrderWriteAuthorized(actorId: string) {
+    const actor = this.actorRegistry.resolveVerifiedPrincipal(actorId);
+    if (actor.actorKind === "HUMAN") {
+      return actor;
+    }
+    return this.actorRegistry.assertAuthorized({
+      actorId: actor.actorId,
+      requiredScope: "propose:workorder",
+      requiredCapability: "synapse.workorder.update",
+    });
+  }
+
   public transitionWorkOrder(input: UpdateWorkOrderStatusInput): WorkOrderRecord {
-    const actor = this.actorRegistry.resolveVerifiedPrincipal(input.actorId);
+    const actor = this.assertOrderWriteAuthorized(input.actorId);
     const existing = this.repository.findWorkOrderById(input.orderId);
     if (!existing) {
       throw new HandoffError(`WorkOrder '${input.orderId}' not found`);
@@ -301,7 +313,11 @@ export class HandoffLedgerService {
       createdAt: now,
     };
 
-    const persisted = this.repository.updateWorkOrderWithTransition(updated, transition);
+    const persisted = this.repository.updateWorkOrderWithTransition(
+      updated,
+      transition,
+      existing.status,
+    );
     this.eventBus?.emit("handoff:order_updated", persisted);
     this.recordAudit("handoff.workorder.transition", actor.actorId, {
       orderId: persisted.orderId,
@@ -312,7 +328,7 @@ export class HandoffLedgerService {
   }
 
   public recordRunReceipt(input: RecordRunReceiptInput): RunReceiptRecord {
-    const actor = this.actorRegistry.resolveVerifiedPrincipal(input.actorId);
+    const actor = this.assertOrderWriteAuthorized(input.actorId);
     const existing = this.repository.findWorkOrderById(input.orderId);
     if (!existing) {
       throw new HandoffError(`WorkOrder '${input.orderId}' not found`);
@@ -320,6 +336,17 @@ export class HandoffLedgerService {
     if (existing.status === "CLOSED" || existing.status === "CANCELLED") {
       throw new HandoffError(
         `Cannot record RunReceipt for terminal WorkOrder '${existing.orderId}' (${existing.status})`,
+      );
+    }
+
+    const cleanSummary = redactText(input.resultsSummary.trim());
+    if (!cleanSummary) {
+      throw new ValidationError("RunReceipt resultsSummary cannot be empty");
+    }
+    const cleanErrors = (input.errors ?? []).map((e) => redactText(e.trim())).filter(Boolean);
+    if (input.checksPassed && cleanErrors.length > 0) {
+      throw new ValidationError(
+        "Inconsistent RunReceipt: cannot set checksPassed=true while reporting execution errors",
       );
     }
 
@@ -335,8 +362,8 @@ export class HandoffLedgerService {
       changedFiles: (input.changedFiles ?? []).map((f) => redactText(f)),
       commandsExecuted: (input.commandsExecuted ?? []).map((c) => redactText(c)),
       testsExecuted: (input.testsExecuted ?? []).map((t) => redactText(t)),
-      resultsSummary: redactText(input.resultsSummary),
-      errors: (input.errors ?? []).map((e) => redactText(e)),
+      resultsSummary: cleanSummary,
+      errors: cleanErrors,
       durationMs: Math.max(0, Math.round(input.durationMs ?? 0)),
       logRefs: (input.logRefs ?? []).map((l) => redactText(l)),
       evidenceRefs: (input.evidenceRefs ?? []).map((e) => redactText(e)),
@@ -426,6 +453,22 @@ export class HandoffLedgerService {
       );
     }
 
+    // Duplicate verdict guard: reject identical (orderId, receiptId, reviewerId, outcome) replay
+    const existingVerdicts = this.repository.listReviewVerdicts(existing.orderId);
+    const targetReceiptId = targetReceipt?.receiptId ?? null;
+    const isDuplicateVerdict = existingVerdicts.some(
+      (v) =>
+        v.receiptId === targetReceiptId &&
+        v.reviewerId.toLowerCase() === reviewer.actorId.toLowerCase() &&
+        v.outcome === input.outcome,
+    );
+    if (isDuplicateVerdict) {
+      throw new HandoffError(
+        `Duplicate ReviewVerdict rejected: reviewer '${reviewer.actorId}' already recorded '${input.outcome}' for receipt '${targetReceiptId ?? "none"}' on WorkOrder '${existing.orderId}'`,
+        { details: { orderId: existing.orderId, receiptId: targetReceiptId, duplicate: true } },
+      );
+    }
+
     const now = new Date().toISOString();
     const nextCycleCount = existing.reviewCycleCount + 1;
     let nextStatus: WorkOrderStatus;
@@ -487,6 +530,8 @@ export class HandoffLedgerService {
       verdict,
       updatedOrder,
       transition,
+      expectedFromStatus: existing.status,
+      expectedReviewCycleCount: existing.reviewCycleCount,
     });
 
     this.eventBus?.emit("handoff:verdict_recorded", verdict);
@@ -511,7 +556,7 @@ export class HandoffLedgerService {
    * (Alternatively, a HUMAN principal may explicitly close an ESCALATED_TO_HUMAN order with override.)
    */
   public closeWorkOrder(input: CloseWorkOrderInput): WorkOrderRecord {
-    const actor = this.actorRegistry.resolveVerifiedPrincipal(input.actorId);
+    const actor = this.assertOrderWriteAuthorized(input.actorId);
     const existing = this.repository.findWorkOrderById(input.orderId);
     if (!existing) {
       throw new HandoffError(`WorkOrder '${input.orderId}' not found`);
@@ -583,7 +628,11 @@ export class HandoffLedgerService {
       createdAt: now,
     };
 
-    const persisted = this.repository.updateWorkOrderWithTransition(closedOrder, transition);
+    const persisted = this.repository.updateWorkOrderWithTransition(
+      closedOrder,
+      transition,
+      existing.status,
+    );
     this.eventBus?.emit("handoff:order_updated", persisted);
     this.recordAudit("handoff.workorder.close", actor.actorId, {
       orderId: persisted.orderId,

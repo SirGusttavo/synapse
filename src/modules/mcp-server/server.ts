@@ -134,6 +134,23 @@ export class SynapseMcpServer {
     this.rateLimitMaxPerMinute = deps.rateLimitMaxPerMinute ?? 60;
     this.duplicateCallWindowMs = deps.duplicateCallWindowMs ?? 10_000;
     this.maxDuplicateCallsInWindow = deps.maxDuplicateCallsInWindow ?? 5;
+    // Security invariant: validate server-bound actor at construction and NEVER allow HUMAN binding over MCP STDIO
+    this.resolveBoundAgentPrincipal();
+  }
+
+  /**
+   * Resolves the server-bound ActorPrincipal on every request (enforcing immediate revocation
+   * and session expiry) and refuses HUMAN principals on the automated MCP STDIO transport.
+   */
+  private resolveBoundAgentPrincipal() {
+    const principal = this.deps.actorRegistry.resolveVerifiedPrincipal(this.deps.boundActorId);
+    if (principal.actorKind === "HUMAN") {
+      throw new PolicyDeniedError(
+        `MCP STDIO identity policy violation: HUMAN principal '${principal.actorId}' cannot be bound to an automated MCP STDIO session`,
+        { details: { actorId: principal.actorId, actorKind: principal.actorKind } },
+      );
+    }
+    return principal;
   }
 
   public async handleMessage(request: JsonRpcRequest): Promise<JsonRpcResponse | null> {
@@ -166,7 +183,8 @@ export class SynapseMcpServer {
 
     try {
       switch (request.method) {
-        case "initialize":
+        case "initialize": {
+          const bound = this.resolveBoundAgentPrincipal();
           return {
             jsonrpc: "2.0",
             id,
@@ -180,18 +198,22 @@ export class SynapseMcpServer {
               serverInfo: {
                 name: "synapse-mcp",
                 version: SYNAPSE_VERSION,
+                boundActorId: bound.actorId,
+                boundActorKind: bound.actorKind,
               },
               instructions:
                 "SYNAPSE Governed Local MCP Server (STDIO). Read AGENTS.md and docs/continuity/ before modifying work. HIGH/CRITICAL operations require HUMAN approval outside MCP.",
             },
           };
+        }
 
         case "ping":
+          this.resolveBoundAgentPrincipal();
           return { jsonrpc: "2.0", id, result: {} };
 
         case "tools/list": {
-          // Verify actor still valid on discovery
-          this.deps.actorRegistry.resolveVerifiedPrincipal(this.deps.boundActorId);
+          // Verify bound non-HUMAN actor still valid and not revoked/expired on discovery
+          this.resolveBoundAgentPrincipal();
           return {
             jsonrpc: "2.0",
             id,
@@ -207,6 +229,24 @@ export class SynapseMcpServer {
 
         case "tools/call": {
           const params = request.params ?? {};
+          // Reject any attempt by MCP client to inject/override actor identity or privileges in params
+          if (
+            "actorId" in params ||
+            "actorKind" in params ||
+            "scopes" in params ||
+            "capabilities" in params
+          ) {
+            this.recordAudit(
+              typeof params.name === "string" ? params.name : "unknown",
+              params,
+              "DENIED",
+              "Client attempted to inject actor identity/privileges in MCP tools/call params",
+              0,
+            );
+            throw new PolicyDeniedError(
+              "Identity spoofing denied: MCP clients cannot supply actorId, actorKind, scopes, or capabilities",
+            );
+          }
           const toolName = typeof params.name === "string" ? params.name : "";
           const rawArgs =
             params.arguments &&
@@ -232,7 +272,7 @@ export class SynapseMcpServer {
         }
 
         case "resources/list":
-          this.deps.actorRegistry.resolveVerifiedPrincipal(this.deps.boundActorId);
+          this.resolveBoundAgentPrincipal();
           return {
             jsonrpc: "2.0",
             id,
@@ -252,7 +292,7 @@ export class SynapseMcpServer {
         }
 
         case "prompts/list":
-          this.deps.actorRegistry.resolveVerifiedPrincipal(this.deps.boundActorId);
+          this.resolveBoundAgentPrincipal();
           return {
             jsonrpc: "2.0",
             id,
@@ -382,6 +422,7 @@ export class SynapseMcpServer {
 
     try {
       this.enforceRateAndFloodLimits(toolName, rawArgs);
+      this.resolveBoundAgentPrincipal();
       const principal = this.deps.actorRegistry.assertAuthorized({
         actorId: this.deps.boundActorId,
         requiredScope: descriptor.requiredScope,
@@ -463,7 +504,7 @@ export class SynapseMcpServer {
           if (entries.length >= input.maxEntries) return;
           for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
             if (entries.length >= input.maxEntries) return;
-            if (SKIPPED_DIRS.has(entry.name)) continue;
+            if (SKIPPED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
             const full = path.join(dir, entry.name);
             if (isSensitiveFilePath(full)) continue;
             const rel = path.relative(rootDir, full).replace(/\\/g, "/");
@@ -522,7 +563,7 @@ export class SynapseMcpServer {
           if (matches.length >= input.maxMatches) return;
           for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
             if (matches.length >= input.maxMatches) return;
-            if (SKIPPED_DIRS.has(entry.name)) continue;
+            if (SKIPPED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
             const full = path.join(dir, entry.name);
             if (isSensitiveFilePath(full)) continue;
             if (entry.isDirectory()) {
@@ -581,6 +622,9 @@ export class SynapseMcpServer {
         const args = ["diff", "--no-color"];
         if (input.staged) args.push("--staged");
         if (input.targetPath) {
+          if (input.targetPath.trim().startsWith("-")) {
+            throw new ValidationError("targetPath cannot begin with '-' (option injection guard)");
+          }
           this.assertSafeReadablePath(cwd, input.targetPath);
           args.push("--", input.targetPath);
         }
@@ -802,7 +846,7 @@ export class SynapseMcpServer {
   }
 
   private readResource(uri: string): { uri: string; mimeType: string; text: string } {
-    this.deps.actorRegistry.resolveVerifiedPrincipal(this.deps.boundActorId);
+    this.resolveBoundAgentPrincipal();
 
     if (uri === "synapse://status/summary") {
       return {
@@ -840,7 +884,7 @@ export class SynapseMcpServer {
     description: string;
     messages: Array<{ role: string; content: { type: string; text: string } }>;
   } {
-    this.deps.actorRegistry.resolveVerifiedPrincipal(this.deps.boundActorId);
+    this.resolveBoundAgentPrincipal();
     const descriptor = MCP_PROMPTS.find((p) => p.name === name);
     if (!descriptor) {
       throw new McpError(`Unknown MCP prompt '${name}'`);

@@ -247,6 +247,18 @@ export class ActorRegistry {
       );
     }
 
+    // Fail-closed bootstrap protection: once any HUMAN principal exists, registering a new HUMAN
+    // principal REQUIRES an explicit, server-verified HUMAN registrar (blocks unauthenticated bootstrap abuse).
+    if (input.actorKind === "HUMAN" && !registeredByActorId) {
+      const existingHumans = this.repository.listPrincipals("HUMAN");
+      if (existingHumans.length > 0) {
+        throw new PolicyDeniedError(
+          `Privilege escalation denied: registering HUMAN principal '${actorId}' requires explicit authorization from an existing verified HUMAN principal`,
+          { details: { actorId } },
+        );
+      }
+    }
+
     // If a non-bootstrap actor is registering another principal, enforce strict scope/privilege bounds
     if (registeredByActorId) {
       const registrar = this.resolveVerifiedPrincipal(registeredByActorId);

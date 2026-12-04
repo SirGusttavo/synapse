@@ -34,8 +34,15 @@ export function registerStage6Commands(program: Command, ctx: Stage6CommandConte
       });
 
       try {
-        // Validate bound actor exists and is active before serving
-        runtime.actorRegistry.resolveVerifiedPrincipal(opts.actor);
+        // Validate bound actor exists, is active, and is NOT HUMAN (MCP STDIO refuses HUMAN binding)
+        const bound = runtime.actorRegistry.resolveVerifiedPrincipal(opts.actor);
+        if (bound.actorKind === "HUMAN") {
+          ctx.stderr(
+            `[POLICY_DENIED] HUMAN principal '${bound.actorId}' cannot be bound to automated MCP STDIO server.\n`,
+          );
+          ctx.setExitCode(126);
+          return;
+        }
         const server = runtime.createMcpServer({ actorId: opts.actor });
         const transport = new McpStdioTransport({
           server,
