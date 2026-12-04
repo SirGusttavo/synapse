@@ -394,6 +394,10 @@ async function bootstrap() {
         state.lastProgressText = "[" + fmtTime(payload.timestamp) + "] " + payload.kind + ": " + payload.summary;
         updateStatusBar();
       }
+      // Read-only observational events must NOT trigger full view re-renders (avoids GET -> SSE -> GET loops)
+      if (type === "router:routed" || type === "diagnostics:completed" || type === "llm:stream") {
+        return;
+      }
       scheduleRefresh();
     },
     (online) => {
