@@ -47,7 +47,10 @@ async function launchCdpSession(chromeBin: string, startUrl: string): Promise<Cd
     [
       "--headless=new",
       "--disable-gpu",
+      "--disable-dev-shm-usage",
       "--no-sandbox",
+      "--no-first-run",
+      "--no-default-browser-check",
       "--disable-extensions",
       "--remote-debugging-port=0",
       "--window-size=1440,900",
@@ -60,7 +63,7 @@ async function launchCdpSession(chromeBin: string, startUrl: string): Promise<Cd
   const wsUrl = await new Promise<string>((resolve, reject) => {
     const timer = setTimeout(
       () => reject(new Error("Timed out waiting for Chrome DevTools WS")),
-      15_000,
+      45_000,
     );
     let stderrBuf = "";
     const onData = (chunk: Buffer) => {
@@ -303,7 +306,7 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
     const waitForCondition = async (
       predicate: () => boolean,
       label: string,
-      timeoutMs = 12_000,
+      timeoutMs = 25_000,
     ) => {
       const startedAt = Date.now();
       while (Date.now() - startedAt < timeoutMs) {
@@ -425,13 +428,16 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
       ?.id as string;
     expect(mutatingWorkId).toBeTruthy();
 
-    await clickSelector('[data-action="planner-run"]');
+    // Wait for Planner UI to switch to the newly created mutating work before clicking Run
+    await session.waitForText("Modificar README", 20_000);
+    await clickSelector('[data-action="planner-run"]', 15_000);
     await waitForCondition(
       () =>
         rt.workEngine
           .getWorkStatus(mutatingWorkId)
           .tasks.some((t) => t.status === "WAITING_APPROVAL"),
       "mutating task stops in WAITING_APPROVAL",
+      25_000,
     );
     expect(rt.approvalCenter.listPending().length).toBeGreaterThanOrEqual(1);
 

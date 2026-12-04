@@ -82,7 +82,7 @@ jobs:
         run: node scripts/audit-deps.mjs
 
       - name: Run full test suite (Unit, Integration, Security, E2E)
-        run: npm test
+        run: npm test -- --maxWorkers=2
         env:
           CI: "true"
 
