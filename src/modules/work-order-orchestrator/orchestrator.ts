@@ -1,5 +1,10 @@
 import crypto from "node:crypto";
-import { HandoffError, PolicyDeniedError, ValidationError, WorkError } from "../../kernel/errors.js";
+import {
+  HandoffError,
+  PolicyDeniedError,
+  ValidationError,
+  WorkError,
+} from "../../kernel/errors.js";
 import type { SynapseEventBus } from "../../kernel/events.js";
 import type { WorkApprovalRecord } from "../../kernel/stage3-types.js";
 import type {
@@ -11,11 +16,11 @@ import type {
   ReviewVerdictOutcome,
   ReviewVerdictRecord,
   RunReceiptRecord,
+  WorkOrderProgressSummary,
   WorkOrderRecord,
   WorkOrderStatus,
   WorkOrderWorkItemLink,
   WorkOrderWorkItemLinkRole,
-  WorkOrderProgressSummary,
 } from "../../kernel/stage6-types.js";
 import type { WorkPriority } from "../../kernel/work-types.js";
 import type { IHandoffRepository, WorkOrderQueryFilter } from "../../storage/index.js";
@@ -353,15 +358,23 @@ export class WorkOrderOrchestrator {
     if (!latestReceipt) {
       blockers.push("No RunReceipt recorded yet");
     } else if (!latestReceipt.checksPassed) {
-      blockers.push(`Latest RunReceipt '${latestReceipt.receiptId}' did not pass verification checks`);
+      blockers.push(
+        `Latest RunReceipt '${latestReceipt.receiptId}' did not pass verification checks`,
+      );
     }
 
     const latestVerdict = verdicts[0];
     if (!latestVerdict) {
       blockers.push("No independent ReviewVerdict recorded yet");
     } else if (latestVerdict.outcome !== "APPROVED") {
-      blockers.push(`Latest ReviewVerdict outcome is '${latestVerdict.outcome}' (requires APPROVED)`);
-    } else if (latestReceipt && latestVerdict.receiptId && latestVerdict.receiptId !== latestReceipt.receiptId) {
+      blockers.push(
+        `Latest ReviewVerdict outcome is '${latestVerdict.outcome}' (requires APPROVED)`,
+      );
+    } else if (
+      latestReceipt &&
+      latestVerdict.receiptId &&
+      latestVerdict.receiptId !== latestReceipt.receiptId
+    ) {
       blockers.push("Latest APPROVED ReviewVerdict does not match the newest RunReceipt");
     }
 

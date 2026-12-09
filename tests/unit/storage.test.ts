@@ -261,9 +261,9 @@ describe("SynapseDatabase and repositories", () => {
     },
   );
 
-  it("configures PRAGMA busy_timeout, applies ordered migrations [1..16], and creates indexes", () => {
+  it("configures PRAGMA busy_timeout, applies ordered migrations [1..17], and creates indexes", () => {
     expect(ALL_MIGRATIONS.map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
     ]);
 
     const database = new SynapseDatabase(":memory:");
@@ -280,7 +280,7 @@ describe("SynapseDatabase and repositories", () => {
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version ASC")
         .all() as Array<{ version: number; name: string }>;
       expect(appliedRows.map((r) => r.version)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
       ]);
 
       const indexRows = database.db
@@ -302,6 +302,8 @@ describe("SynapseDatabase and repositories", () => {
       expect(indexNames.has("idx_media_assets_sha256")).toBe(true);
       expect(indexNames.has("idx_knowledge_embeddings_status")).toBe(true);
       expect(indexNames.has("idx_cu_actions_session")).toBe(true);
+      expect(indexNames.has("idx_work_order_work_items_order")).toBe(true);
+      expect(indexNames.has("idx_work_order_work_items_work")).toBe(true);
     } finally {
       database.close();
     }
