@@ -64,6 +64,7 @@ export function registerUiCommand(program: Command, deps: UiCommandDeps): void {
         `${[
           "SYNAPSE Operational Workspace",
           `  URL:        ${info.url}`,
+          `  Launch URL: ${info.bootstrapUrl} (single-use)`,
           "  Host:       127.0.0.1 (loopback-only)",
           `  Workspace:  ${runtime.config.workspaceDir}`,
           "  Press Ctrl+C to stop.",
@@ -71,7 +72,7 @@ export function registerUiCommand(program: Command, deps: UiCommandDeps): void {
       );
 
       if (opts.open !== false) {
-        openBrowserBestEffort(info.url);
+        openBrowserBestEffort(info.bootstrapUrl);
       }
 
       await new Promise<void>((resolve) => {

@@ -1,8 +1,12 @@
 export { handleApiRoute } from "./routes.js";
 export {
+  type ApiMutationPolicySpec,
+  authorizeApiMutation,
+  type LocalApiAuthContext,
   LocalApiSecurity,
   MAX_JSON_BODY_BYTES,
   readJsonBody,
+  recordApiMutationAudit,
   sendError,
   sendJson,
 } from "./security.js";

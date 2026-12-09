@@ -1,18 +1,148 @@
 import crypto from "node:crypto";
 import type http from "node:http";
-import { LocalApiError, SynapseError } from "../../kernel/errors.js";
+import { LocalApiError, PolicyDeniedError, SynapseError } from "../../kernel/errors.js";
+import type { ActorKind, ActorPrincipal } from "../../kernel/stage6-types.js";
+import type { OperationCategory } from "../../kernel/types.js";
+import type { SynapseRuntime } from "../../runtime/runtime.js";
 import { redactText } from "../security/index.js";
 
 export const MAX_JSON_BODY_BYTES = 256 * 1024;
 const SESSION_COOKIE_NAME = "synapse_session";
+const DEFAULT_BOOTSTRAP_TTL_MS = 5 * 60_000;
+
+export interface LocalApiAuthContext {
+  actorId: string;
+  actorKind: ActorKind;
+  authMethod: "bearer" | "cookie";
+  principal: ActorPrincipal;
+}
+
+export interface ApiMutationPolicySpec {
+  operation: string;
+  category: OperationCategory;
+  input: Record<string, unknown>;
+  requiresHumanHighRisk?: boolean;
+}
+
+export function authorizeApiMutation(
+  runtime: SynapseRuntime,
+  auth: LocalApiAuthContext,
+  spec: ApiMutationPolicySpec,
+): void {
+  if (spec.requiresHumanHighRisk) {
+    const hasHumanAuthority =
+      auth.principal.actorKind === "HUMAN" &&
+      auth.principal.scopes.includes("approve:high_risk") &&
+      auth.principal.capabilities.includes("approval.decide.high_risk");
+    if (!hasHumanAuthority) {
+      runtime.auditService.record({
+        taskId: `api-${crypto.randomUUID().slice(0, 12)}`,
+        actor: auth.actorId,
+        operation: spec.operation,
+        category: spec.category,
+        workingDirectory: runtime.config.workspaceDir,
+        input: spec.input,
+        policyLevel: "HUMAN_APPROVAL",
+        policyDecision: "DENIED",
+        approvalStatus: "denied",
+        status: "DENIED",
+        exitCode: 1,
+        durationMs: 0,
+        errorSummary: `HUMAN principal with approve:high_risk required for '${spec.operation}'`,
+      });
+      throw new PolicyDeniedError(
+        `Operation '${spec.operation}' requires a server-verified HUMAN principal with 'approve:high_risk' authority`,
+        {
+          details: { operation: spec.operation, actorId: auth.actorId, actorKind: auth.actorKind },
+        },
+      );
+    }
+  }
+}
+
+export function recordApiMutationAudit(
+  runtime: SynapseRuntime,
+  auth: LocalApiAuthContext,
+  spec: ApiMutationPolicySpec,
+  status: "SUCCEEDED" | "FAILED" | "DENIED" = "SUCCEEDED",
+  errorSummary?: string | null,
+): void {
+  runtime.auditService.record({
+    taskId: `api-${crypto.randomUUID().slice(0, 12)}`,
+    actor: auth.actorId,
+    operation: spec.operation,
+    category: spec.category,
+    workingDirectory: runtime.config.workspaceDir,
+    input: spec.input,
+    policyLevel: spec.requiresHumanHighRisk ? "HUMAN_APPROVAL" : "AUTO",
+    policyDecision:
+      status === "DENIED" ? "DENIED" : spec.requiresHumanHighRisk ? "HUMAN_APPROVAL" : "AUTO",
+    approvalStatus:
+      status === "DENIED" ? "denied" : spec.requiresHumanHighRisk ? "approved" : "not_required",
+    status: status === "SUCCEEDED" ? "COMPLETED" : status,
+    exitCode: status === "SUCCEEDED" ? 0 : 1,
+    durationMs: 0,
+    errorSummary: errorSummary ?? null,
+  });
+}
 
 export class LocalApiSecurity {
   public readonly sessionToken: string;
   public readonly csrfToken: string;
+  private readonly bootstrapTokens = new Map<string, { expiresAt: number; consumed: boolean }>();
 
   constructor(options?: { sessionToken?: string; csrfToken?: string }) {
     this.sessionToken = options?.sessionToken ?? crypto.randomBytes(32).toString("hex");
     this.csrfToken = options?.csrfToken ?? crypto.randomBytes(24).toString("hex");
+  }
+
+  public issueBootstrapToken(ttlMs = DEFAULT_BOOTSTRAP_TTL_MS): string {
+    this.pruneExpiredBootstrapTokens();
+    const token = crypto.randomBytes(32).toString("hex");
+    this.bootstrapTokens.set(token, {
+      expiresAt: Date.now() + Math.max(1_000, ttlMs),
+      consumed: false,
+    });
+    return token;
+  }
+
+  public consumeBootstrapToken(rawToken: string): boolean {
+    const candidate = rawToken.trim();
+    if (!candidate) {
+      return false;
+    }
+    const now = Date.now();
+    this.pruneExpiredBootstrapTokens(now);
+    let matchedKey: string | null = null;
+    for (const [stored, state] of this.bootstrapTokens.entries()) {
+      if (this.safeEqual(candidate, stored) && !state.consumed && state.expiresAt > now) {
+        matchedKey = stored;
+      }
+    }
+    if (!matchedKey) {
+      return false;
+    }
+    const entry = this.bootstrapTokens.get(matchedKey);
+    if (!entry || entry.consumed || entry.expiresAt <= now) {
+      return false;
+    }
+    entry.consumed = true;
+    this.bootstrapTokens.delete(matchedKey);
+    return true;
+  }
+
+  private pruneExpiredBootstrapTokens(now = Date.now()): void {
+    for (const [key, state] of this.bootstrapTokens.entries()) {
+      if (state.consumed || state.expiresAt <= now) {
+        this.bootstrapTokens.delete(key);
+      }
+    }
+  }
+
+  public hasValidSessionCookie(req: http.IncomingMessage): boolean {
+    const cookies = this.parseCookies(req.headers.cookie);
+    const cookieVal = cookies.get(SESSION_COOKIE_NAME);
+    return Boolean(cookieVal && this.safeEqual(cookieVal, this.sessionToken));
   }
 
   private safeEqual(a: string, b: string): boolean {
@@ -79,7 +209,10 @@ export class LocalApiSecurity {
     return map;
   }
 
-  public authenticateApiRequest(req: http.IncomingMessage, port: number): void {
+  public authenticateApiRequest(
+    req: http.IncomingMessage,
+    port: number,
+  ): { authMethod: "bearer" | "cookie" } {
     this.assertLoopbackHost(req, port);
     this.assertAllowedOrigin(req, port);
 
@@ -91,15 +224,13 @@ export class LocalApiSecurity {
     if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
       const token = authHeader.slice("Bearer ".length).trim();
       if (this.safeEqual(token, this.sessionToken)) {
-        return;
+        return { authMethod: "bearer" };
       }
       throw new LocalApiError("Invalid session bearer token", 401);
     }
 
     // Option 2: Same-origin browser session cookie (+ mandatory X-Synapse-CSRF on mutating requests)
-    const cookies = this.parseCookies(req.headers.cookie);
-    const cookieVal = cookies.get(SESSION_COOKIE_NAME);
-    if (!cookieVal || !this.safeEqual(cookieVal, this.sessionToken)) {
+    if (!this.hasValidSessionCookie(req)) {
       throw new LocalApiError("Authentication required for local SYNAPSE API", 401);
     }
 
@@ -109,6 +240,7 @@ export class LocalApiSecurity {
         throw new LocalApiError("Missing or invalid X-Synapse-CSRF header", 403);
       }
     }
+    return { authMethod: "cookie" };
   }
 }
 

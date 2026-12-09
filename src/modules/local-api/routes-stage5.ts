@@ -5,7 +5,13 @@ import type { ModelTaskProfile } from "../../kernel/stage5-types.js";
 import type { SynapseRuntime } from "../../runtime/runtime.js";
 import { ALL_MODEL_TASK_PROFILES } from "../agent-gateway/index.js";
 import { CreateLongTermGoalSchema } from "../system-diagnostics/index.js";
-import { readJsonBody, sendJson } from "./security.js";
+import {
+  authorizeApiMutation,
+  type LocalApiAuthContext,
+  readJsonBody,
+  recordApiMutationAudit,
+  sendJson,
+} from "./security.js";
 
 function parseBody<T extends z.ZodType>(schema: T, raw: unknown): z.infer<T> {
   const parsed = schema.safeParse(raw);
@@ -112,7 +118,7 @@ const OpenSessionSchema = z
 const BrowserNavigateSchema = z
   .object({
     url: z.string().trim().min(4).max(2_000),
-    approvedByHuman: z.boolean().optional(),
+    approvalId: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 
@@ -121,7 +127,7 @@ const BrowserFillSchema = z
     selector: z.string().trim().min(1).max(300),
     value: z.string().max(4_000),
     labelHint: z.string().max(200).optional(),
-    approvedByHuman: z.boolean().optional(),
+    approvalId: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 
@@ -129,7 +135,13 @@ const BrowserClickSchema = z
   .object({
     selector: z.string().trim().min(1).max(300),
     labelHint: z.string().max(200).optional(),
-    approvedByHuman: z.boolean().optional(),
+    approvalId: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+
+const ApproveComputerUseActionSchema = z
+  .object({
+    note: z.string().max(500).optional(),
   })
   .strict();
 
@@ -167,6 +179,7 @@ export async function handleStage5ApiRoute(
   res: http.ServerResponse,
   url: URL,
   runtime: SynapseRuntime,
+  auth: LocalApiAuthContext,
 ): Promise<boolean> {
   const method = (req.method ?? "GET").toUpperCase();
   const pathname = url.pathname;
@@ -261,7 +274,15 @@ export async function handleStage5ApiRoute(
 
   if (pathname === "/api/media/process-file" && method === "POST") {
     const body = parseBody(ProcessMediaFileSchema, await readJsonBody(req));
+    const spec = {
+      operation: "api.media.process_file",
+      category: "file" as const,
+      input: { filePath: body.filePath, projectId: body.projectId ?? null },
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const asset = await runtime.audiovisualPipeline.processLocalMediaFile(body);
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 201, { asset });
     return true;
   }
@@ -312,14 +333,48 @@ export async function handleStage5ApiRoute(
 
   if (pathname === "/api/computer-use/policy" && method === "PATCH") {
     const body = parseBody(UpdateDomainPolicySchema, await readJsonBody(req));
+    const spec = {
+      operation: "api.computer_use.update_policy",
+      category: "system" as const,
+      input: body as Record<string, unknown>,
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const policy = runtime.computerUseGateway.updateDomainPolicy(body);
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 200, { policy });
+    return true;
+  }
+
+  const cuApproveMatch = /^\/api\/computer-use\/actions\/([^/]+)\/approve$/.exec(pathname);
+  if (cuApproveMatch && method === "POST") {
+    const actionId = decodeURIComponent(cuApproveMatch[1] ?? "");
+    const body = parseBody(ApproveComputerUseActionSchema, await readJsonBody(req));
+    const spec = {
+      operation: "api.computer_use.approve_action",
+      category: "system" as const,
+      input: { actionId },
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
+    const action = runtime.computerUseGateway.approvePendingAction({
+      actionId,
+      decidedBy: auth.actorId,
+      note: body.note,
+    });
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
+    sendJson(res, 200, { action });
     return true;
   }
 
   if (pathname === "/api/computer-use/sessions" && method === "POST") {
     const body = parseBody(OpenSessionSchema, await readJsonBody(req));
     const session = await runtime.computerUseGateway.openSession(body);
+    recordApiMutationAudit(runtime, auth, {
+      operation: "api.computer_use.open_session",
+      category: "system",
+      input: { sessionId: session.id, allowedDomains: session.allowedDomains },
+    });
     sendJson(res, 201, { session });
     return true;
   }
@@ -347,7 +402,7 @@ export async function handleStage5ApiRoute(
     if (op === "navigate") {
       const body = parseBody(BrowserNavigateSchema, await readJsonBody(req));
       const out = await runtime.computerUseGateway.navigate(sid, body.url, {
-        approvedByHuman: body.approvedByHuman,
+        approvalId: body.approvalId,
       });
       sendJson(res, 200, out);
       return true;
@@ -366,7 +421,7 @@ export async function handleStage5ApiRoute(
       const body = parseBody(BrowserFillSchema, await readJsonBody(req));
       const action = await runtime.computerUseGateway.fill(sid, body.selector, body.value, {
         labelHint: body.labelHint,
-        approvedByHuman: body.approvedByHuman,
+        approvalId: body.approvalId,
       });
       sendJson(res, 200, { action });
       return true;
@@ -375,7 +430,7 @@ export async function handleStage5ApiRoute(
       const body = parseBody(BrowserClickSchema, await readJsonBody(req));
       const action = await runtime.computerUseGateway.click(sid, body.selector, {
         labelHint: body.labelHint,
-        approvedByHuman: body.approvedByHuman,
+        approvalId: body.approvalId,
       });
       sendJson(res, 200, { action });
       return true;
@@ -388,7 +443,15 @@ export async function handleStage5ApiRoute(
   }
 
   if (pathname === "/api/computer-use/desktop/inspect" && method === "POST") {
+    const spec = {
+      operation: "api.computer_use.desktop_inspect",
+      category: "system" as const,
+      input: {},
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const out = await runtime.computerUseGateway.inspectDesktopWindows();
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 200, out);
     return true;
   }
@@ -401,13 +464,29 @@ export async function handleStage5ApiRoute(
 
   if (pathname === "/api/system/startup/install" && method === "POST") {
     const body = parseBody(InstallStartupSchema, await readJsonBody(req));
+    const spec = {
+      operation: "api.system.startup.install",
+      category: "system" as const,
+      input: { mode: body.mode ?? "DAEMON_ONLY" },
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const startup = runtime.windowsStartupManager.installStartup({ mode: body.mode });
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 200, { startup });
     return true;
   }
 
   if (pathname === "/api/system/startup/uninstall" && method === "POST") {
+    const spec = {
+      operation: "api.system.startup.uninstall",
+      category: "system" as const,
+      input: {},
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const startup = runtime.windowsStartupManager.uninstallStartup();
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 200, { startup });
     return true;
   }

@@ -485,7 +485,7 @@ export async function renderActivityView(container, ctx) {
       try {
         await apiRequest("/api/approvals/" + encodeURIComponent(aid) + "/decide", {
           method: "POST",
-          body: { decision, decidedBy: "human-operator", note: decision + " via Approval Center" },
+          body: { decision, note: decision + " via Approval Center" },
         });
         toast("Approval " + decision.toLowerCase());
         ctx.refresh();

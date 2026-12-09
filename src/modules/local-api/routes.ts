@@ -1,6 +1,11 @@
 import type http from "node:http";
 import { z } from "zod";
-import { LocalApiError, ValidationError } from "../../kernel/errors.js";
+import {
+  ApprovalDeniedError,
+  LocalApiError,
+  PolicyDeniedError,
+  ValidationError,
+} from "../../kernel/errors.js";
 import type {
   MemoryCategory,
   MemoryOrigin,
@@ -12,10 +17,16 @@ import { SaveProviderConfigSchema } from "../agent-gateway/index.js";
 import { NaturalCommandInputSchema } from "../command-analyzer/index.js";
 import { CreateMemoryInputSchema, UpdateMemoryInputSchema } from "../memory-store/index.js";
 import { RegisterProjectInputSchema, UpdateProjectInputSchema } from "../project-registry/index.js";
-import { redactText } from "../security/index.js";
+import { isReservedInternalCredentialKey, redactText } from "../security/index.js";
 import { handleStage4ApiRoute } from "./routes-stage4.js";
 import { handleStage5ApiRoute } from "./routes-stage5.js";
-import { readJsonBody, sendJson } from "./security.js";
+import {
+  authorizeApiMutation,
+  type LocalApiAuthContext,
+  readJsonBody,
+  recordApiMutationAudit,
+  sendJson,
+} from "./security.js";
 import type { SseBroker } from "./sse.js";
 
 const CreateWorkBodySchema = z
@@ -117,6 +128,7 @@ export async function handleApiRoute(
   url: URL,
   runtime: SynapseRuntime,
   sseBroker: SseBroker,
+  auth: LocalApiAuthContext,
 ): Promise<boolean> {
   const method = (req.method ?? "GET").toUpperCase();
   const pathname = url.pathname;
@@ -397,9 +409,14 @@ export async function handleApiRoute(
       const body = parseBody(ReasonBodySchema, raw);
       const work = runtime.workEngine.pauseWork(
         workId,
-        body.actor ?? "ui-operator",
+        auth.actorId,
         body.reason ?? "Paused from Workspace UI",
       );
+      recordApiMutationAudit(runtime, auth, {
+        operation: "api.work.pause",
+        category: "system",
+        input: { workId, reason: body.reason ?? null },
+      });
       sendJson(res, 200, { work, snapshot: runtime.workEngine.getWorkStatus(workId) });
       return true;
     }
@@ -408,9 +425,14 @@ export async function handleApiRoute(
       const body = parseBody(ReasonBodySchema, raw);
       const work = runtime.workEngine.cancelWork(
         workId,
-        body.actor ?? "ui-operator",
+        auth.actorId,
         body.reason ?? "Cancelled from Workspace UI",
       );
+      recordApiMutationAudit(runtime, auth, {
+        operation: "api.work.cancel",
+        category: "system",
+        input: { workId, reason: body.reason ?? null },
+      });
       sendJson(res, 200, { work, snapshot: runtime.workEngine.getWorkStatus(workId) });
       return true;
     }
@@ -425,21 +447,37 @@ export async function handleApiRoute(
     const action = taskActionMatch[3];
     const raw = await readJsonBody(req);
 
-    if (action === "approve") {
+    if (action === "approve" || action === "deny") {
       const body = parseBody(ReasonBodySchema, raw);
-      const task = runtime.workEngine.approveTask(workId, taskId, body.actor ?? "human-operator");
-      sendJson(res, 200, { task, snapshot: runtime.workEngine.getWorkStatus(workId) });
-      return true;
-    }
-    if (action === "deny") {
-      const body = parseBody(ReasonBodySchema, raw);
-      const task = runtime.workEngine.denyTask(
-        workId,
-        taskId,
-        body.actor ?? "human-operator",
-        body.reason ?? "Denied from Workspace UI",
-      );
-      sendJson(res, 200, { task, snapshot: runtime.workEngine.getWorkStatus(workId) });
+      if (body.actor && body.actor !== auth.actorId) {
+        throw new ApprovalDeniedError(
+          `Identity spoofing denied: client-supplied actor '${body.actor}' cannot override server-bound principal '${auth.actorId}'`,
+        );
+      }
+      const pending = runtime.approvalCenter
+        .listApprovals({ workId, status: "PENDING" })
+        .find((a) => a.taskId === taskId);
+      if (!pending) {
+        throw new ApprovalDeniedError(
+          `No pending ApprovalCenter request found for task '${taskId}' in work '${workId}'; direct WorkEngine bypass is forbidden`,
+        );
+      }
+      const decision = action === "approve" ? "APPROVED" : "DENIED";
+      const approval = runtime.approvalCenter.decide({
+        approvalId: pending.id,
+        decision,
+        decidedBy: auth.actorId,
+        note: body.reason ?? `${decision} via Workspace UI`,
+      });
+      recordApiMutationAudit(runtime, auth, {
+        operation: `api.work.task.${action}`,
+        category: "system",
+        input: { workId, taskId, approvalId: approval.id, decision },
+        requiresHumanHighRisk: true,
+      });
+      const snapshot = runtime.workEngine.getWorkStatus(workId);
+      const task = snapshot.tasks.find((t) => t.id === taskId) ?? null;
+      sendJson(res, 200, { task, approval, snapshot });
       return true;
     }
     if (action === "reconcile") {
@@ -448,9 +486,14 @@ export async function handleApiRoute(
         workId,
         taskId,
         body.decision,
-        body.actor ?? "human-operator",
+        auth.actorId,
         body.note ?? "",
       );
+      recordApiMutationAudit(runtime, auth, {
+        operation: "api.work.task.reconcile",
+        category: "system",
+        input: { workId, taskId, decision: body.decision },
+      });
       sendJson(res, 200, { task, snapshot: runtime.workEngine.getWorkStatus(workId) });
       return true;
     }
@@ -550,11 +593,22 @@ export async function handleApiRoute(
   if (method === "POST" && approvalDecideMatch) {
     const approvalId = decodeURIComponent(approvalDecideMatch[1] ?? "");
     const body = parseBody(DecideApprovalBodySchema, await readJsonBody(req));
+    if (body.decidedBy && body.decidedBy !== auth.actorId) {
+      throw new ApprovalDeniedError(
+        `Identity spoofing denied: client-supplied decidedBy '${body.decidedBy}' cannot override server-bound principal '${auth.actorId}'`,
+      );
+    }
     const approval = runtime.approvalCenter.decide({
       approvalId,
       decision: body.decision,
-      decidedBy: body.decidedBy ?? "human-operator",
+      decidedBy: auth.actorId,
       note: body.note,
+    });
+    recordApiMutationAudit(runtime, auth, {
+      operation: "api.approval.decide",
+      category: "system",
+      input: { approvalId, decision: body.decision },
+      requiresHumanHighRisk: auth.actorKind === "HUMAN",
     });
     sendJson(res, 200, { approval });
     return true;
@@ -639,7 +693,15 @@ export async function handleApiRoute(
 
   if (method === "POST" && pathname === "/api/providers") {
     const body = parseBody(SaveProviderConfigSchema, await readJsonBody(req));
+    const spec = {
+      operation: "api.provider.save",
+      category: "system" as const,
+      input: { id: body.id, type: body.type, enabled: body.enabled ?? true },
+      requiresHumanHighRisk: body.type === "gemini" || body.allowRemote === true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const provider = runtime.providerManager.saveProvider(body);
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 201, { provider });
     return true;
   }
@@ -647,7 +709,15 @@ export async function handleApiRoute(
   const providerIdMatch = /^\/api\/providers\/([^/]+)$/.exec(pathname);
   if (method === "DELETE" && providerIdMatch) {
     const id = decodeURIComponent(providerIdMatch[1] ?? "");
+    const spec = {
+      operation: "api.provider.delete",
+      category: "system" as const,
+      input: { id },
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const deleted = runtime.providerManager.removeProvider(id);
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 200, { deleted });
     return true;
   }
@@ -668,7 +738,15 @@ export async function handleApiRoute(
     }
     if (method === "POST" && action === "default") {
       const body = parseBody(SetDefaultProviderBodySchema, await readJsonBody(req));
+      const spec = {
+        operation: "api.provider.set_default",
+        category: "system" as const,
+        input: { id, defaultModel: body.defaultModel ?? null },
+        requiresHumanHighRisk: id === "gemini",
+      };
+      authorizeApiMutation(runtime, auth, spec);
       const provider = runtime.providerManager.setDefaultProvider(id, body.defaultModel);
+      recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
       sendJson(res, 200, { provider });
       return true;
     }
@@ -690,7 +768,27 @@ export async function handleApiRoute(
 
   if (method === "POST" && pathname === "/api/vault/credentials") {
     const body = parseBody(SaveCredentialBodySchema, await readJsonBody(req));
+    const spec = {
+      operation: "api.vault.set_credential",
+      category: "system" as const,
+      input: { key: body.key, providerId: body.providerId ?? null, label: body.label ?? null },
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
+    if (isReservedInternalCredentialKey(body.key)) {
+      recordApiMutationAudit(
+        runtime,
+        auth,
+        spec,
+        "DENIED",
+        `Reserved internal cryptographic credential key '${body.key}' cannot be modified via generic vault API`,
+      );
+      throw new PolicyDeniedError(
+        `Reserved internal cryptographic credential key '${body.key}' cannot be mutated via generic vault API`,
+      );
+    }
     const credential = runtime.credentialVault.setCredential(body);
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 201, { credential });
     return true;
   }
@@ -698,7 +796,27 @@ export async function handleApiRoute(
   const vaultDeleteMatch = /^\/api\/vault\/credentials\/([^/]+)$/.exec(pathname);
   if (method === "DELETE" && vaultDeleteMatch) {
     const key = decodeURIComponent(vaultDeleteMatch[1] ?? "");
+    const spec = {
+      operation: "api.vault.delete_credential",
+      category: "system" as const,
+      input: { key },
+      requiresHumanHighRisk: true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
+    if (isReservedInternalCredentialKey(key)) {
+      recordApiMutationAudit(
+        runtime,
+        auth,
+        spec,
+        "DENIED",
+        `Reserved internal cryptographic credential key '${key}' cannot be deleted via generic vault API`,
+      );
+      throw new PolicyDeniedError(
+        `Reserved internal cryptographic credential key '${key}' cannot be deleted via generic vault API`,
+      );
+    }
     const deleted = runtime.credentialVault.deleteCredential(key);
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 200, { deleted });
     return true;
   }
@@ -715,8 +833,13 @@ export async function handleApiRoute(
     const body = parseBody(CommitCommandProposalSchema, await readJsonBody(req));
     const result = await runtime.commandAnalyzer.commitProposal(body.analysisId, {
       approved: body.approved,
-      actor: body.actor ?? "human-operator",
+      actor: auth.actorId,
       title: body.title,
+    });
+    recordApiMutationAudit(runtime, auth, {
+      operation: "api.commands.commit",
+      category: "system",
+      input: { analysisId: body.analysisId, workId: result.work.id, approved: body.approved },
     });
     sendJson(res, 201, {
       work: result.work,
@@ -745,12 +868,12 @@ export async function handleApiRoute(
   }
 
   // --- Stage 4 Autonomous Operations & Knowledge Intelligence routes ---
-  if (await handleStage4ApiRoute(req, res, url, runtime)) {
+  if (await handleStage4ApiRoute(req, res, url, runtime, auth)) {
     return true;
   }
 
   // --- Stage 5 Local AI, Audiovisual, Semantic, Computer Use, Startup & Diagnostics routes ---
-  if (await handleStage5ApiRoute(req, res, url, runtime)) {
+  if (await handleStage5ApiRoute(req, res, url, runtime, auth)) {
     return true;
   }
 

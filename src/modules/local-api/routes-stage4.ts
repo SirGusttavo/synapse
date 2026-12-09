@@ -14,7 +14,13 @@ import {
   SubmitExerciseAnswerSchema,
 } from "../learning-intelligence/index.js";
 import { RegisterSourceInputSchema, RegisterTopicInputSchema } from "../research-engine/index.js";
-import { readJsonBody, sendJson } from "./security.js";
+import {
+  authorizeApiMutation,
+  type LocalApiAuthContext,
+  readJsonBody,
+  recordApiMutationAudit,
+  sendJson,
+} from "./security.js";
 
 const SetDaemonModeSchema = z
   .object({
@@ -63,6 +69,7 @@ export async function handleStage4ApiRoute(
   res: http.ServerResponse,
   url: URL,
   runtime: SynapseRuntime,
+  auth: LocalApiAuthContext,
 ): Promise<boolean> {
   const method = (req.method ?? "GET").toUpperCase();
   const pathname = url.pathname;
@@ -114,7 +121,15 @@ export async function handleStage4ApiRoute(
 
   if (method === "POST" && pathname === "/api/autonomy/daemon/mode") {
     const body = parseBody(SetDaemonModeSchema, await readJsonBody(req));
+    const spec = {
+      operation: "api.autonomy.daemon.set_mode",
+      category: "system" as const,
+      input: { mode: body.mode },
+      requiresHumanHighRisk: body.mode === "EXECUTE",
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const state = runtime.daemon.setAutonomyMode(body.mode as AutonomyMode);
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 200, { daemon: state });
     return true;
   }
@@ -135,7 +150,15 @@ export async function handleStage4ApiRoute(
 
   if (method === "PATCH" && pathname === "/api/resources/limits") {
     const body = parseBody(UpdateResourceLimitsSchema, await readJsonBody(req));
+    const spec = {
+      operation: "api.resources.update_limits",
+      category: "system" as const,
+      input: body as Record<string, unknown>,
+      requiresHumanHighRisk: body.allowPaidProviders === true,
+    };
+    authorizeApiMutation(runtime, auth, spec);
     const limits = runtime.resourceManager.updateLimits(body);
+    recordApiMutationAudit(runtime, auth, spec, "SUCCEEDED");
     sendJson(res, 200, { limits, snapshot: runtime.resourceManager.getSnapshot() });
     return true;
   }

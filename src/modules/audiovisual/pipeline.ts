@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { AudioProcessingError, ValidationError } from "../../kernel/errors.js";
+import { AudioProcessingError, PolicyDeniedError, ValidationError } from "../../kernel/errors.js";
 import type { SynapseEventBus } from "../../kernel/events.js";
 import type { ContentAccessMode } from "../../kernel/stage4-types.js";
 import type {
@@ -17,7 +17,13 @@ import type { SqliteMediaRepository, SqliteResearchRepository } from "../../stor
 import type { ProviderRouter } from "../agent-gateway/index.js";
 import type { ResourceManager } from "../autonomy/index.js";
 import { extractStructuredKnowledge, type KnowledgePipeline } from "../knowledge-pipeline/index.js";
-import { redactText } from "../security/index.js";
+import {
+  hasReparsePointInPathChain,
+  isPathWithinWorkspace,
+  isSensitiveFilePath,
+  redactText,
+  resolveCanonicalPath,
+} from "../security/index.js";
 import type { AudioEnvironmentInspector } from "./environment.js";
 import {
   formatAudioTimecode,
@@ -67,6 +73,9 @@ export interface AudiovisualPipelineOptions {
   providerRouter?: ProviderRouter;
   eventBus?: SynapseEventBus;
   maxMediaBytes?: number;
+  /** When configured, processLocalMediaFile enforces strict WorkspaceGuard containment. */
+  workspaceDir?: string;
+  resolveProjectRoot?: (projectId: string) => string;
 }
 
 function detectFormatFromPath(filePath: string): AudioMediaFormat {
@@ -244,7 +253,37 @@ export class AudiovisualPipeline {
    * local Whisper transcription, structured analysis, and KnowledgePipeline ingestion.
    */
   public async processLocalMediaFile(input: ProcessLocalMediaInput): Promise<MediaAssetRecord> {
-    const resolvedPath = path.resolve(input.filePath);
+    const allowedRoot =
+      input.projectId && this.options.resolveProjectRoot
+        ? this.options.resolveProjectRoot(input.projectId)
+        : this.options.workspaceDir;
+
+    let resolvedPath: string;
+    if (allowedRoot) {
+      const candidate = path.isAbsolute(input.filePath)
+        ? input.filePath
+        : path.resolve(allowedRoot, input.filePath);
+      if (
+        !isPathWithinWorkspace(allowedRoot, candidate) ||
+        hasReparsePointInPathChain(allowedRoot, candidate)
+      ) {
+        throw new PolicyDeniedError(
+          `Media file path '${redactText(input.filePath)}' escapes the authorized workspace boundary`,
+        );
+      }
+      resolvedPath = resolveCanonicalPath(candidate);
+      if (!isPathWithinWorkspace(allowedRoot, resolvedPath)) {
+        throw new PolicyDeniedError(
+          `Canonical media file path escapes the authorized workspace boundary`,
+        );
+      }
+      if (isSensitiveFilePath(resolvedPath)) {
+        throw new PolicyDeniedError("Access to sensitive files via media pipeline is denied");
+      }
+    } else {
+      resolvedPath = path.resolve(input.filePath);
+    }
+
     if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
       throw new ValidationError(`Media file not found: '${resolvedPath}'`);
     }
