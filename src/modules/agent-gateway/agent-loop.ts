@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { AgentConfig } from "../../config/schema.js";
 import { AgentLimitError, AgentProviderError } from "../../kernel/errors.js";
+import type { ModelRouteDecision, ModelTaskProfile } from "../../kernel/stage5-types.js";
 import type {
   AgentSessionRecord,
   AgentSessionStatus,
@@ -13,6 +14,24 @@ import type { ToolSchemaConverter } from "./schema-converter.js";
 import type { DispatchedToolCallOutcome, ToolCallDispatcher } from "./tool-dispatcher.js";
 import type { FunctionResultProtocolStep, TokenUsage } from "./types.js";
 
+export interface IAgentLoopProviderRouter {
+  route(
+    profile: ModelTaskProfile,
+    opts?: { providerId?: string; model?: string; requireToolCalling?: boolean },
+  ): Promise<ModelRouteDecision>;
+}
+
+export interface AgentLoopUsageEvent {
+  providerId: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  /** Explicit cost in USD when known (0 for local free models, null when unknown — never fabricated). */
+  estimatedCostUsd: number | null;
+}
+
 export interface AgentLoopOptions {
   sessionRepository: ISessionRepository;
   contextManager: ContextManager;
@@ -21,6 +40,8 @@ export interface AgentLoopOptions {
   dispatcher: ToolCallDispatcher;
   workspaceDir: string;
   agentConfig: AgentConfig;
+  providerRouter?: IAgentLoopProviderRouter;
+  onUsageRecorded?: (event: AgentLoopUsageEvent) => void;
 }
 
 export interface RunAgentPromptOptions {
@@ -55,6 +76,8 @@ export class AgentLoop {
   private readonly dispatcher: ToolCallDispatcher;
   private readonly workspaceDir: string;
   private readonly agentConfig: AgentConfig;
+  private providerRouter?: IAgentLoopProviderRouter;
+  private onUsageRecorded?: (event: AgentLoopUsageEvent) => void;
 
   constructor(options: AgentLoopOptions) {
     this.sessionRepository = options.sessionRepository;
@@ -64,6 +87,16 @@ export class AgentLoop {
     this.dispatcher = options.dispatcher;
     this.workspaceDir = options.workspaceDir;
     this.agentConfig = options.agentConfig;
+    this.providerRouter = options.providerRouter;
+    this.onUsageRecorded = options.onUsageRecorded;
+  }
+
+  public setProviderRouter(router: IAgentLoopProviderRouter): void {
+    this.providerRouter = router;
+  }
+
+  public setUsageRecorder(recorder: (event: AgentLoopUsageEvent) => void): void {
+    this.onUsageRecorded = recorder;
   }
 
   private getOrCreateSession(params: {
@@ -97,7 +130,7 @@ export class AgentLoop {
     const now = new Date().toISOString();
     const created: AgentSessionRecord = {
       id: crypto.randomUUID(),
-      provider: params.providerId ?? this.agentConfig.defaultProvider,
+      provider: params.providerId ?? this.gateway.getDefaultProviderId(),
       model: params.model ?? this.agentConfig.defaultModel,
       workspaceDir: this.workspaceDir,
       status: "ACTIVE",
@@ -120,10 +153,23 @@ export class AgentLoop {
     const systemInstruction =
       options.systemInstruction ?? buildDefaultSystemInstruction(this.workspaceDir);
 
+    let resolvedProviderId = options.providerId;
+    let resolvedModel = options.model;
+    if (!resolvedProviderId && !options.sessionId && this.providerRouter) {
+      const decision = await this.providerRouter.route("CODE_ANALYSIS", {
+        model: options.model,
+        requireToolCalling: true,
+      });
+      if (decision.providerId) {
+        resolvedProviderId = decision.providerId;
+        resolvedModel = options.model ?? decision.model ?? undefined;
+      }
+    }
+
     let session = this.getOrCreateSession({
       sessionId: options.sessionId,
-      providerId: options.providerId,
-      model: options.model,
+      providerId: resolvedProviderId,
+      model: resolvedModel,
     });
     const providerId = session.provider;
     const model = session.model;
@@ -204,6 +250,21 @@ export class AgentLoop {
         runUsage.outputTokens += turnResponse.usage.outputTokens;
         runUsage.thoughtTokens += turnResponse.usage.thoughtTokens;
         runUsage.totalTokens += turnResponse.usage.totalTokens;
+
+        if (this.onUsageRecorded && turnResponse.usage.totalTokens > 0) {
+          const providerMeta = this.gateway.getProviderMetadata(providerId);
+          const estimatedCostUsd =
+            providerMeta.locality === "local" && providerMeta.costClass === "free" ? 0 : null;
+          this.onUsageRecorded({
+            providerId,
+            model,
+            inputTokens: turnResponse.usage.inputTokens,
+            outputTokens: turnResponse.usage.outputTokens,
+            thoughtTokens: turnResponse.usage.thoughtTokens,
+            totalTokens: turnResponse.usage.totalTokens,
+            estimatedCostUsd,
+          });
+        }
 
         updateSessionState({
           totalInputTokens: session.totalInputTokens + turnResponse.usage.inputTokens,

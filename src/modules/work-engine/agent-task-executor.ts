@@ -4,7 +4,7 @@ import {
   PolicyDeniedError,
   SynapseError,
 } from "../../kernel/errors.js";
-import type { AgentLoop } from "../agent-gateway/index.js";
+import type { AgentLoop, IAgentLoopProviderRouter } from "../agent-gateway/index.js";
 import type { AuthorizedProjectWorkspace } from "../project-registry/index.js";
 import { redactText } from "../security/index.js";
 import type {
@@ -19,6 +19,7 @@ export interface AgentLoopTaskExecutorOptions {
   resolveAgentLoop: ProjectAgentLoopResolver;
   resolveWorkspace: (projectId: string) => AuthorizedProjectWorkspace;
   defaultProviderId?: string;
+  providerRouter?: IAgentLoopProviderRouter;
 }
 
 function buildTaskPrompt(request: WorkTaskExecutionRequest): string {
@@ -51,11 +52,17 @@ export class AgentLoopTaskExecutor implements IWorkTaskExecutor {
   private readonly resolveAgentLoop: ProjectAgentLoopResolver;
   private readonly resolveWorkspace: (projectId: string) => AuthorizedProjectWorkspace;
   private readonly defaultProviderId?: string;
+  private providerRouter?: IAgentLoopProviderRouter;
 
   constructor(options: AgentLoopTaskExecutorOptions) {
     this.resolveAgentLoop = options.resolveAgentLoop;
     this.resolveWorkspace = options.resolveWorkspace;
     this.defaultProviderId = options.defaultProviderId;
+    this.providerRouter = options.providerRouter;
+  }
+
+  public setProviderRouter(router: IAgentLoopProviderRouter): void {
+    this.providerRouter = router;
   }
 
   public async executeTask(request: WorkTaskExecutionRequest): Promise<WorkTaskExecutionOutcome> {
@@ -65,7 +72,22 @@ export class AgentLoopTaskExecutor implements IWorkTaskExecutor {
       request.task.assignedProvider && request.task.assignedProvider !== this.id
         ? request.task.assignedProvider
         : undefined;
-    const providerId = request.providerId ?? taskProvider ?? this.defaultProviderId;
+    let providerId = request.providerId ?? taskProvider;
+    let model = request.model;
+
+    if (!providerId && this.providerRouter) {
+      const decision = await this.providerRouter.route("CODE_ANALYSIS", {
+        model: request.model,
+        requireToolCalling: true,
+      });
+      if (decision.providerId) {
+        providerId = decision.providerId;
+        model = request.model ?? decision.model ?? undefined;
+      }
+    }
+    if (!providerId) {
+      providerId = this.defaultProviderId;
+    }
 
     let observedToolCalls = 0;
 
@@ -75,7 +97,7 @@ export class AgentLoopTaskExecutor implements IWorkTaskExecutor {
         systemInstruction: request.contextBundle.systemInstruction,
         workingDirectory: workspace.canonicalRootPath,
         providerId,
-        model: request.model,
+        model,
         maxIterations: request.maxIterations,
         signal: request.signal,
         onToolCallDispatched: () => {

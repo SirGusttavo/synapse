@@ -2,6 +2,8 @@ export {
   AgentLoop,
   type AgentLoopOptions,
   type AgentLoopResult,
+  type AgentLoopUsageEvent,
+  type IAgentLoopProviderRouter,
   type RunAgentPromptOptions,
 } from "./agent-loop.js";
 export {

@@ -4,7 +4,9 @@ import type { SynapseEventBus } from "../kernel/events.js";
 import {
   type AgentGateway,
   AgentLoop,
+  type AgentLoopUsageEvent,
   type ContextManager,
+  type IAgentLoopProviderRouter,
   ToolCallDispatcher,
   ToolSchemaConverter,
 } from "../modules/agent-gateway/index.js";
@@ -52,6 +54,8 @@ export interface ProjectExecutionScopeFactoryOptions {
   agentGateway: AgentGateway;
   globalPolicy: PolicyDocument | null;
   policyRegistry?: OperationPolicyRegistry;
+  providerRouter?: IAgentLoopProviderRouter;
+  onUsageRecorded?: (event: AgentLoopUsageEvent) => void;
 }
 
 /**
@@ -63,9 +67,31 @@ export interface ProjectExecutionScopeFactoryOptions {
 export class ProjectExecutionScopeFactory {
   private readonly options: ProjectExecutionScopeFactoryOptions;
   private readonly scopes = new Map<string, ProjectExecutionScope>();
+  private providerRouter?: IAgentLoopProviderRouter;
+  private onUsageRecorded?: (event: AgentLoopUsageEvent) => void;
 
   constructor(options: ProjectExecutionScopeFactoryOptions) {
     this.options = options;
+    this.providerRouter = options.providerRouter;
+    this.onUsageRecorded = options.onUsageRecorded;
+  }
+
+  public setProviderRouter(router: IAgentLoopProviderRouter): void {
+    this.providerRouter = router;
+    for (const scope of this.scopes.values()) {
+      scope.agentLoop.setProviderRouter(router);
+    }
+  }
+
+  public setUsageRecorder(recorder: (event: AgentLoopUsageEvent) => void): void {
+    this.onUsageRecorded = recorder;
+    for (const scope of this.scopes.values()) {
+      scope.agentLoop.setUsageRecorder(recorder);
+    }
+  }
+
+  public clearScopes(): void {
+    this.scopes.clear();
   }
 
   public getOrCreateScope(workspace: AuthorizedProjectWorkspace): ProjectExecutionScope {
@@ -159,6 +185,8 @@ export class ProjectExecutionScopeFactory {
       schemaConverter,
       agentConfig: config.agent,
       workspaceDir: workspace.canonicalRootPath,
+      providerRouter: this.providerRouter,
+      onUsageRecorded: this.onUsageRecorded,
     });
 
     const scope: ProjectExecutionScope = {

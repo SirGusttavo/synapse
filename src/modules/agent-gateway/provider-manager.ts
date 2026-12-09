@@ -198,6 +198,15 @@ export class ProviderManager {
       if (adapter) {
         this.gateway.registerProvider(adapter);
       }
+      if (record.isDefault) {
+        try {
+          this.gateway.setDefaultProvider(record.id);
+        } catch {
+          // Built-in provider may already be registered under a different lifecycle
+        }
+      }
+    } else {
+      this.gateway.unregisterProvider(record.id);
     }
     this.eventBus?.emit("provider:updated", record);
     return record;
@@ -217,29 +226,53 @@ export class ProviderManager {
         updatedAt: new Date().toISOString(),
       };
       this.repository.upsert(persisted);
+      if (persisted.enabled) {
+        const adapter = this.buildAdapter(persisted);
+        if (adapter) {
+          this.gateway.registerProvider(adapter);
+        }
+        try {
+          this.gateway.setDefaultProvider(persisted.id);
+        } catch {
+          // Ignore if provider has no live adapter registered
+        }
+      }
       this.eventBus?.emit("provider:updated", persisted);
       return persisted;
     }
 
     const updated = this.repository.setDefault(id);
+    const finalRecord: ProviderConfigRecord =
+      defaultModel !== undefined
+        ? {
+            ...updated,
+            defaultModel,
+            updatedAt: new Date().toISOString(),
+          }
+        : updated;
     if (defaultModel !== undefined) {
-      const withModel: ProviderConfigRecord = {
-        ...updated,
-        defaultModel,
-        updatedAt: new Date().toISOString(),
-      };
-      this.repository.upsert(withModel);
-      this.eventBus?.emit("provider:updated", withModel);
-      return withModel;
+      this.repository.upsert(finalRecord);
     }
-    this.eventBus?.emit("provider:updated", updated);
-    return updated;
+    if (finalRecord.enabled) {
+      const adapter = this.buildAdapter(finalRecord);
+      if (adapter) {
+        this.gateway.registerProvider(adapter);
+      }
+      try {
+        this.gateway.setDefaultProvider(finalRecord.id);
+      } catch {
+        // Ignore if provider has no live adapter registered
+      }
+    }
+    this.eventBus?.emit("provider:updated", finalRecord);
+    return finalRecord;
   }
 
   public removeProvider(id: string): boolean {
     if (id === "gemini") {
       throw new ValidationError("Built-in 'gemini' provider cannot be deleted; disable it instead");
     }
+    this.gateway.unregisterProvider(id);
     return this.repository.delete(id);
   }
 

@@ -223,12 +223,16 @@ export class SynapseRuntime {
   public readonly obsidianBridge: ObsidianBridgeService;
 
   private readonly database: SynapseDatabase;
+  private readonly policyEngine: PolicyEngine;
+  private readonly projectScopeFactory: ProjectExecutionScopeFactory;
 
   private constructor(params: {
     config: SynapseConfig;
     configFilePath: string | null;
     policyFilePath: string | null;
     database: SynapseDatabase;
+    policyEngine: PolicyEngine;
+    projectScopeFactory: ProjectExecutionScopeFactory;
     eventBus: SynapseEventBus;
     logger: Logger;
     auditService: AuditService;
@@ -283,6 +287,8 @@ export class SynapseRuntime {
     this.configFilePath = params.configFilePath;
     this.policyFilePath = params.policyFilePath;
     this.database = params.database;
+    this.policyEngine = params.policyEngine;
+    this.projectScopeFactory = params.projectScopeFactory;
     this.eventBus = params.eventBus;
     this.logger = params.logger;
     this.auditService = params.auditService;
@@ -488,13 +494,16 @@ export class SynapseRuntime {
       policyRegistry: options.policyRegistry,
     });
 
+    const defaultAgentTaskExecutor = options.workTaskExecutor
+      ? null
+      : new AgentLoopTaskExecutor({
+          resolveWorkspace: (projectId) => projectRegistry.resolveAuthorizedWorkspace(projectId),
+          resolveAgentLoop: (workspace) =>
+            projectScopeFactory.getOrCreateScope(workspace).agentLoop,
+          defaultProviderId: options.agentProvider ? defaultProvider.id : undefined,
+        });
     const workTaskExecutor: IWorkTaskExecutor =
-      options.workTaskExecutor ??
-      new AgentLoopTaskExecutor({
-        resolveWorkspace: (projectId) => projectRegistry.resolveAuthorizedWorkspace(projectId),
-        resolveAgentLoop: (workspace) => projectScopeFactory.getOrCreateScope(workspace).agentLoop,
-        defaultProviderId: defaultProvider.id,
-      });
+      options.workTaskExecutor ?? (defaultAgentTaskExecutor as AgentLoopTaskExecutor);
 
     const workEngine = new WorkEngine({
       projectRegistry,
@@ -530,13 +539,14 @@ export class SynapseRuntime {
       eventBus,
       hooks: {
         onTaskApproved: (workId, taskId, actor) => {
-          workEngine.approveTask(workId, taskId, actor);
+          workEngine.approveTask(workId, taskId, actor, { viaApprovalCenter: true });
         },
         onTaskDenied: (workId, taskId, actor, reason) => {
           workEngine.denyTask(workId, taskId, actor, reason);
         },
       },
     });
+    workEngine.setApprovalCenter(approvalCenter);
 
     const handoffLedger = new HandoffLedgerService({
       repository: handoffRepository,
@@ -557,29 +567,28 @@ export class SynapseRuntime {
 
     // Bridge WorkEvents and AuditEvents into sanitized execution:progress telemetry & ApprovalCenter
     eventBus.on("work:event", (ev) => {
-      if (
-        ev.eventType === "APPROVAL_REQUESTED" ||
-        (ev.eventType === "TASK_INTERRUPTED" && ev.payload.nextTaskStatus === "WAITING_APPROVAL")
-      ) {
-        const planTaskKey =
-          typeof ev.payload.planTaskKey === "string" ? ev.payload.planTaskKey : "work.task";
-        const reason =
-          typeof ev.payload.reason === "string"
-            ? ev.payload.reason
-            : "Task requires explicit human approval or reconciliation before continuing";
-        approvalCenter.requestApproval({
-          workId: ev.workId,
-          taskId: ev.taskId,
-          projectId: ev.projectId,
-          operation: `work.task:${planTaskKey}`,
-          affectedResources: [ev.projectId],
-          expectedImpact:
-            ev.eventType === "TASK_INTERRUPTED"
-              ? "Interrupted task with uncertain side effects requires reconciliation"
-              : "Controlled workspace task execution",
-          reason,
-          requestedBy: ev.actor,
-        });
+      if (ev.eventType === "TASK_INTERRUPTED" && ev.payload.nextTaskStatus === "WAITING_APPROVAL") {
+        const existingPending = approvalCenter
+          .listApprovals({ workId: ev.workId, status: "PENDING" })
+          .find((a) => a.taskId === ev.taskId);
+        if (!existingPending) {
+          const planTaskKey =
+            typeof ev.payload.planTaskKey === "string" ? ev.payload.planTaskKey : "work.task";
+          const reason =
+            typeof ev.payload.reason === "string"
+              ? ev.payload.reason
+              : "Task requires explicit human approval or reconciliation before continuing";
+          approvalCenter.requestApproval({
+            workId: ev.workId,
+            taskId: ev.taskId,
+            projectId: ev.projectId,
+            operation: `work.task:${planTaskKey}`,
+            affectedResources: [ev.projectId],
+            expectedImpact: "Interrupted task with uncertain side effects requires reconciliation",
+            reason,
+            requestedBy: ev.actor,
+          });
+        }
       }
 
       const kindMap: Partial<
@@ -659,6 +668,9 @@ export class SynapseRuntime {
     const resourceManager = new ResourceManager(resourceRepository);
     const autonomyGovernance = new AutonomyGovernance();
 
+    // Enforce allowPaidProviders: false centrally inside AgentGateway
+    agentGateway.setPaidAllowedCheck(() => resourceManager.getLimits().allowPaidProviders);
+
     const providerRouter = new ProviderRouter({
       providerManager,
       gateway: agentGateway,
@@ -666,6 +678,11 @@ export class SynapseRuntime {
       eventBus,
       allowPaidProviders: () => resourceManager.getLimits().allowPaidProviders,
     });
+
+    // Wire ProviderRouter across AgentLoop, ProjectExecutionScopeFactory, and AgentLoopTaskExecutor
+    agentLoop.setProviderRouter(providerRouter);
+    projectScopeFactory.setProviderRouter(providerRouter);
+    defaultAgentTaskExecutor?.setProviderRouter(providerRouter);
 
     // Register local-LLM-assisted strategies (deterministic remains default/fallback offline)
     planner.registerStrategy(new LlmAssistedPlanStrategy({ router: providerRouter }));
@@ -716,12 +733,17 @@ export class SynapseRuntime {
       resourceManager,
       providerRouter,
       eventBus,
+      workspaceDir: config.workspaceDir,
+      resolveProjectRoot: (projectId) =>
+        projectRegistry.resolveAuthorizedWorkspace(projectId).canonicalRootPath,
     });
 
     const computerUseGateway = new ComputerUseGateway({
       repository: computerUseRepository,
       screenshotsDir: path.join(config.workspaceDir, ".synapse", "screenshots"),
       approvalCenter,
+      actorRegistry,
+      auditService,
       resourceManager,
       eventBus,
       driverFactory: options.browserDriverFactory,
@@ -954,6 +976,8 @@ export class SynapseRuntime {
       configFilePath,
       policyFilePath: workspacePolicyResult.policyFilePath,
       database,
+      policyEngine,
+      projectScopeFactory,
       eventBus,
       logger,
       auditService,
@@ -1119,6 +1143,13 @@ export class SynapseRuntime {
       workEngine: this.workEngine,
       auditService: this.auditService,
       diagnosticsService: this.diagnosticsService,
+      policyEngine: this.policyEngine,
+      resolvePolicyEngine: (projectId) => {
+        if (!projectId) return this.policyEngine;
+        const ws = this.projectRegistry.resolveAuthorizedWorkspace(projectId);
+        return this.projectScopeFactory.getOrCreateScope(ws).policyEngine;
+      },
+      extraBlockedEnvPatterns: this.config.security.extraBlockedEnvPatterns,
       getSystemStatus: () => ({
         workspaceDir: this.config.workspaceDir,
         securityMode: this.config.security.mode,

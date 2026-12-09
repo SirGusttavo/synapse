@@ -1,4 +1,4 @@
-import { AgentProviderError } from "../../kernel/errors.js";
+import { AgentProviderError, PolicyDeniedError } from "../../kernel/errors.js";
 import type { IAgentProvider, ProviderTurnRequest, ProviderTurnResponse } from "./types.js";
 
 export interface AgentGatewayOptions {
@@ -7,6 +7,8 @@ export interface AgentGatewayOptions {
   maxRetries: number;
   retryBaseDelayMs?: number;
   retryOnTimeout?: boolean;
+  /** Server-side policy check determining whether cloud/paid providers may be invoked. Defaults to fail-closed (false). */
+  isPaidAllowed?: () => boolean;
 }
 
 function isRetryableError(error: unknown): boolean {
@@ -41,11 +43,12 @@ async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> 
 
 export class AgentGateway {
   private readonly providers = new Map<string, IAgentProvider>();
-  private readonly defaultProviderId: string;
+  private defaultProviderId: string;
   private readonly requestTimeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
   private readonly retryOnTimeout: boolean;
+  private paidAllowedCheck: () => boolean;
 
   constructor(options: AgentGatewayOptions) {
     this.defaultProviderId = options.defaultProvider.id;
@@ -53,11 +56,48 @@ export class AgentGateway {
     this.maxRetries = options.maxRetries;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 300;
     this.retryOnTimeout = options.retryOnTimeout ?? false;
+    this.paidAllowedCheck = options.isPaidAllowed ?? (() => false);
     this.providers.set(options.defaultProvider.id, options.defaultProvider);
   }
 
   public registerProvider(provider: IAgentProvider): void {
     this.providers.set(provider.id, provider);
+  }
+
+  public unregisterProvider(providerId: string): boolean {
+    const removed = this.providers.delete(providerId);
+    if (removed && this.defaultProviderId === providerId) {
+      const nextLocal = [...this.providers.values()].find(
+        (p) => p.metadata.locality === "local" && p.metadata.costClass === "free",
+      );
+      const fallback = nextLocal ?? [...this.providers.values()][0];
+      if (fallback) {
+        this.defaultProviderId = fallback.id;
+      }
+    }
+    return removed;
+  }
+
+  public getDefaultProviderId(): string {
+    return this.defaultProviderId;
+  }
+
+  public setDefaultProvider(providerId: string): void {
+    if (!this.providers.has(providerId)) {
+      throw new AgentProviderError(
+        `Cannot set default provider '${providerId}': provider is not registered`,
+        { details: { providerId, retryable: false } },
+      );
+    }
+    this.defaultProviderId = providerId;
+  }
+
+  public setPaidAllowedCheck(check: () => boolean): void {
+    this.paidAllowedCheck = check;
+  }
+
+  public isPaidAllowed(): boolean {
+    return this.paidAllowedCheck();
   }
 
   public getProvider(providerId?: string): IAgentProvider {
@@ -84,6 +124,21 @@ export class AgentGateway {
     providerId?: string,
   ): Promise<ProviderTurnResponse> {
     const provider = this.getProvider(providerId);
+    const isPaidOrCloud =
+      provider.metadata.locality === "cloud" || provider.metadata.costClass !== "free";
+    if (isPaidOrCloud && !this.paidAllowedCheck()) {
+      throw new PolicyDeniedError(
+        `Paid/cloud provider '${provider.id}' is blocked because allowPaidProviders is false. Configure a local provider or explicitly opt in to paid providers.`,
+        {
+          details: {
+            providerId: provider.id,
+            locality: provider.metadata.locality,
+            costClass: provider.metadata.costClass,
+            allowPaidProviders: false,
+          },
+        },
+      );
+    }
     let attempt = 0;
 
     while (true) {

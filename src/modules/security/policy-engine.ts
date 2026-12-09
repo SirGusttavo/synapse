@@ -112,6 +112,50 @@ export class PolicyEngine implements IPolicyEngine {
     return this.effectivePolicy;
   }
 
+  /**
+   * Synchronous non-interactive policy classification (workspace boundary + registry + .synapse/policy.jsonc overlay).
+   * Used by non-interactive surfaces (e.g. MCP STDIO) to enforce central PolicyEngine rules without duplicating logic.
+   */
+  public evaluate(request: OperationRequest): {
+    level: PermissionLevel;
+    reasons: string[];
+    detectedRisks: string[];
+  } {
+    const frozenRequest = snapshotRequest(request);
+    let canonicalWorkingDirectory: string;
+    let insideWorkspace: boolean;
+    try {
+      const validation = assertWorkingDirectoryAllowed(
+        this.workspaceDir,
+        frozenRequest.workingDirectory,
+        this.securityConfig.allowOutsideWorkspace,
+      );
+      canonicalWorkingDirectory = validation.canonicalPath;
+      insideWorkspace = validation.insideWorkspace;
+    } catch (error) {
+      const reason =
+        error instanceof PolicyDeniedError
+          ? error.message
+          : "Working directory failed workspace boundary validation";
+      return {
+        level: "DENIED",
+        reasons: [reason],
+        detectedRisks: ["workspace_escape"],
+      };
+    }
+
+    const classification = this.classifyOperation(
+      frozenRequest,
+      canonicalWorkingDirectory,
+      insideWorkspace,
+    );
+    return {
+      level: classification.level,
+      reasons: classification.reasons,
+      detectedRisks: classification.detectedRisks,
+    };
+  }
+
   public async evaluateAndAuthorize(
     taskId: string,
     request: OperationRequest,

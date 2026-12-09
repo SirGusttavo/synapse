@@ -3,16 +3,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { McpError, PolicyDeniedError, ValidationError } from "../../kernel/errors.js";
 import type { WorkOrderStatus } from "../../kernel/stage6-types.js";
+import type { OperationCategory, ToolExecutionContext } from "../../kernel/types.js";
 import { SYNAPSE_VERSION } from "../../kernel/version.js";
 import type { AuditService } from "../audit/index.js";
 import type { IProcessRunner } from "../execution-engine/index.js";
 import { NodeProcessRunner } from "../execution-engine/index.js";
+import { FileManager } from "../file-manager/index.js";
+import { buildSafeGitGlobalArgs, GitManager, inspectGitRepository } from "../git-manager/index.js";
 import type { ActorRegistry, HandoffLedgerService } from "../handoff-ledger/index.js";
 import type { ProjectRegistry } from "../project-registry/index.js";
 import {
   hasReparsePointInPathChain,
   isPathWithinWorkspace,
   isSensitiveFilePath,
+  type PolicyEngine,
   redactText,
   redactValue,
   resolveCanonicalPath,
@@ -71,6 +75,9 @@ export interface SynapseMcpServerDeps {
   auditService: AuditService;
   diagnosticsService: AutonomousDiagnosticsService;
   getSystemStatus: () => Record<string, unknown>;
+  policyEngine?: PolicyEngine;
+  resolvePolicyEngine?: (projectId?: string) => PolicyEngine | undefined;
+  extraBlockedEnvPatterns?: readonly string[];
   processRunner?: IProcessRunner;
   rateLimitMaxPerMinute?: number;
   duplicateCallWindowMs?: number;
@@ -78,7 +85,6 @@ export interface SynapseMcpServerDeps {
 }
 
 const MAX_OUTPUT_CHARS = 64_000;
-const SKIPPED_DIRS = new Set([".git", "node_modules", "dist", ".synapse"]);
 
 function truncateText(
   text: string,
@@ -435,9 +441,78 @@ export class SynapseMcpServer {
       return sanitized;
     } catch (error) {
       const msg = redactText(error instanceof Error ? error.message : String(error));
-      this.recordAudit(toolName, rawArgs, "FAILED", msg, Date.now() - startedAt);
+      const auditStatus = error instanceof PolicyDeniedError ? "DENIED" : "FAILED";
+      this.recordAudit(toolName, rawArgs, auditStatus, msg, Date.now() - startedAt);
       throw error;
     }
+  }
+
+  private assertCentralPolicy(params: {
+    projectId?: string;
+    workingDirectory: string;
+    toolName: string;
+    category: OperationCategory;
+    input: Record<string, unknown>;
+    actorId: string;
+  }): void {
+    const engine = params.projectId
+      ? (this.deps.resolvePolicyEngine?.(params.projectId) ?? this.deps.policyEngine)
+      : this.deps.policyEngine;
+    if (!engine) {
+      return;
+    }
+    const decision = engine.evaluate({
+      toolName: params.toolName,
+      category: params.category,
+      input: params.input,
+      workingDirectory: params.workingDirectory,
+      actor: params.actorId,
+    });
+    if (decision.level === "DENIED") {
+      throw new PolicyDeniedError(
+        `PolicyEngine denied MCP operation '${params.toolName}': ${decision.reasons.join("; ") || "blocked by policy"}`,
+        { details: { toolName: params.toolName, reasons: decision.reasons } },
+      );
+    }
+    if (decision.level === "HUMAN_APPROVAL") {
+      throw new PolicyDeniedError(
+        `MCP non-HUMAN agent cannot execute '${params.toolName}' requiring HUMAN_APPROVAL: ${decision.reasons.join("; ")}`,
+        { details: { toolName: params.toolName, reasons: decision.reasons } },
+      );
+    }
+  }
+
+  private buildToolContext(
+    workingDirectory: string,
+    actorId: string,
+    signal: AbortSignal,
+    timeoutMs = 15_000,
+    maxOutputBytes = 131_072,
+  ): ToolExecutionContext {
+    return {
+      taskId: `mcp-${crypto.randomUUID().slice(0, 12)}`,
+      actor: actorId,
+      workingDirectory,
+      timeoutMs,
+      maxOutputBytes,
+      signal,
+    };
+  }
+
+  private createScopedFileManager(rootDir: string): FileManager {
+    return new FileManager({
+      workspaceDir: rootDir,
+      allowOutsideWorkspace: false,
+    });
+  }
+
+  private createScopedGitManager(rootDir: string): GitManager {
+    return new GitManager({
+      processRunner: this.processRunner,
+      workspaceDir: rootDir,
+      allowOutsideWorkspace: false,
+      extraBlockedEnvPatterns: this.deps.extraBlockedEnvPatterns,
+    });
   }
 
   private parseZod<T>(
@@ -495,28 +570,39 @@ export class SynapseMcpServer {
       case "synapse.file.list": {
         const input = this.parseZod(McpFileListInputSchema, rawArgs);
         const rootDir = this.resolveTargetRoot(input.projectId);
-        const targetDir = this.assertSafeReadablePath(rootDir, input.path);
-        if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
-          throw new McpError(`Directory not found: '${input.path}'`);
+        this.assertCentralPolicy({
+          projectId: input.projectId,
+          workingDirectory: rootDir,
+          toolName: "file.list",
+          category: "file",
+          input: { path: input.path, recursive: input.recursive },
+          actorId,
+        });
+        const fileManager = this.createScopedFileManager(rootDir);
+        const res = await fileManager.listDirectory(
+          {
+            path: input.path,
+            recursive: input.recursive,
+            maxDepth: input.recursive ? 8 : 1,
+            maxEntries: input.maxEntries,
+          },
+          this.buildToolContext(rootDir, actorId, signal),
+        );
+        if (res.status !== "completed") {
+          throw new McpError(res.errorMessage ?? `Failed to list directory: '${input.path}'`);
         }
-        const entries: Array<{ path: string; kind: "file" | "directory"; sizeBytes: number }> = [];
-        const walk = (dir: string): void => {
-          if (entries.length >= input.maxEntries) return;
-          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (entries.length >= input.maxEntries) return;
-            if (SKIPPED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
-            const full = path.join(dir, entry.name);
-            if (isSensitiveFilePath(full)) continue;
-            const rel = path.relative(rootDir, full).replace(/\\/g, "/");
-            if (entry.isDirectory()) {
-              entries.push({ path: rel, kind: "directory", sizeBytes: 0 });
-              if (input.recursive) walk(full);
-            } else if (entry.isFile()) {
-              entries.push({ path: rel, kind: "file", sizeBytes: fs.statSync(full).size });
-            }
-          }
-        };
-        walk(targetDir);
+        const rawEntries = (res.data?.entries ?? []) as Array<{
+          path: string;
+          type: string;
+          sizeBytes?: number;
+        }>;
+        const entries = rawEntries
+          .filter((e) => e.type === "file" || e.type === "directory")
+          .map((e) => ({
+            path: e.path.replace(/\\/g, "/"),
+            kind: e.type as "file" | "directory",
+            sizeBytes: e.sizeBytes ?? 0,
+          }));
         return {
           root: input.projectId ? `project:${input.projectId}` : "workspace",
           count: entries.length,
@@ -527,27 +613,43 @@ export class SynapseMcpServer {
       case "synapse.file.read": {
         const input = this.parseZod(McpFileReadInputSchema, rawArgs);
         const rootDir = this.resolveTargetRoot(input.projectId);
-        const fullPath = this.assertSafeReadablePath(rootDir, input.path);
-        if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
-          throw new McpError(`File not found: '${input.path}'`);
+        this.assertCentralPolicy({
+          projectId: input.projectId,
+          workingDirectory: rootDir,
+          toolName: "file.read",
+          category: "file",
+          input: { path: input.path },
+          actorId,
+        });
+        const fileManager = this.createScopedFileManager(rootDir);
+        const res = await fileManager.readFile(
+          {
+            path: input.path,
+            startLine: input.startLine,
+            endLine: input.endLine,
+            maxBytes: input.maxBytes,
+          },
+          this.buildToolContext(
+            rootDir,
+            actorId,
+            signal,
+            15_000,
+            Math.max(input.maxBytes, 131_072),
+          ),
+        );
+        if (res.status !== "completed") {
+          throw new McpError(res.errorMessage ?? `File not found: '${input.path}'`);
         }
-        const rawBuffer = fs.readFileSync(fullPath);
-        const slice = rawBuffer.subarray(0, input.maxBytes);
-        let text = slice.toString("utf8");
-        const lines = text.split(/\r?\n/);
-        if (input.startLine || input.endLine) {
-          const s = Math.max(1, input.startLine ?? 1);
-          const e = Math.min(lines.length, input.endLine ?? lines.length);
-          text = lines.slice(s - 1, e).join("\n");
-        }
-        const redacted = redactText(text);
+        const redacted = redactText(res.stdout);
         const { text: finalContent, truncated } = truncateText(redacted);
         const injection = scanForPromptInjection(finalContent);
+        const totalBytes =
+          typeof res.data?.sizeBytes === "number" ? res.data.sizeBytes : finalContent.length;
         return {
           path: input.path,
           untrusted: true,
-          truncated: truncated || rawBuffer.length > input.maxBytes,
-          totalBytes: rawBuffer.length,
+          truncated: truncated || Boolean(res.data?.truncated),
+          totalBytes,
           promptInjection: injection,
           content: finalContent,
         };
@@ -556,61 +658,82 @@ export class SynapseMcpServer {
       case "synapse.file.search": {
         const input = this.parseZod(McpFileSearchInputSchema, rawArgs);
         const rootDir = this.resolveTargetRoot(input.projectId);
-        const targetDir = this.assertSafeReadablePath(rootDir, input.path);
-        const needle = input.query.toLowerCase();
-        const matches: Array<{ file: string; line: number; preview: string }> = [];
-        const walk = (dir: string): void => {
-          if (matches.length >= input.maxMatches) return;
-          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (matches.length >= input.maxMatches) return;
-            if (SKIPPED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
-            const full = path.join(dir, entry.name);
-            if (isSensitiveFilePath(full)) continue;
-            if (entry.isDirectory()) {
-              walk(full);
-            } else if (entry.isFile()) {
-              const stat = fs.statSync(full);
-              if (stat.size > 512_000) continue;
-              const content = fs.readFileSync(full, "utf8");
-              const lines = content.split(/\r?\n/);
-              for (let i = 0; i < lines.length && matches.length < input.maxMatches; i++) {
-                const lineText = lines[i] ?? "";
-                if (lineText.toLowerCase().includes(needle)) {
-                  matches.push({
-                    file: path.relative(rootDir, full).replace(/\\/g, "/"),
-                    line: i + 1,
-                    preview: redactText(lineText.trim().slice(0, 240)),
-                  });
-                }
-              }
-            }
-          }
+        this.assertCentralPolicy({
+          projectId: input.projectId,
+          workingDirectory: rootDir,
+          toolName: "file.search",
+          category: "file",
+          input: { path: input.path, query: input.query },
+          actorId,
+        });
+        const fileManager = this.createScopedFileManager(rootDir);
+        const res = await fileManager.searchContent(
+          {
+            path: input.path,
+            query: input.query,
+            regex: false,
+            caseSensitive: false,
+            maxResults: input.maxMatches,
+          },
+          this.buildToolContext(rootDir, actorId, signal),
+        );
+        if (res.status !== "completed") {
+          throw new McpError(res.errorMessage ?? `Search failed in '${input.path}'`);
+        }
+        const rawMatches = (res.data?.matches ?? []) as Array<{
+          path: string;
+          line: number;
+          preview: string;
+        }>;
+        const matches = rawMatches.map((m) => ({
+          file: m.path.replace(/\\/g, "/"),
+          line: m.line,
+          preview: redactText(m.preview.trim().slice(0, 240)),
+        }));
+        const previewConcat = matches.map((m) => m.preview).join("\n");
+        return {
+          query: input.query,
+          untrusted: true,
+          promptInjection: scanForPromptInjection(previewConcat),
+          count: matches.length,
+          matches,
         };
-        walk(targetDir);
-        return { query: input.query, untrusted: true, count: matches.length, matches };
       }
 
       case "synapse.git.status": {
         const input = this.parseZod(McpGitStatusInputSchema, rawArgs);
         const cwd = this.resolveTargetRoot(input.projectId);
-        const res = await this.processRunner.run({
-          executable: "git",
-          args: ["status", "--short", "--branch"],
-          cwd,
-          timeoutMs: 15_000,
-          maxOutputBytes: 65_536,
-          signal,
+        this.assertCentralPolicy({
+          projectId: input.projectId,
+          workingDirectory: cwd,
+          toolName: "git.status",
+          category: "git",
+          input: {},
+          actorId,
         });
-        const head = await this.processRunner.run({
-          executable: "git",
-          args: ["rev-parse", "HEAD"],
-          cwd,
-          timeoutMs: 10_000,
-          maxOutputBytes: 1_024,
-          signal,
-        });
+        const gitManager = this.createScopedGitManager(cwd);
+        const res = await gitManager.status(
+          {},
+          this.buildToolContext(cwd, actorId, signal, 15_000, 65_536),
+        );
+        if (res.errorMessage?.includes("Blocked dangerous repository-local Git configuration")) {
+          throw new PolicyDeniedError(res.errorMessage);
+        }
+        const safeGlobalArgs = buildSafeGitGlobalArgs();
+        const head =
+          res.status === "completed"
+            ? await this.processRunner.run({
+                executable: "git",
+                args: [...safeGlobalArgs, "rev-parse", "HEAD"],
+                cwd,
+                timeoutMs: 10_000,
+                maxOutputBytes: 1_024,
+                signal,
+                extraBlockedEnvPatterns: this.deps.extraBlockedEnvPatterns,
+              })
+            : { exitCode: 1, stdout: "" };
         return {
-          exitCode: res.exitCode,
+          exitCode: res.exitCode ?? 1,
           headCommit: head.exitCode === 0 ? head.stdout.trim() : null,
           status: redactText(res.stdout.trim()),
         };
@@ -619,26 +742,34 @@ export class SynapseMcpServer {
       case "synapse.git.diff": {
         const input = this.parseZod(McpGitDiffInputSchema, rawArgs);
         const cwd = this.resolveTargetRoot(input.projectId);
-        const args = ["diff", "--no-color"];
-        if (input.staged) args.push("--staged");
-        if (input.targetPath) {
-          if (input.targetPath.trim().startsWith("-")) {
-            throw new ValidationError("targetPath cannot begin with '-' (option injection guard)");
-          }
-          this.assertSafeReadablePath(cwd, input.targetPath);
-          args.push("--", input.targetPath);
+        if (input.targetPath?.trim().startsWith("-")) {
+          throw new ValidationError("targetPath cannot begin with '-' (option injection guard)");
         }
-        const res = await this.processRunner.run({
-          executable: "git",
-          args,
-          cwd,
-          timeoutMs: 20_000,
-          maxOutputBytes: 131_072,
-          signal,
+        this.assertCentralPolicy({
+          projectId: input.projectId,
+          workingDirectory: cwd,
+          toolName: "git.diff",
+          category: "git",
+          input: {
+            staged: input.staged,
+            paths: input.targetPath ? [input.targetPath] : undefined,
+          },
+          actorId,
         });
+        const gitManager = this.createScopedGitManager(cwd);
+        const res = await gitManager.diff(
+          {
+            staged: input.staged,
+            paths: input.targetPath ? [input.targetPath] : undefined,
+          },
+          this.buildToolContext(cwd, actorId, signal, 20_000, 131_072),
+        );
+        if (res.errorMessage?.includes("Blocked dangerous repository-local Git configuration")) {
+          throw new PolicyDeniedError(res.errorMessage);
+        }
         const { text: diff, truncated } = truncateText(redactText(res.stdout));
         return {
-          exitCode: res.exitCode,
+          exitCode: res.exitCode ?? 1,
           truncated,
           untrusted: true,
           promptInjection: scanForPromptInjection(diff),
@@ -649,13 +780,38 @@ export class SynapseMcpServer {
       case "synapse.git.log": {
         const input = this.parseZod(McpGitLogInputSchema, rawArgs);
         const cwd = this.resolveTargetRoot(input.projectId);
+        this.assertCentralPolicy({
+          projectId: input.projectId,
+          workingDirectory: cwd,
+          toolName: "git.log",
+          category: "git",
+          input: { limit: input.limit },
+          actorId,
+        });
+        const inspection = await inspectGitRepository(this.processRunner, cwd, signal);
+        if (inspection.configViolations.length > 0) {
+          const summary = inspection.configViolations
+            .map((v) => `${v.scope}:${v.key} (${v.reason})`)
+            .join("; ");
+          throw new PolicyDeniedError(
+            `Blocked dangerous repository-local Git configuration: ${summary}`,
+          );
+        }
+        const safeGlobalArgs = buildSafeGitGlobalArgs();
         const res = await this.processRunner.run({
           executable: "git",
-          args: ["log", `-n`, String(input.limit), "--pretty=format:%H|%h|%aI|%an|%s"],
+          args: [
+            ...safeGlobalArgs,
+            "log",
+            "-n",
+            String(input.limit),
+            "--pretty=format:%H|%h|%aI|%an|%s",
+          ],
           cwd,
           timeoutMs: 15_000,
           maxOutputBytes: 65_536,
           signal,
+          extraBlockedEnvPatterns: this.deps.extraBlockedEnvPatterns,
         });
         const commits = res.stdout
           .trim()
@@ -665,7 +821,13 @@ export class SynapseMcpServer {
             const [hash, shortHash, date, author, ...rest] = line.split("|");
             return { hash, shortHash, date, author, subject: redactText(rest.join("|")) };
           });
-        return { count: commits.length, commits };
+        const subjectConcat = commits.map((c) => c.subject).join("\n");
+        return {
+          count: commits.length,
+          untrusted: true,
+          promptInjection: scanForPromptInjection(subjectConcat),
+          commits,
+        };
       }
 
       case "synapse.work.list": {
@@ -813,6 +975,14 @@ export class SynapseMcpServer {
       case "synapse.verify.run": {
         const input = this.parseZod(McpVerifyRunInputSchema, rawArgs);
         const cwd = this.resolveTargetRoot(input.projectId);
+        this.assertCentralPolicy({
+          projectId: input.projectId,
+          workingDirectory: cwd,
+          toolName: "shell.exec",
+          category: "shell",
+          input: { command: `npm run ${input.check}` },
+          actorId,
+        });
         const npmCli = resolveNpmCliScript();
         if (!npmCli) {
           throw new McpError("Unable to locate npm-cli.js for shell-free verification execution");
@@ -824,6 +994,7 @@ export class SynapseMcpServer {
           timeoutMs: input.timeoutMs,
           maxOutputBytes: 262_144,
           signal,
+          extraBlockedEnvPatterns: this.deps.extraBlockedEnvPatterns,
         });
         const stdout = truncateText(redactText(res.stdout), 32_000);
         const stderr = truncateText(redactText(res.stderr), 16_000);
