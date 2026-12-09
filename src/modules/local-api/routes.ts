@@ -20,6 +20,7 @@ import { RegisterProjectInputSchema, UpdateProjectInputSchema } from "../project
 import { isReservedInternalCredentialKey, redactText } from "../security/index.js";
 import { handleStage4ApiRoute } from "./routes-stage4.js";
 import { handleStage5ApiRoute } from "./routes-stage5.js";
+import { handleStage6ApiRoute } from "./routes-stage6.js";
 import {
   authorizeApiMutation,
   type LocalApiAuthContext,
@@ -133,20 +134,38 @@ export async function handleApiRoute(
   const method = (req.method ?? "GET").toUpperCase();
   const pathname = url.pathname;
 
-  // --- SSE Real-time Observability ---
+  // --- SSE Real-time Observability (project/order scoped + Last-Event-ID replay) ---
   if (method === "GET" && pathname === "/api/events/stream") {
-    sseBroker.addClient(req, res);
+    const projectId = url.searchParams.get("projectId") ?? null;
+    const workOrderId = url.searchParams.get("workOrderId") ?? null;
+    const lastEventParam = url.searchParams.get("lastEventId");
+    const lastEventId =
+      lastEventParam && /^\d+$/.test(lastEventParam)
+        ? Number.parseInt(lastEventParam, 10)
+        : null;
+    sseBroker.addClient(req, res, { projectId, workOrderId, lastEventId });
     return true;
   }
 
   // --- Overview Dashboard ---
   if (method === "GET" && pathname === "/api/overview") {
+    const scopedProjectId = url.searchParams.get("projectId") ?? undefined;
     const projects = runtime.projectRegistry.listProjects({ includeArchived: true });
     const activeProjects = projects.filter((p) => p.status === "ACTIVE");
-    const works = runtime.workEngine.listWorks({ limit: 100 });
-    const pendingApprovals = runtime.approvalCenter.listPending();
+    const works = runtime.workEngine.listWorks({ projectId: scopedProjectId, limit: 100 });
+    const pendingApprovals = runtime.approvalCenter.listPending(scopedProjectId);
     const providers = runtime.providerManager.listProviders();
     const recentAudit = runtime.queryAudit({ limit: 20 });
+    const workOrders = runtime.workOrderOrchestrator.listWorkOrdersWithProgress({
+      projectId: scopedProjectId,
+      limit: 50,
+    });
+    const activeWorkOrders = workOrders.filter((wo) =>
+      ["OPEN", "ASSIGNED", "IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "ESCALATED_TO_HUMAN"].includes(
+        wo.order.status,
+      ),
+    );
+    const inReviewWorkOrders = workOrders.filter((wo) => wo.order.status === "IN_REVIEW");
 
     const worksByStatus: Record<string, number> = {};
     let pendingTasksCount = 0;
@@ -207,6 +226,9 @@ export async function handleApiRoute(
         worksCompleted: worksByStatus.COMPLETED ?? 0,
         pendingTasks: pendingTasksCount,
         pendingApprovals: pendingApprovals.length,
+        workOrdersTotal: workOrders.length,
+        workOrdersActive: activeWorkOrders.length,
+        workOrdersInReview: inReviewWorkOrders.length,
         providersConfigured: providers.length,
         providersAvailable: providers.filter((p) => p.lastHealth?.available).length,
       },
@@ -214,6 +236,7 @@ export async function handleApiRoute(
       activeWorks: activeWorks.slice(0, 10),
       blockedWorks,
       recentCompletedWorks: completedWorks,
+      recentWorkOrders: workOrders.slice(0, 8),
       pendingApprovals,
       providers,
       recentWorkEvents,
@@ -332,9 +355,16 @@ export async function handleApiRoute(
   const workIdMatch = /^\/api\/works\/([^/]+)$/.exec(pathname);
   if (method === "GET" && workIdMatch) {
     const id = decodeURIComponent(workIdMatch[1] ?? "");
+    const scopedProjectId = url.searchParams.get("projectId") ?? undefined;
     const snapshot = runtime.workEngine.getWorkStatus(id);
+    if (scopedProjectId && snapshot.work.projectId !== scopedProjectId) {
+      throw new PolicyDeniedError(
+        `Project isolation violation: WorkItem '${id}' belongs to project '${snapshot.work.projectId}', not '${scopedProjectId}'`,
+      );
+    }
     const approvals = runtime.approvalCenter.listApprovals({ workId: id });
-    sendJson(res, 200, { snapshot, approvals });
+    const workOrderId = runtime.workOrderOrchestrator.findWorkOrderIdForWorkItem(id);
+    sendJson(res, 200, { snapshot, approvals, workOrderId });
     return true;
   }
 
@@ -874,6 +904,11 @@ export async function handleApiRoute(
 
   // --- Stage 5 Local AI, Audiovisual, Semantic, Computer Use, Startup & Diagnostics routes ---
   if (await handleStage5ApiRoute(req, res, url, runtime, auth)) {
+    return true;
+  }
+
+  // --- Stage 6 / 6.4 WorkOrders, Lifecycle Orchestration, Actors & Event Replay routes ---
+  if (await handleStage6ApiRoute(req, res, url, runtime, sseBroker, auth)) {
     return true;
   }
 

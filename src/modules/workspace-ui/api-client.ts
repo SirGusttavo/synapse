@@ -99,17 +99,60 @@ export const ICONS = {
   media: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>',
   computer: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
   diagnostics: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2l3 7h7l-5.5 4 2 7L12 16l-6.5 4 2-7L2 9h7z"/></svg>',
+  workorders: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/><path d="m9 14 2 2 4-4"/></svg>',
   search: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>',
 };
 
-export function connectSse(onEvent, onStatus) {
+export function connectSse(onEvent, onStatus, getScope = () => ({})) {
   let source = null;
   let closed = false;
+  let lastEventId = null;
+  let hadDisconnect = false;
+  let reconnectTimer = null;
 
   const connect = () => {
     if (closed) return;
-    source = new EventSource("/api/events/stream");
-    source.addEventListener("connected", () => onStatus(true));
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (source) {
+      source.close();
+      source = null;
+    }
+    const scope = getScope() || {};
+    const qs = new URLSearchParams();
+    if (scope.projectId) qs.set("projectId", scope.projectId);
+    if (scope.workOrderId) qs.set("workOrderId", scope.workOrderId);
+    if (lastEventId !== null) qs.set("lastEventId", String(lastEventId));
+    const url = "/api/events/stream" + (qs.toString() ? "?" + qs.toString() : "");
+
+    source = new EventSource(url);
+    source.addEventListener("connected", (ev) => {
+      try {
+        const info = JSON.parse(ev.data);
+        if (typeof info.latestEventId === "number" && lastEventId === null) {
+          lastEventId = info.latestEventId;
+        }
+      } catch {
+        // Ignore malformed handshake metadata
+      }
+      const needsResync = hadDisconnect;
+      hadDisconnect = false;
+      onStatus(true, { resync: needsResync });
+    });
+    source.addEventListener("resync_required", (ev) => {
+      try {
+        const info = JSON.parse(ev.data);
+        if (typeof info.latestEventId === "number") {
+          lastEventId = info.latestEventId;
+        }
+      } catch {
+        // Ignore
+      }
+      onStatus(true, { resync: true });
+    });
+
     const types = [
       "execution:progress",
       "work:event",
@@ -134,9 +177,17 @@ export function connectSse(onEvent, onStatus) {
       "startup:updated",
       "goal:updated",
       "diagnostics:completed",
+      "handoff:order_updated",
+      "handoff:receipt_recorded",
+      "handoff:verdict_recorded",
+      "obsidian:synced",
+      "operational:lifecycle",
     ];
     for (const t of types) {
       source.addEventListener(t, (ev) => {
+        if (ev.lastEventId && /^\\d+$/.test(ev.lastEventId)) {
+          lastEventId = Number.parseInt(ev.lastEventId, 10);
+        }
         try {
           onEvent(t, JSON.parse(ev.data));
         } catch {
@@ -145,18 +196,27 @@ export function connectSse(onEvent, onStatus) {
       });
     }
     source.onerror = () => {
-      onStatus(false);
+      hadDisconnect = true;
+      onStatus(false, { resync: false });
       source.close();
       if (!closed) {
-        setTimeout(connect, 3000);
+        reconnectTimer = setTimeout(connect, 3000);
       }
     };
   };
 
   connect();
-  return () => {
-    closed = true;
-    if (source) source.close();
+  return {
+    reconnect() {
+      lastEventId = null;
+      hadDisconnect = true;
+      connect();
+    },
+    close() {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (source) source.close();
+    },
   };
 }
 `;

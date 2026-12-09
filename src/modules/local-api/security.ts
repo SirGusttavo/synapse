@@ -297,8 +297,10 @@ export function sendError(res: http.ServerResponse, error: unknown): void {
       VALIDATION_ERROR: 400,
       POLICY_DENIED: 403,
       APPROVAL_DENIED: 403,
+      IDENTITY_ERROR: 403,
       PROJECT_ERROR: 400,
       WORK_ERROR: 400,
+      HANDOFF_ERROR: 400,
       PLANNER_ERROR: 400,
       MEMORY_ERROR: 400,
       VAULT_ERROR: 503,
@@ -312,7 +314,11 @@ export function sendError(res: http.ServerResponse, error: unknown): void {
       LEARNING_ERROR: 400,
       RESOURCE_LIMIT_ERROR: 429,
     };
-    const httpStatus = statusMap[error.code] ?? 500;
+    const isConflict = error.details?.conflict === true;
+    const isNotFound =
+      (error.code === "HANDOFF_ERROR" || error.code === "WORK_ERROR" || error.code === "PROJECT_ERROR") &&
+      /not found/i.test(error.message);
+    const httpStatus = isConflict ? 409 : isNotFound ? 404 : (statusMap[error.code] ?? 500);
     sendJson(res, httpStatus, {
       error: {
         code: error.code,

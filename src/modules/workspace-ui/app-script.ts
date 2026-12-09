@@ -21,6 +21,7 @@ import {
   renderIntelligenceView,
   renderSystemDiagnosticsView,
 } from "/assets/views-stage5.js";
+import { renderWorkOrdersView } from "/assets/views-stage6.js";
 
 const NAV_GROUPS = [
   {
@@ -28,6 +29,7 @@ const NAV_GROUPS = [
     items: [
       { id: "overview", label: "Overview", icon: ICONS.overview },
       { id: "projects", label: "Projects", icon: ICONS.projects },
+      { id: "workorders", label: "Work Orders", icon: ICONS.workorders },
       { id: "workspace", label: "Workspace", icon: ICONS.workspace },
       { id: "planner", label: "Task Planner", icon: ICONS.planner },
       { id: "memory", label: "Memory Center", icon: ICONS.memory },
@@ -61,6 +63,7 @@ const NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
 const VIEW_RENDERERS = {
   overview: renderOverviewView,
   projects: renderProjectsView,
+  workorders: renderWorkOrdersView,
   workspace: renderWorkspaceView,
   planner: renderPlannerView,
   memory: renderMemoryView,
@@ -81,6 +84,8 @@ const state = {
   route: "overview",
   selectedProjectId: "",
   selectedWorkId: null,
+  selectedWorkOrderId: null,
+  workOrderStatusFilter: "ALL",
   selectedTaskId: null,
   plannerTab: "dag",
   workspaceMode: "list",
@@ -289,7 +294,7 @@ function renderCommandResult(analysis) {
     try {
       const committed = await apiRequest("/api/commands/commit", {
         method: "POST",
-        body: { analysisId: aid, approved: true, actor: "human-operator" },
+        body: { analysisId: aid, approved: true },
       });
       state.commandAnalysis = null;
       state.selectedWorkId = committed.work.id;
@@ -339,8 +344,12 @@ async function bootstrap() {
     ctx.navigate(btn.getAttribute("data-nav"));
   });
 
+  let sseHandle = null;
+
   document.getElementById("global-project-select")?.addEventListener("change", (ev) => {
     state.selectedProjectId = ev.target.value;
+    state.selectedWorkOrderId = null;
+    if (sseHandle) sseHandle.reconnect();
     renderCurrentView();
   });
 
@@ -388,9 +397,12 @@ async function bootstrap() {
     renderCurrentView();
   });
 
-  connectSse(
+  sseHandle = connectSse(
     (type, payload) => {
-      if (type === "execution:progress" && payload) {
+      if (type === "operational:lifecycle" && payload) {
+        state.lastProgressText = "[" + fmtTime(payload.timestamp) + "] " + payload.eventType + ": " + payload.summary;
+        updateStatusBar();
+      } else if (type === "execution:progress" && payload) {
         state.lastProgressText = "[" + fmtTime(payload.timestamp) + "] " + payload.kind + ": " + payload.summary;
         updateStatusBar();
       }
@@ -400,10 +412,14 @@ async function bootstrap() {
       }
       scheduleRefresh();
     },
-    (online) => {
+    (online, meta) => {
       state.sseOnline = online;
       updateStatusBar();
-    }
+      if (online && meta && meta.resync) {
+        scheduleRefresh();
+      }
+    },
+    () => ({ projectId: state.selectedProjectId || undefined }),
   );
 
   renderCommandResult(null);

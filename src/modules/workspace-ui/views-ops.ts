@@ -14,7 +14,10 @@ const MEMORY_CATEGORIES = [
 ];
 
 export async function renderOverviewView(container, ctx) {
-  const data = await apiRequest("/api/overview");
+  const overviewQs = ctx.state.selectedProjectId
+    ? "?projectId=" + encodeURIComponent(ctx.state.selectedProjectId)
+    : "";
+  const data = await apiRequest("/api/overview" + overviewQs);
   const c = data.counts;
 
   const onboardingHtml = c.projectsTotal === 0
@@ -53,6 +56,7 @@ export async function renderOverviewView(container, ctx) {
       '<div class="grid-kpi">' +
         '<div class="kpi-card"><span class="kpi-label">Active Projects</span><span class="kpi-value">' + c.projectsActive + '</span><span class="kpi-sub">' + c.projectsTotal + " registered total</span></div>" +
         '<div class="kpi-card"><span class="kpi-label">Active Works</span><span class="kpi-value">' + c.worksActive + '</span><span class="kpi-sub">' + c.worksCompleted + " completed · " + c.worksBlocked + " blocked</span></div>" +
+        '<div class="kpi-card"><span class="kpi-label">Work Orders</span><span class="kpi-value">' + (c.workOrdersActive ?? 0) + '</span><span class="kpi-sub">' + (c.workOrdersInReview ?? 0) + " in review · " + (c.workOrdersTotal ?? 0) + " total</span></div>" +
         '<div class="kpi-card"><span class="kpi-label">Pending Tasks</span><span class="kpi-value">' + c.pendingTasks + '</span><span class="kpi-sub">' + c.worksTotal + " works tracked</span></div>" +
         '<div class="kpi-card"><span class="kpi-label">Pending Approvals</span><span class="kpi-value" style="color:' + (c.pendingApprovals > 0 ? "var(--role-govern)" : "var(--text-primary)") + ';">' + c.pendingApprovals + '</span><span class="kpi-sub">Human-in-the-loop gate</span></div>' +
         '<div class="kpi-card"><span class="kpi-label">AI Providers</span><span class="kpi-value">' + c.providersAvailable + "/" + c.providersConfigured + '</span><span class="kpi-sub">Available / configured</span></div>' +
