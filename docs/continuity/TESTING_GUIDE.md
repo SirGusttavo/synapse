@@ -10,21 +10,23 @@ npm run build
 node scripts/audit-deps.mjs
 ```
 
-> **Timeout & Multi-OS CI Guidance:** The full `vitest run` suite runs 55+ test files (including SQLite migrations, HTTP/SSE server, MCP STDIO child processes, Ed25519 crypto, Ledger CAS concurrency, and E2E flows) and takes ~100–150 seconds locally on Windows. GitHub Actions CI (`.github/workflows/ci.yml`) runs a `static-quality` job followed by a cross-platform `verify-matrix` across `ubuntu-latest` and `windows-latest` (`fail-fast: false`, `timeout-minutes: 20`) so Windows PowerShell/NTFS/Credential Manager behavior and Linux POSIX behavior are both validated continuously.
+> **Timeout & Multi-OS CI Guidance:** The full `vitest run` suite runs **57 test files (189 passing + 1 opt-in skipped)** — including SQLite migrations, HTTP/SSE server, MCP STDIO child processes, Ed25519 crypto & HMAC trust store, Ledger CAS concurrency, Stage 6.3 P0 security regressions, Stage 6.3 P1 architectural integration tests, and E2E flows — and completes in ~110–135 seconds locally on Windows (0 timeouts). GitHub Actions CI (`.github/workflows/ci.yml`) runs a `static-quality` job followed by a cross-platform `verify-matrix` across `ubuntu-latest` and `windows-latest` (`fail-fast: false`, `timeout-minutes: 20`) so Windows PowerShell/NTFS/Credential Manager behavior and Linux POSIX behavior are both validated continuously.
 
 ## 2. Test Layers
 
 | Directory | Purpose |
 | --- | --- |
 | `tests/unit/` | Fast isolated tests for kernel, storage migrations, repositories, planner, handoff ledger, handoff packages, and parsers |
-| `tests/integration/` | Multi-module tests: SQLite persistence, LocalApiServer, MCP STDIO real child-process client, Obsidian Bridge temp vault |
-| `tests/security/` | Adversarial security suites: redactor, workspace guard, prompt injection, self-approval, agent-to-agent approval, identity spoofing, replay, tampering, scope elevation |
+| `tests/integration/` | Multi-module tests: SQLite persistence, LocalApiServer, MCP STDIO real child-process client, Obsidian Bridge temp vault, and Stage 6.3 P1 architectural remediation (`stage6-3-p1-remediation.test.ts`) |
+| `tests/security/` | Adversarial security suites: redactor, workspace guard, prompt injection, self-approval, agent-to-agent approval, identity spoofing, replay, tampering, scope elevation, and Stage 6.3 P0 blocker regressions (`stage6-3-p0-remediation.test.ts`) |
 | `tests/e2e/` | End-to-end multi-stage lifecycle and Stage 6 Ecosystem Scenarios A–F |
 
 ## 3. Running Targeted Suites
 
 ```powershell
 npx vitest run tests/security/
+npx vitest run tests/security/stage6-3-p0-remediation.test.ts
+npx vitest run tests/integration/stage6-3-p1-remediation.test.ts
 npx vitest run tests/integration/mcp-stdio.test.ts
 npx vitest run tests/e2e/stage6-ecosystem-handoff.test.ts
 ```

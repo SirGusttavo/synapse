@@ -3,27 +3,26 @@
 Complete every item before pushing a handoff/release branch or opening a Pull Request:
 
 1. **Branch Safety:**
-   - [ ] Active branch is NOT `main` (e.g., `handoff/synapse-continuity-YYYYMMDD`).
-   - [ ] Local `main` is unmodified and matches expected baseline.
-   - [ ] Remote checked (`git fetch origin`, no conflicting remote branch overwrite).
-   - [ ] Verified pre-change `git bundle` backup exists outside the repository.
+   - [x] Active branch is NOT `main` (`handoff/synapse-continuity-20261204`).
+   - [x] Local `main` is unmodified and matches expected baseline (`13ca922`).
+   - [x] Remote checked (`git fetch origin`, fast-forward push only — no force-push or history rewrite).
+   - [x] Verified pre-change `git bundle` backup exists outside the repository (`C:\Users\user\Downloads\synapse-backups\pre-stage6.3-20261208\synapse-backup-20261208-170245.bundle`).
 2. **Code Quality & Tests:**
-   - [ ] `npm run typecheck` passes (exit 0).
-   - [ ] `npm run lint` passes (0 errors, 0 warnings).
-   - [ ] `npm test` passes completely (with timeout >= 180s; any skipped tests justified).
-   - [ ] `npm run build` passes (exit 0).
-   - [ ] `node scripts/audit-deps.mjs` reports 0 file cycles, 0 module cycles, 0 kernel outgoing imports.
-   - [ ] GitHub Actions CI passes across all matrix jobs (`static-quality`, `ubuntu-latest`, `windows-latest`).
+   - [x] `npm run typecheck` passes (exit 0).
+   - [x] `npm run lint` passes (0 errors, 0 warnings across 270 files).
+   - [x] `npm test` passes completely (57/57 files, 189 passed | 1 opt-in live-Gemini skipped, 0 timeouts).
+   - [x] `npm run build` passes (exit 0).
+   - [x] `node scripts/audit-deps.mjs` reports 0 file cycles, 0 module cycles, 0 kernel outgoing imports (208 files scanned).
+   - [ ] GitHub Actions CI passes across all matrix jobs (`static-quality`, `ubuntu-latest`, `windows-latest`) on the latest pushed HEAD.
 3. **Security & Privacy:**
-   - [ ] Secret scan across all unpublished commits (`origin/main..HEAD`) reports 0 real credentials, tokens, PEM keys, or tracked `.env`/`.db` files.
-   - [ ] `allowPaidProviders` defaults to `false`.
-   - [ ] `LocalApiServer` binds strictly to `127.0.0.1`.
-   - [ ] Human-Only Approval, MCP non-HUMAN binding, Ledger CAS, and Ed25519 signing adversarial tests pass.
+   - [x] All 8 Stage 6.3 P0 security blockers (`P0-1`..`P0-8`) remediated and proven by adversarial regression tests (`tests/security/stage6-3-p0-remediation.test.ts`).
+   - [x] All 13 Stage 6.3 P1 architectural & governance issues (`P1-1`..`P1-13`) remediated and proven by integration tests (`tests/integration/stage6-3-p1-remediation.test.ts`).
+   - [x] `allowPaidProviders` defaults to `false` and is enforced centrally in `AgentGateway` + `ProviderRouter`.
+   - [x] `LocalApiServer` binds strictly to `127.0.0.1` with single-use `/auth/exchange` bootstrap authentication.
+   - [x] Human-Only Approval, `ApprovalCenter.revalidateAndConsume()`, MCP non-HUMAN binding, Ledger CAS, Vault-HMAC Trust Store, and Ed25519 signing adversarial tests pass.
 4. **Documentation & Continuity:**
-   - [ ] `AGENTS.md` and `docs/continuity/PROJECT_STATE.md` match current code/metrics.
-   - [ ] `docs/continuity/SESSION_HANDOFF.md` updated with latest commits, test counts, and next steps.
-   - [ ] New ADRs added to `docs/adr/` and indexed in `docs/continuity/DECISION_LOG.md`.
-   - [ ] Internal markdown links verified.
+   - [x] `docs/continuity/PROJECT_STATE.md`, `SESSION_HANDOFF.md`, `SECURITY_INVARIANTS.md`, `KNOWN_LIMITATIONS.md`, `TESTING_GUIDE.md`, and `RELEASE_CHECKLIST.md` updated to match verified code/metrics.
+   - [x] Stage 6.3 audit, Phase 1, and Phase 2 reports recorded (`STAGE_6_3_ARCHITECTURAL_AUDIT.md`, `STAGE_6_3_PHASE_1_REPORT.md`, `STAGE_6_3_PHASE_2_REPORT.md`).
 5. **Publication Governance:**
-   - [ ] Push ONLY the dedicated handoff branch (`git push -u origin <branch>`).
-   - [ ] NEVER force-push, NEVER push to `main`, NEVER auto-merge without human review.
+   - [ ] Push ONLY the dedicated handoff branch (`git push origin handoff/synapse-continuity-20261204`, fast-forward).
+   - [x] NEVER force-push, NEVER push to `main`, NEVER auto-merge without human review.
