@@ -252,6 +252,10 @@ describe("Integration — SYNAPSE CLI end-to-end (Shell, File Manager, Git Manag
     };
 
     const provider = new GeminiProvider({ client: mockClient });
+    // Treat in-memory mock client as local/free for offline CLI integration testing
+    Object.defineProperty(provider, "metadata", {
+      value: { ...provider.metadata, locality: "local", costClass: "free" },
+    });
     let runOut = "";
     let runErr = "";
 

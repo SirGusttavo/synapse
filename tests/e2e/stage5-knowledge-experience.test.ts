@@ -363,7 +363,7 @@ describe("Stage 5 E2E — Autonomous Knowledge Experience + All Stage 5 UI Views
     const started = await apiServer.start();
     cleanups.push(() => apiServer.close());
 
-    const cdp = await launchCdpPage(chromeBin, started.url);
+    const cdp = await launchCdpPage(chromeBin, started.bootstrapUrl);
     cleanups.push(() => cdp.close());
 
     // Visit Intelligence Center

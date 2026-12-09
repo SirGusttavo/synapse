@@ -114,13 +114,36 @@ describe("Security — Local API Boundary (Auth, CSRF, Origin, Host Rebinding, Z
       });
       expect(crossOrigin.status).toBe(403);
 
-      // 4. Browser session cookie works for GET, but POST without X-Synapse-CSRF -> 403
-      const uiRoot = await rawHttpRequest(port, { path: "/" });
-      expect(uiRoot.status).toBe(200);
-      const setCookie = uiRoot.headers["set-cookie"]?.[0] ?? "";
+      // 4. Unauthenticated GET / MUST return 401 with ZERO session cookie or CSRF disclosure (P0-1)
+      const unauthRoot = await rawHttpRequest(port, { path: "/" });
+      expect(unauthRoot.status).toBe(401);
+      expect(unauthRoot.headers["set-cookie"]).toBeUndefined();
+      expect(unauthRoot.body).not.toContain(api.security.csrfToken);
+      expect(unauthRoot.body).not.toContain(api.security.sessionToken);
+
+      // 4b. Single-use bootstrap token exchange sets HttpOnly SameSite=Strict cookie once and rejects replay
+      const bootstrapToken = api.security.issueBootstrapToken();
+      const exchange = await rawHttpRequest(port, {
+        path: `/auth/exchange?token=${encodeURIComponent(bootstrapToken)}`,
+      });
+      expect(exchange.status).toBe(302);
+      const setCookie = exchange.headers["set-cookie"]?.[0] ?? "";
       expect(setCookie).toContain("HttpOnly");
       expect(setCookie).toContain("SameSite=Strict");
       const cookiePair = setCookie.split(";")[0] ?? "";
+
+      const replayExchange = await rawHttpRequest(port, {
+        path: `/auth/exchange?token=${encodeURIComponent(bootstrapToken)}`,
+      });
+      expect(replayExchange.status).toBe(401);
+
+      // Authenticated GET / returns 200 with CSRF token
+      const uiRoot = await rawHttpRequest(port, {
+        path: "/",
+        headers: { Cookie: cookiePair },
+      });
+      expect(uiRoot.status).toBe(200);
+      expect(uiRoot.body).toContain(api.security.csrfToken);
 
       const cookieGet = await rawHttpRequest(port, {
         path: "/api/overview",

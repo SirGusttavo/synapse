@@ -143,6 +143,14 @@ describe("Frente D — Computer Use Gateway, Browser Agent (CDP) & Security Guar
       await gateway.stopAllSessions("test cleanup");
     });
 
+    // Explicitly opt in 127.0.0.1/localhost in test global policy (blocked by default for SSRF protection)
+    const basePolicy = gateway.getDomainPolicy();
+    expect(basePolicy.allowedDomains).not.toContain("127.0.0.1");
+    expect(basePolicy.allowedDomains).not.toContain("localhost");
+    gateway.updateDomainPolicy({
+      allowedDomains: [...basePolicy.allowedDomains, "127.0.0.1", "localhost"],
+    });
+
     const session = await gateway.openSession({ allowedDomains: ["127.0.0.1", "localhost"] });
     expect(session.status).toBe("ACTIVE");
 

@@ -348,6 +348,7 @@ describe("AgentGateway — Retries, Timeouts, Cost Protection and Provider Agnos
       requestTimeoutMs: 5_000,
       maxRetries: 2,
       retryBaseDelayMs: 10,
+      isPaidAllowed: () => true,
     });
 
     const res = await gateway.generateInteraction({
@@ -382,6 +383,7 @@ describe("AgentGateway — Retries, Timeouts, Cost Protection and Provider Agnos
       requestTimeoutMs: 40,
       maxRetries: 3,
       retryBaseDelayMs: 10,
+      isPaidAllowed: () => true,
     });
 
     await expect(
@@ -466,6 +468,7 @@ describe("AgentGateway — Retries, Timeouts, Cost Protection and Provider Agnos
       defaultProvider: geminiProvider,
       requestTimeoutMs: 5_000,
       maxRetries: 0,
+      isPaidAllowed: () => true,
     });
     gateway.registerProvider(mockLocalProvider);
 

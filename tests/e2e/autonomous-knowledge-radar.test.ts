@@ -295,7 +295,7 @@ describe("E2E — Autonomous Knowledge Radar (Daemon + Scheduler + Research + Kn
         await send("Page.enable");
         await send("Runtime.enable");
         await send("Log.enable");
-        await send("Page.navigate", { url: started.url });
+        await send("Page.navigate", { url: started.bootstrapUrl });
         await waitForText("Local Stream Connected (127.0.0.1)");
 
         // 1. Autonomy & Ops -> Automations -> Resource Monitor

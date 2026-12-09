@@ -206,6 +206,7 @@ describe("ExecutionResult.data preservation, sanitization and size bounding", ()
       defaultProvider: provider,
       requestTimeoutMs: 5_000,
       maxRetries: 0,
+      isPaidAllowed: () => true,
     });
 
     const agentLoop = new AgentLoop({

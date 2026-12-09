@@ -128,6 +128,7 @@ function createAgentTestHarness(
     defaultProvider: provider,
     requestTimeoutMs: agentConfig.requestTimeoutMs,
     maxRetries: agentConfig.maxRetries,
+    isPaidAllowed: () => true,
   });
 
   const agentLoop = new AgentLoop({

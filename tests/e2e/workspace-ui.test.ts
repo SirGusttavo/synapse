@@ -301,7 +301,7 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
     });
     const started = await server.start();
 
-    session = await launchCdpSession(chromeBin as string, started.url);
+    session = await launchCdpSession(chromeBin as string, started.bootstrapUrl);
     const rt = runtime;
     const waitForCondition = async (
       predicate: () => boolean,
