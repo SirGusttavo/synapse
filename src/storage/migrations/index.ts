@@ -14,6 +14,7 @@ import { MIGRATION_013_STAGE5_AUDIOVISUAL } from "./013-stage5-audiovisual.js";
 import { MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS } from "./014-stage5-semantic-embeddings.js";
 import { MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP } from "./015-stage5-computer-use-startup.js";
 import { MIGRATION_016_STAGE6_HANDOFF_LEDGER } from "./016-stage6-handoff-ledger.js";
+import { MIGRATION_017_STAGE6_4_WORKORDER_LINKS } from "./017-stage6-4-workorder-links.js";
 import type { Migration } from "./types.js";
 
 export { MIGRATION_001_INITIAL } from "./001-initial.js";
@@ -32,6 +33,7 @@ export { MIGRATION_013_STAGE5_AUDIOVISUAL } from "./013-stage5-audiovisual.js";
 export { MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS } from "./014-stage5-semantic-embeddings.js";
 export { MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP } from "./015-stage5-computer-use-startup.js";
 export { MIGRATION_016_STAGE6_HANDOFF_LEDGER } from "./016-stage6-handoff-ledger.js";
+export { MIGRATION_017_STAGE6_4_WORKORDER_LINKS } from "./017-stage6-4-workorder-links.js";
 export type { Migration } from "./types.js";
 
 export const ALL_MIGRATIONS: readonly Migration[] = [
@@ -51,4 +53,5 @@ export const ALL_MIGRATIONS: readonly Migration[] = [
   MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS,
   MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP,
   MIGRATION_016_STAGE6_HANDOFF_LEDGER,
+  MIGRATION_017_STAGE6_4_WORKORDER_LINKS,
 ];

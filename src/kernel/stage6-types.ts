@@ -176,6 +176,64 @@ export interface WorkOrderDetails {
   childOrders: WorkOrderRecord[];
 }
 
+// --- Stage 6.4: Unified WorkOrder <-> WorkItem Operational Lifecycle ---
+
+export type WorkOrderWorkItemLinkRole = "PRIMARY" | "SUBTASK" | "VERIFICATION";
+
+export interface WorkOrderWorkItemLink {
+  orderId: string;
+  workId: string;
+  linkRole: WorkOrderWorkItemLinkRole;
+  linkedBy: string;
+  linkedAt: string;
+}
+
+export interface WorkOrderProgressSummary {
+  totalWorkItems: number;
+  completedWorkItems: number;
+  activeWorkItems: number;
+  blockedWorkItems: number;
+  failedWorkItems: number;
+  cancelledWorkItems: number;
+  totalTasks: number;
+  completedTasks: number;
+  waitingApprovalTasks: number;
+  failedTasks: number;
+  /** Real percentage derived strictly from persisted tasks/work items, or null when no work items/tasks exist yet. */
+  percentComplete: number | null;
+}
+
+export type OperationalLifecycleEventType =
+  | "WORKORDER_CREATED"
+  | "PLANNING_COMPLETED"
+  | "WORKITEMS_CREATED"
+  | "EXECUTION_STARTED"
+  | "PROGRESS_UPDATED"
+  | "APPROVAL_REQUESTED"
+  | "APPROVAL_GRANTED"
+  | "APPROVAL_DENIED"
+  | "EXECUTION_INTERRUPTED"
+  | "EXECUTION_FAILED"
+  | "RECOVERY_STARTED"
+  | "VERIFICATION_COMPLETED"
+  | "REVIEW_COMPLETED"
+  | "WORKORDER_CLOSED"
+  | "WORKORDER_CANCELLED";
+
+export interface OperationalLifecycleEvent {
+  eventId: string;
+  timestamp: string;
+  correlationId: string | null;
+  workOrderId: string | null;
+  workItemId: string | null;
+  taskId: string | null;
+  projectId: string | null;
+  actorId: string;
+  eventType: OperationalLifecycleEventType;
+  summary: string;
+  payload: Record<string, unknown>;
+}
+
 // --- Portable ChatGPT Handoff Package Contracts ---
 
 export const HANDOFF_PACKAGE_SCHEMA_VERSION_V1 = "1.0.0";

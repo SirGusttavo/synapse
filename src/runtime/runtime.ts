@@ -100,6 +100,7 @@ import {
   type IWorkTaskExecutor,
   WorkEngine,
 } from "../modules/work-engine/index.js";
+import { WorkOrderOrchestrator } from "../modules/work-order-orchestrator/index.js";
 import {
   type AgentSessionRecord,
   type AuditQueryFilter,
@@ -221,6 +222,7 @@ export class SynapseRuntime {
   public readonly handoffSigningKeys: HandoffSigningKeyManager;
   public readonly handoffPackage: HandoffPackageService;
   public readonly obsidianBridge: ObsidianBridgeService;
+  public readonly workOrderOrchestrator: WorkOrderOrchestrator;
 
   private readonly database: SynapseDatabase;
   private readonly policyEngine: PolicyEngine;
@@ -282,6 +284,7 @@ export class SynapseRuntime {
     handoffSigningKeys: HandoffSigningKeyManager;
     handoffPackage: HandoffPackageService;
     obsidianBridge: ObsidianBridgeService;
+    workOrderOrchestrator: WorkOrderOrchestrator;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -338,6 +341,7 @@ export class SynapseRuntime {
     this.handoffSigningKeys = params.handoffSigningKeys;
     this.handoffPackage = params.handoffPackage;
     this.obsidianBridge = params.obsidianBridge;
+    this.workOrderOrchestrator = params.workOrderOrchestrator;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -1007,6 +1011,18 @@ export class SynapseRuntime {
       eventBus,
     });
 
+    const workOrderOrchestrator = new WorkOrderOrchestrator({
+      handoffRepository,
+      handoffLedger,
+      actorRegistry,
+      workEngine,
+      approvalCenter,
+      projectRegistry,
+      auditService,
+      eventBus,
+      workspaceDir: config.workspaceDir,
+    });
+
     // Bridge key runtime lifecycle events into persistent Notification Center
     eventBus.on("work:event", (ev) => {
       if (ev.eventType === "WORK_COMPLETED") {
@@ -1095,6 +1111,7 @@ export class SynapseRuntime {
       handoffSigningKeys,
       handoffPackage,
       obsidianBridge,
+      workOrderOrchestrator,
     });
   }
 
@@ -1249,6 +1266,7 @@ export class SynapseRuntime {
     } catch {
       // Non-fatal during shutdown
     }
+    this.workOrderOrchestrator.dispose();
     this.projectScopeFactory.clearScopes();
     this.eventBus.clear();
     this.database.close();
@@ -1260,6 +1278,7 @@ export class SynapseRuntime {
    * and closes SQLite cleanly. Prefer `await runtime.dispose()` when async is available.
    */
   public close(): void {
+    this.workOrderOrchestrator.dispose();
     this.scheduler.abortAllRuns("Runtime closing");
     this.providerRouter.cancelAllStreams("Runtime closing");
     this.computerUseGateway.closeLiveDriversDetached();

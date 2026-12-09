@@ -25,6 +25,7 @@ import type {
 } from "./stage5-types.js";
 import type {
   ObsidianExportResult,
+  OperationalLifecycleEvent,
   ReviewVerdictRecord,
   RunReceiptRecord,
   WorkOrderRecord,
@@ -62,6 +63,7 @@ export interface SynapseEventMap {
   "handoff:receipt_recorded": RunReceiptRecord;
   "handoff:verdict_recorded": ReviewVerdictRecord;
   "obsidian:synced": ObsidianExportResult;
+  "operational:lifecycle": OperationalLifecycleEvent;
 }
 
 type EventListener<T> = (payload: T) => void;

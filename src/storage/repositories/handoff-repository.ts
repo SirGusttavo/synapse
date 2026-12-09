@@ -13,6 +13,8 @@ import type {
   RunReceiptRecord,
   WorkOrderRecord,
   WorkOrderStatus,
+  WorkOrderWorkItemLink,
+  WorkOrderWorkItemLinkRole,
 } from "../../kernel/stage6-types.js";
 import { isSqliteBusyError } from "../database.js";
 
@@ -67,6 +69,11 @@ export interface IHandoffRepository {
   listReviewVerdicts(orderId: string): ReviewVerdictRecord[];
 
   listTransitions(orderId: string): HandoffTransitionRecord[];
+
+  linkWorkItem(link: WorkOrderWorkItemLink): WorkOrderWorkItemLink;
+  unlinkWorkItem(orderId: string, workId: string): boolean;
+  listWorkItemLinks(orderId: string): WorkOrderWorkItemLink[];
+  findOrderIdByWorkId(workId: string): string | null;
 }
 
 interface PrincipalRow {
@@ -861,6 +868,97 @@ export class SqliteHandoffRepository implements IHandoffRepository {
     } catch (error) {
       throw new StorageError(`Failed to list transitions for order '${orderId}'`, {
         details: { orderId, sqliteBusy: isSqliteBusyError(error) },
+        cause: error,
+      });
+    }
+  }
+
+  public linkWorkItem(link: WorkOrderWorkItemLink): WorkOrderWorkItemLink {
+    try {
+      const existingOrder = this.findOrderIdByWorkId(link.workId);
+      if (existingOrder && existingOrder !== link.orderId) {
+        throw new HandoffError(
+          `WorkItem '${link.workId}' is already owned by WorkOrder '${existingOrder}' and cannot be linked to '${link.orderId}'`,
+          { details: { workId: link.workId, existingOrderId: existingOrder, orderId: link.orderId } },
+        );
+      }
+      this.db
+        .prepare(
+          `INSERT INTO work_order_work_items (order_id, work_id, link_role, linked_by, linked_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(order_id, work_id) DO UPDATE SET
+             link_role = excluded.link_role`,
+        )
+        .run(link.orderId, link.workId, link.linkRole, link.linkedBy, link.linkedAt);
+      return link;
+    } catch (error) {
+      if (error instanceof HandoffError) {
+        throw error;
+      }
+      throw new StorageError(
+        `Failed to link WorkItem '${link.workId}' to WorkOrder '${link.orderId}'`,
+        {
+          details: { orderId: link.orderId, workId: link.workId, sqliteBusy: isSqliteBusyError(error) },
+          cause: error,
+        },
+      );
+    }
+  }
+
+  public unlinkWorkItem(orderId: string, workId: string): boolean {
+    try {
+      const res = this.db
+        .prepare("DELETE FROM work_order_work_items WHERE order_id = ? AND work_id = ?")
+        .run(orderId, workId);
+      return Number(res.changes) > 0;
+    } catch (error) {
+      throw new StorageError(
+        `Failed to unlink WorkItem '${workId}' from WorkOrder '${orderId}'`,
+        {
+          details: { orderId, workId, sqliteBusy: isSqliteBusyError(error) },
+          cause: error,
+        },
+      );
+    }
+  }
+
+  public listWorkItemLinks(orderId: string): WorkOrderWorkItemLink[] {
+    try {
+      const rows = this.db
+        .prepare(
+          "SELECT order_id, work_id, link_role, linked_by, linked_at FROM work_order_work_items WHERE order_id = ? ORDER BY linked_at ASC, rowid ASC",
+        )
+        .all(orderId) as unknown as Array<{
+        order_id: string;
+        work_id: string;
+        link_role: string;
+        linked_by: string;
+        linked_at: string;
+      }>;
+      return rows.map((r) => ({
+        orderId: r.order_id,
+        workId: r.work_id,
+        linkRole: r.link_role as WorkOrderWorkItemLinkRole,
+        linkedBy: r.linked_by,
+        linkedAt: r.linked_at,
+      }));
+    } catch (error) {
+      throw new StorageError(`Failed to list linked WorkItems for order '${orderId}'`, {
+        details: { orderId, sqliteBusy: isSqliteBusyError(error) },
+        cause: error,
+      });
+    }
+  }
+
+  public findOrderIdByWorkId(workId: string): string | null {
+    try {
+      const row = this.db
+        .prepare("SELECT order_id FROM work_order_work_items WHERE work_id = ?")
+        .get(workId) as { order_id: string } | undefined;
+      return row?.order_id ?? null;
+    } catch (error) {
+      throw new StorageError(`Failed to resolve parent WorkOrder for WorkItem '${workId}'`, {
+        details: { workId, sqliteBusy: isSqliteBusyError(error) },
         cause: error,
       });
     }
