@@ -273,7 +273,7 @@ describe("WorkEngine orchestration through SynapseRuntime and AgentLoop", () => 
       async requestApproval() {
         return {
           approved: false,
-          approvedBy: "tester",
+          approvedBy: "human-owner",
           reason: "Not ready yet",
         };
       },

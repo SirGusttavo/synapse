@@ -76,15 +76,24 @@ describe("ApprovalCenter — Persistent Human-in-the-Loop Governance", () => {
         }),
       ).toThrow(WorkError);
 
-      // Distinct human operator approves cleanly
+      // Security invariant: unregistered actors cannot approve requests
+      expect(() =>
+        runtime.approvalCenter.decide({
+          approvalId: approval.id,
+          decision: "APPROVED",
+          decidedBy: "unregistered-reviewer",
+        }),
+      ).toThrow();
+
+      // Registered distinct HUMAN operator approves cleanly
       const resolved = runtime.approvalCenter.decide({
         approvalId: approval.id,
         decision: "APPROVED",
-        decidedBy: "human-reviewer",
+        decidedBy: "human-owner",
         note: "Reviewed scope and constraints",
       });
       expect(resolved.status).toBe("APPROVED");
-      expect(resolved.decidedBy).toBe("human-reviewer");
+      expect(resolved.decidedBy).toBe("human-owner");
       expect(runtime.approvalCenter.listPending(proj.id)).toHaveLength(0);
     } finally {
       runtime.close();

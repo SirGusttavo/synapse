@@ -247,11 +247,14 @@ describe("Stage 6 End-to-End Verification — Ecosystem Scenarios A through F", 
       const verify = dstRt.handoffPackage.verifyPackage(pkgDir);
       expect(verify.valid).toBe(true);
 
+      // Unsigned v1.0.0 export requires explicit legacy opt-in (fail-closed against downgrade)
       const imported = dstRt.handoffPackage.importPackage({
         packageDir: pkgDir,
         actorId: "antigravity-implementer",
         sourceOrigin: "chatgpt-e2e-scenario-c",
         registerWorkOrder: true,
+        requireSignature: false,
+        allowUnsignedLegacy: true,
       });
       expect(imported.imported).toBe(true);
       expect(imported.untrusted).toBe(true);

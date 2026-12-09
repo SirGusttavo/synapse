@@ -94,13 +94,26 @@ describe("Stage 6 Phase 5 — Portable ChatGPT Handoff Package", () => {
       expect(verification.hashMismatches).toEqual([]);
       expect(verification.unexpectedFiles).toEqual([]);
 
-      // Import cleanly and mark untrusted: true
+      // Unsigned v1.0.0 legacy package is rejected by default (no downgrade attack)
+      expect(() =>
+        service.importPackage({
+          packageDir: outDir,
+          actorId: "antigravity-implementer",
+          sourceOrigin: "chatgpt-review-session-42",
+          requireProjectMatch: true,
+          registerWorkOrder: true,
+        }),
+      ).toThrow(PolicyDeniedError);
+
+      // Explicit legacy opt-in imports cleanly and marks untrusted: true
       const imported = service.importPackage({
         packageDir: outDir,
         actorId: "antigravity-implementer",
         sourceOrigin: "chatgpt-review-session-42",
         requireProjectMatch: true,
         registerWorkOrder: true,
+        requireSignature: false,
+        allowUnsignedLegacy: true,
       });
       expect(imported.imported).toBe(true);
       expect(imported.untrusted).toBe(true);
@@ -172,8 +185,10 @@ describe("Stage 6 Phase 5 — Portable ChatGPT Handoff Package", () => {
           packageDir: malDir,
           actorId: "antigravity-implementer",
           sourceOrigin: "untrusted-external-agent",
+          requireSignature: false,
+          allowUnsignedLegacy: true,
         }),
-      ).toThrow(PolicyDeniedError);
+      ).toThrow(/prompt injection/i);
     } finally {
       rt.close();
     }
