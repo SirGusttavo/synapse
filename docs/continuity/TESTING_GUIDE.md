@@ -10,7 +10,7 @@ npm run build
 node scripts/audit-deps.mjs
 ```
 
-> **Timeout & Multi-OS CI Guidance:** The full `vitest run` suite runs **57 test files (189 passing + 1 opt-in skipped)** — including SQLite migrations, HTTP/SSE server, MCP STDIO child processes, Ed25519 crypto & HMAC trust store, Ledger CAS concurrency, Stage 6.3 P0 security regressions, Stage 6.3 P1 architectural integration tests, and E2E flows — and completes in ~110–135 seconds locally on Windows (0 timeouts). GitHub Actions CI (`.github/workflows/ci.yml`) runs a `static-quality` job followed by a cross-platform `verify-matrix` across `ubuntu-latest` and `windows-latest` (`fail-fast: false`, `timeout-minutes: 20`) so Windows PowerShell/NTFS/Credential Manager behavior and Linux POSIX behavior are both validated continuously.
+> **Timeout & Multi-OS CI Guidance:** The full `vitest run` suite runs **58 test files (192 passing + 1 opt-in skipped)** — including SQLite migrations (`001`–`017`), HTTP/SSE server, MCP STDIO child processes, Ed25519 crypto & HMAC trust store, Ledger CAS concurrency, Stage 6.3 P0/P1 regressions, Stage 6.4 20-scenario WorkOrder ↔ WorkItem operational E2E integration, and UI E2E flows — and completes in ~95–135 seconds locally on Windows (0 timeouts). GitHub Actions CI (`.github/workflows/ci.yml`) runs a `static-quality` job followed by a cross-platform `verify-matrix` across `ubuntu-latest` and `windows-latest` (`fail-fast: false`, `timeout-minutes: 20`) so Windows PowerShell/NTFS/Credential Manager behavior and Linux POSIX behavior are both validated continuously.
 
 ## 2. Test Layers
 
@@ -27,6 +27,7 @@ node scripts/audit-deps.mjs
 npx vitest run tests/security/
 npx vitest run tests/security/stage6-3-p0-remediation.test.ts
 npx vitest run tests/integration/stage6-3-p1-remediation.test.ts
+npx vitest run tests/e2e/stage6-4-operational-integration.test.ts
 npx vitest run tests/integration/mcp-stdio.test.ts
 npx vitest run tests/e2e/stage6-ecosystem-handoff.test.ts
 ```
