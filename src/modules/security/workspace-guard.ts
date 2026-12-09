@@ -14,12 +14,13 @@ const SENSITIVE_BASENAME_PATTERNS: readonly RegExp[] = [
   /^\.npmrc$/i,
   /^\.netrc$/i,
   /^synapse\.db(?:-wal|-shm|-journal)?$/i,
+  /^handoff-trust-store\.json(?:\..+)?$/i,
 ];
 
 const SENSITIVE_PATH_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".azure"]);
 
 const SENSITIVE_CONFIG_PATTERNS: readonly RegExp[] = [
-  /^\.synapse[\\/]+(?:config|policy)\.jsonc?$/i,
+  /^\.synapse[\\/]+(?:config|policy|handoff-trust-store)\.jsonc?(?:\..+)?$/i,
 ];
 
 const UNC_OR_DEVICE_PREFIX = /^[/\\]{2}/;

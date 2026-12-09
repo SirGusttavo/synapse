@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { ValidationError, WorkError } from "../../kernel/errors.js";
+import { ApprovalDeniedError, ValidationError, WorkError } from "../../kernel/errors.js";
 import type { SynapseEventBus } from "../../kernel/events.js";
 import type {
   WorkEventRecord,
@@ -22,6 +22,7 @@ import type { IMemoryStore } from "../memory-store/index.js";
 import type { IPlanner } from "../planner/index.js";
 import type { IProjectRegistry } from "../project-registry/index.js";
 import { type IApprovalHandler, redactText, redactValue } from "../security/index.js";
+import type { ApprovalCenter } from "./approval-center.js";
 import {
   type ReconcileTaskDecision,
   type WorkRecoveryReport,
@@ -36,6 +37,27 @@ import type {
   WorkStatusSnapshot,
 } from "./types.js";
 
+export function computeWorkTaskApprovalPayloadDigest(
+  work: Pick<WorkItemRecord, "id" | "projectId" | "objective">,
+  task: Pick<
+    WorkTaskRecord,
+    "id" | "planTaskKey" | "title" | "description" | "hasSideEffects" | "assignedProvider"
+  >,
+): string {
+  const canonical = JSON.stringify({
+    workId: work.id,
+    projectId: work.projectId,
+    objective: work.objective,
+    taskId: task.id,
+    planTaskKey: task.planTaskKey,
+    title: task.title,
+    description: task.description,
+    hasSideEffects: task.hasSideEffects,
+    assignedProvider: task.assignedProvider ?? null,
+  });
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
 export interface WorkEngineOptions {
   projectRegistry: IProjectRegistry;
   workRepository: IWorkRepository;
@@ -45,6 +67,7 @@ export interface WorkEngineOptions {
   contextBridge: IContextBridge;
   taskExecutor: IWorkTaskExecutor;
   approvalHandler?: IApprovalHandler;
+  approvalCenter?: ApprovalCenter;
   eventBus?: SynapseEventBus;
   availableCapabilities?: string[];
 }
@@ -66,6 +89,7 @@ export class WorkEngine {
   protected readonly contextBridge: IContextBridge;
   protected readonly taskExecutor: IWorkTaskExecutor;
   protected readonly approvalHandler?: IApprovalHandler;
+  protected approvalCenter?: ApprovalCenter;
   protected readonly eventBus?: SynapseEventBus;
   protected readonly availableCapabilities: string[];
   protected readonly recoveryService: WorkRecoveryService;
@@ -78,6 +102,7 @@ export class WorkEngine {
     this.contextBridge = options.contextBridge;
     this.taskExecutor = options.taskExecutor;
     this.approvalHandler = options.approvalHandler;
+    this.approvalCenter = options.approvalCenter;
     this.eventBus = options.eventBus;
     this.availableCapabilities = options.availableCapabilities ?? [];
     this.recoveryService = new WorkRecoveryService({
@@ -85,6 +110,10 @@ export class WorkEngine {
       sessionRepository: options.sessionRepository,
       eventBus: options.eventBus,
     });
+  }
+
+  public setApprovalCenter(approvalCenter: ApprovalCenter): void {
+    this.approvalCenter = approvalCenter;
   }
 
   protected recordEvent(params: {
@@ -293,7 +322,12 @@ export class WorkEngine {
     }
   }
 
-  public approveTask(workId: string, taskId: string, actor = "human-operator"): WorkTaskRecord {
+  public approveTask(
+    workId: string,
+    taskId: string,
+    actor = "human-owner",
+    options?: { viaApprovalCenter?: boolean },
+  ): WorkTaskRecord {
     const work = this.getWorkOrThrow(workId);
     const task = this.workRepository.findTaskById(taskId);
     if (!task || task.workId !== work.id) {
@@ -305,6 +339,18 @@ export class WorkEngine {
       throw new WorkError(`Task '${taskId}' is not waiting for approval (status: ${task.status})`, {
         details: { workId, taskId, status: task.status },
       });
+    }
+
+    if (this.approvalCenter && !options?.viaApprovalCenter) {
+      const approvedRecord = this.approvalCenter
+        .listApprovals({ workId: work.id, status: "APPROVED" })
+        .find((a) => a.taskId === task.id);
+      if (!approvedRecord) {
+        throw new ApprovalDeniedError(
+          `Direct WorkEngine.approveTask() bypass denied for task '${taskId}': resolve the pending request via ApprovalCenter.decide()`,
+          { details: { workId, taskId } },
+        );
+      }
     }
 
     const { task: approvedTask } = this.workRepository.transitionTaskStatus({
@@ -591,67 +637,251 @@ export class WorkEngine {
 
       // Human approval gate for tasks requiring approval
       let taskToStart = nextTask;
-      if (taskToStart.requiresApproval && !approvedTaskIds.has(taskToStart.id)) {
-        const { task: waitingTask } = this.workRepository.transitionTaskStatus({
-          taskId: taskToStart.id,
-          expectedStatus: "READY",
-          expectedVersion: taskToStart.version,
-          nextStatus: "WAITING_APPROVAL",
-        });
-        this.recordEvent({
-          workId: work.id,
-          projectId: work.projectId,
-          taskId: waitingTask.id,
-          eventType: "APPROVAL_REQUESTED",
-          actor,
-          payload: {
-            planTaskKey: waitingTask.planTaskKey,
-            reason: plannedSpec?.approvalReason ?? "Task requires human approval",
-          },
-        });
+      if (taskToStart.requiresApproval) {
+        if (this.approvalCenter) {
+          const payloadDigest = computeWorkTaskApprovalPayloadDigest(work, taskToStart);
+          const approvedRecord = this.approvalCenter
+            .listApprovals({ workId: work.id, status: "APPROVED" })
+            .find((a) => a.taskId === taskToStart.id);
 
-        if (this.approvalHandler && options.interactiveApproval !== false) {
-          const decision = await this.approvalHandler.requestApproval({
-            taskId: waitingTask.id,
-            actor,
-            toolName: `work.task:${waitingTask.planTaskKey}`,
-            category: "system",
-            workingDirectory: workspace.canonicalRootPath,
-            sanitizedInput: {
-              workId: work.id,
-              taskId: waitingTask.id,
-              title: waitingTask.title,
-              hasSideEffects: waitingTask.hasSideEffects,
-            },
-            permissionLevel: "HUMAN_APPROVAL",
-            reasons: [
-              plannedSpec?.approvalReason ??
-                `Task '${waitingTask.title}' requires explicit human approval`,
-            ],
-            detectedRisks: waitingTask.hasSideEffects
-              ? ["Task declared with external or workspace side effects"]
-              : [],
-          });
+          if (approvedRecord) {
+            try {
+              this.approvalCenter.revalidateAndConsume({
+                approvalId: approvedRecord.id,
+                operation: approvedRecord.operation,
+                affectedResources: approvedRecord.affectedResources,
+                expectedImpact: approvedRecord.expectedImpact,
+                reason: approvedRecord.reason,
+                payloadDigest,
+                consumedBy: actor,
+              });
+            } catch (error) {
+              const reason =
+                error instanceof Error ? error.message : "Approval revalidation failed";
+              work = this.workRepository.transitionWorkStatus({
+                workId: work.id,
+                expectedStatus: "RUNNING",
+                expectedVersion: work.version,
+                nextStatus: "BLOCKED",
+              });
+              this.recordEvent({
+                workId: work.id,
+                projectId: work.projectId,
+                taskId: taskToStart.id,
+                eventType: "WORK_BLOCKED",
+                actor,
+                payload: {
+                  reason: redactText(reason),
+                  approvalId: approvedRecord.id,
+                  revalidationFailed: true,
+                },
+              });
+              throw error;
+            }
+          } else {
+            const { task: waitingTask } = this.workRepository.transitionTaskStatus({
+              taskId: taskToStart.id,
+              expectedStatus: "READY",
+              expectedVersion: taskToStart.version,
+              nextStatus: "WAITING_APPROVAL",
+            });
+            const approvalReason = plannedSpec?.approvalReason ?? "Task requires human approval";
+            const approvalOp = `work.task:${waitingTask.planTaskKey}`;
+            const expectedImpact = waitingTask.hasSideEffects
+              ? "Controlled workspace task execution with side effects"
+              : "Controlled workspace task execution";
 
-          const approver = decision.approvedBy ?? "human-operator";
-          if (decision.approved) {
-            approvedTaskIds.add(waitingTask.id);
+            const existingPending = this.approvalCenter
+              .listApprovals({ workId: work.id, status: "PENDING" })
+              .find((a) => a.taskId === waitingTask.id);
+            const approvalRequest =
+              existingPending ??
+              this.approvalCenter.requestApproval({
+                workId: work.id,
+                taskId: waitingTask.id,
+                projectId: work.projectId,
+                operation: approvalOp,
+                affectedResources: [work.projectId],
+                expectedImpact,
+                reason: approvalReason,
+                requestedBy: actor,
+                payloadDigest,
+              });
+
             this.recordEvent({
               workId: work.id,
               projectId: work.projectId,
               taskId: waitingTask.id,
-              eventType: "APPROVAL_GRANTED",
-              actor: approver,
-              payload: { planTaskKey: waitingTask.planTaskKey },
+              eventType: "APPROVAL_REQUESTED",
+              actor,
+              payload: {
+                planTaskKey: waitingTask.planTaskKey,
+                reason: approvalReason,
+                approvalId: approvalRequest.id,
+              },
             });
-            taskToStart = waitingTask;
+
+            if (this.approvalHandler && options.interactiveApproval !== false) {
+              const decision = await this.approvalHandler.requestApproval({
+                taskId: waitingTask.id,
+                actor,
+                toolName: approvalOp,
+                category: "system",
+                workingDirectory: workspace.canonicalRootPath,
+                sanitizedInput: {
+                  workId: work.id,
+                  taskId: waitingTask.id,
+                  title: waitingTask.title,
+                  hasSideEffects: waitingTask.hasSideEffects,
+                },
+                permissionLevel: "HUMAN_APPROVAL",
+                reasons: [approvalReason],
+                detectedRisks: waitingTask.hasSideEffects
+                  ? ["Task declared with external or workspace side effects"]
+                  : [],
+              });
+
+              const approver = decision.approvedBy ?? "human-owner";
+              if (decision.approved) {
+                const decided = this.approvalCenter.decide({
+                  approvalId: approvalRequest.id,
+                  decision: "APPROVED",
+                  decidedBy: approver,
+                  note: decision.reason ?? "Approved interactively",
+                });
+                this.approvalCenter.revalidateAndConsume({
+                  approvalId: decided.id,
+                  operation: decided.operation,
+                  affectedResources: decided.affectedResources,
+                  expectedImpact: decided.expectedImpact,
+                  reason: decided.reason,
+                  payloadDigest,
+                  consumedBy: actor,
+                });
+                taskToStart = this.workRepository.findTaskById(waitingTask.id) ?? waitingTask;
+              } else {
+                this.approvalCenter.decide({
+                  approvalId: approvalRequest.id,
+                  decision: "DENIED",
+                  decidedBy: approver,
+                  note: decision.reason ?? "Human approval denied",
+                });
+                work = this.workRepository.transitionWorkStatus({
+                  workId: work.id,
+                  expectedStatus: "RUNNING",
+                  expectedVersion: work.version,
+                  nextStatus: "BLOCKED",
+                });
+                this.recordEvent({
+                  workId: work.id,
+                  projectId: work.projectId,
+                  taskId: waitingTask.id,
+                  eventType: "WORK_BLOCKED",
+                  actor: approver,
+                  payload: { reason: decision.reason ?? "Approval denied" },
+                });
+                break;
+              }
+            } else {
+              work = this.workRepository.transitionWorkStatus({
+                workId: work.id,
+                expectedStatus: "RUNNING",
+                expectedVersion: work.version,
+                nextStatus: "BLOCKED",
+              });
+              this.recordEvent({
+                workId: work.id,
+                projectId: work.projectId,
+                taskId: waitingTask.id,
+                eventType: "WORK_BLOCKED",
+                actor,
+                payload: {
+                  reason: `Awaiting human approval for task '${waitingTask.planTaskKey}'`,
+                  approvalId: approvalRequest.id,
+                },
+              });
+              break;
+            }
+          }
+        } else if (!approvedTaskIds.has(taskToStart.id)) {
+          const { task: waitingTask } = this.workRepository.transitionTaskStatus({
+            taskId: taskToStart.id,
+            expectedStatus: "READY",
+            expectedVersion: taskToStart.version,
+            nextStatus: "WAITING_APPROVAL",
+          });
+          this.recordEvent({
+            workId: work.id,
+            projectId: work.projectId,
+            taskId: waitingTask.id,
+            eventType: "APPROVAL_REQUESTED",
+            actor,
+            payload: {
+              planTaskKey: waitingTask.planTaskKey,
+              reason: plannedSpec?.approvalReason ?? "Task requires human approval",
+            },
+          });
+
+          if (this.approvalHandler && options.interactiveApproval !== false) {
+            const decision = await this.approvalHandler.requestApproval({
+              taskId: waitingTask.id,
+              actor,
+              toolName: `work.task:${waitingTask.planTaskKey}`,
+              category: "system",
+              workingDirectory: workspace.canonicalRootPath,
+              sanitizedInput: {
+                workId: work.id,
+                taskId: waitingTask.id,
+                title: waitingTask.title,
+                hasSideEffects: waitingTask.hasSideEffects,
+              },
+              permissionLevel: "HUMAN_APPROVAL",
+              reasons: [
+                plannedSpec?.approvalReason ??
+                  `Task '${waitingTask.title}' requires explicit human approval`,
+              ],
+              detectedRisks: waitingTask.hasSideEffects
+                ? ["Task declared with external or workspace side effects"]
+                : [],
+            });
+
+            const approver = decision.approvedBy ?? "human-owner";
+            if (decision.approved) {
+              approvedTaskIds.add(waitingTask.id);
+              this.recordEvent({
+                workId: work.id,
+                projectId: work.projectId,
+                taskId: waitingTask.id,
+                eventType: "APPROVAL_GRANTED",
+                actor: approver,
+                payload: { planTaskKey: waitingTask.planTaskKey },
+              });
+              taskToStart = waitingTask;
+            } else {
+              this.denyTask(
+                work.id,
+                waitingTask.id,
+                approver,
+                decision.reason ?? "Human approval denied",
+              );
+              work = this.workRepository.transitionWorkStatus({
+                workId: work.id,
+                expectedStatus: "RUNNING",
+                expectedVersion: work.version,
+                nextStatus: "BLOCKED",
+              });
+              this.recordEvent({
+                workId: work.id,
+                projectId: work.projectId,
+                taskId: waitingTask.id,
+                eventType: "WORK_BLOCKED",
+                actor: approver,
+                payload: { reason: decision.reason ?? "Approval denied" },
+              });
+              break;
+            }
           } else {
-            this.denyTask(
-              work.id,
-              waitingTask.id,
-              approver,
-              decision.reason ?? "Human approval denied",
-            );
+            // Deferred approval: block work until operator calls approveTask/denyTask
             work = this.workRepository.transitionWorkStatus({
               workId: work.id,
               expectedStatus: "RUNNING",
@@ -663,28 +893,11 @@ export class WorkEngine {
               projectId: work.projectId,
               taskId: waitingTask.id,
               eventType: "WORK_BLOCKED",
-              actor: approver,
-              payload: { reason: decision.reason ?? "Approval denied" },
+              actor,
+              payload: { reason: `Awaiting human approval for task '${waitingTask.planTaskKey}'` },
             });
             break;
           }
-        } else {
-          // Deferred approval: block work until operator calls approveTask/denyTask
-          work = this.workRepository.transitionWorkStatus({
-            workId: work.id,
-            expectedStatus: "RUNNING",
-            expectedVersion: work.version,
-            nextStatus: "BLOCKED",
-          });
-          this.recordEvent({
-            workId: work.id,
-            projectId: work.projectId,
-            taskId: waitingTask.id,
-            eventType: "WORK_BLOCKED",
-            actor,
-            payload: { reason: `Awaiting human approval for task '${waitingTask.planTaskKey}'` },
-          });
-          break;
         }
       }
 

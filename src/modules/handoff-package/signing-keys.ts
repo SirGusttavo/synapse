@@ -6,10 +6,29 @@ import type { HandoffSigningKeyRecord } from "../../kernel/stage6-types.js";
 import type { ActorRegistry } from "../handoff-ledger/index.js";
 import type { CredentialVault } from "../security/index.js";
 
-interface PersistedTrustStore {
-  version: 1;
+const TRUST_STORE_HMAC_KEY = "handoff.truststore.hmac.v1";
+
+interface PersistedTrustStoreBody {
+  version: 1 | 2;
   keys: HandoffSigningKeyRecord[];
   importedPackageIds: Array<{ packageId: string; importedAt: string }>;
+}
+
+interface PersistedTrustStore extends PersistedTrustStoreBody {
+  integrityHmac?: string;
+}
+
+function safeEqualHex(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function computeTrustStoreHmac(body: PersistedTrustStoreBody, hmacKey: string): string {
+  return crypto.createHmac("sha256", hmacKey).update(canonicalizeJson(body), "utf8").digest("hex");
 }
 
 export interface HandoffSigningKeyManagerOptions {
@@ -66,6 +85,7 @@ export class HandoffSigningKeyManager {
   private readonly trustStorePath: string | null;
   private readonly keys = new Map<string, HandoffSigningKeyRecord>();
   private readonly importedPackages = new Map<string, string>();
+  private tamperDetected = false;
 
   constructor(options: HandoffSigningKeyManagerOptions) {
     this.credentialVault = options.credentialVault;
@@ -74,24 +94,86 @@ export class HandoffSigningKeyManager {
     this.loadStore();
   }
 
+  public isTampered(): boolean {
+    return this.tamperDetected;
+  }
+
+  private getExistingTrustStoreHmacKey(): string | null {
+    if (!this.credentialVault.getStatus().available) {
+      return null;
+    }
+    try {
+      return this.credentialVault.resolveSecret(TRUST_STORE_HMAC_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  private getOrCreateTrustStoreHmacKey(): string | null {
+    if (!this.credentialVault.getStatus().available) {
+      return null;
+    }
+    const existing = this.getExistingTrustStoreHmacKey();
+    if (existing) {
+      return existing;
+    }
+    const generated = crypto.randomBytes(32).toString("hex");
+    this.credentialVault.setCredential({
+      key: TRUST_STORE_HMAC_KEY,
+      secret: generated,
+      label: "SYNAPSE Handoff Trust Store Integrity HMAC Key",
+      providerId: "synapse-handoff-signing",
+    });
+    return generated;
+  }
+
   private loadStore(): void {
     if (!this.trustStorePath || !fs.existsSync(this.trustStorePath)) {
       return;
     }
     try {
+      const stat = fs.lstatSync(this.trustStorePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        this.tamperDetected = true;
+        this.keys.clear();
+        this.importedPackages.clear();
+        return;
+      }
+
       const raw = JSON.parse(fs.readFileSync(this.trustStorePath, "utf8")) as PersistedTrustStore;
-      if (Array.isArray(raw.keys)) {
-        for (const k of raw.keys) {
-          this.keys.set(k.keyId, k);
+      const body: PersistedTrustStoreBody = {
+        version: raw.version === 2 ? 2 : 1,
+        keys: Array.isArray(raw.keys) ? raw.keys : [],
+        importedPackageIds: Array.isArray(raw.importedPackageIds) ? raw.importedPackageIds : [],
+      };
+
+      const storedHmacKey = this.getExistingTrustStoreHmacKey();
+      const hasFileHmac = typeof raw.integrityHmac === "string" && raw.integrityHmac.length > 0;
+      if (storedHmacKey || hasFileHmac || raw.version === 2) {
+        if (!storedHmacKey || !hasFileHmac) {
+          this.tamperDetected = true;
+          this.keys.clear();
+          this.importedPackages.clear();
+          return;
+        }
+        const expected = computeTrustStoreHmac(body, storedHmacKey);
+        if (!safeEqualHex(raw.integrityHmac as string, expected)) {
+          this.tamperDetected = true;
+          this.keys.clear();
+          this.importedPackages.clear();
+          return;
         }
       }
-      if (Array.isArray(raw.importedPackageIds)) {
-        for (const entry of raw.importedPackageIds) {
-          this.importedPackages.set(entry.packageId, entry.importedAt);
-        }
+
+      for (const k of body.keys) {
+        this.keys.set(k.keyId, k);
+      }
+      for (const entry of body.importedPackageIds) {
+        this.importedPackages.set(entry.packageId, entry.importedAt);
       }
     } catch {
-      // Fail-closed: corrupt trust store yields empty trust set rather than trusting arbitrary keys
+      // Fail-closed: corrupt or tampered trust store yields empty trust set rather than trusting arbitrary keys
+      this.tamperDetected = true;
       this.keys.clear();
       this.importedPackages.clear();
     }
@@ -101,16 +183,25 @@ export class HandoffSigningKeyManager {
     if (!this.trustStorePath) {
       return;
     }
+    if (this.tamperDetected) {
+      throw new PolicyDeniedError(
+        "Refusing to persist trust store while integrity tamper flag is active",
+      );
+    }
     const dir = path.dirname(this.trustStorePath);
     fs.mkdirSync(dir, { recursive: true });
-    const payload: PersistedTrustStore = {
-      version: 1,
+    const hmacKey = this.getOrCreateTrustStoreHmacKey();
+    const body: PersistedTrustStoreBody = {
+      version: hmacKey ? 2 : 1,
       keys: [...this.keys.values()],
       importedPackageIds: [...this.importedPackages.entries()].map(([packageId, importedAt]) => ({
         packageId,
         importedAt,
       })),
     };
+    const payload: PersistedTrustStore = hmacKey
+      ? { ...body, integrityHmac: computeTrustStoreHmac(body, hmacKey) }
+      : body;
     const tmp = `${this.trustStorePath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, {
       encoding: "utf8",
@@ -278,6 +369,11 @@ export class HandoffSigningKeyManager {
     signerActorId: string;
     canonicalPayload: string;
   }): { signatureBase64: string; key: HandoffSigningKeyRecord } {
+    if (this.tamperDetected) {
+      throw new PolicyDeniedError(
+        "Ed25519 trust store integrity verification failed (file tampered on disk)",
+      );
+    }
     const key = this.keys.get(params.keyId);
     if (!key) {
       throw new HandoffError(`Signing key '${params.keyId}' not found`);
@@ -322,6 +418,12 @@ export class HandoffSigningKeyManager {
     canonicalPayload: string;
     signatureBase64: string;
   }): { valid: boolean; reason: string | null } {
+    if (this.tamperDetected) {
+      return {
+        valid: false,
+        reason: "Ed25519 trust store integrity verification failed (file tampered on disk)",
+      };
+    }
     const key = this.keys.get(params.keyId);
     if (!key) {
       return { valid: false, reason: `Untrusted/unknown signing keyId '${params.keyId}'` };

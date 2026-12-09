@@ -11,6 +11,16 @@ import { redactText } from "./redactor.js";
 const CREDENTIAL_KEY_PATTERN = /^[a-zA-Z0-9._:-]{1,96}$/;
 const TARGET_PREFIX = "synapse:cred:";
 
+export const RESERVED_INTERNAL_CREDENTIAL_PREFIXES: readonly string[] = [
+  "handoff.ed25519.",
+  "handoff.truststore.",
+];
+
+export function isReservedInternalCredentialKey(key: string): boolean {
+  const normalized = key.trim().toLowerCase();
+  return RESERVED_INTERNAL_CREDENTIAL_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
 export interface ICredentialVaultBackend {
   readonly id: CredentialVaultBackendId;
   isAvailable(): boolean;
@@ -103,7 +113,12 @@ public static class SynapseCredMan {
 }
 `;
 
+let cachedPowerShellExecutable: string | null | undefined;
+
 function detectPowerShellExecutable(): string | null {
+  if (cachedPowerShellExecutable !== undefined) {
+    return cachedPowerShellExecutable;
+  }
   for (const candidate of ["pwsh.exe", "powershell.exe"]) {
     try {
       execFileSync(
@@ -115,11 +130,13 @@ function detectPowerShellExecutable(): string | null {
           timeout: 4_000,
         },
       );
+      cachedPowerShellExecutable = candidate;
       return candidate;
     } catch {
       // Try next executable
     }
   }
+  cachedPowerShellExecutable = null;
   return null;
 }
 
@@ -130,26 +147,31 @@ function detectPowerShellExecutable(): string | null {
  */
 export class WindowsCredentialManagerBackend implements ICredentialVaultBackend {
   public readonly id: CredentialVaultBackendId = "windows-credential-manager";
-  private readonly executable: string | null;
+  private readonly explicitExecutable: string | null | undefined;
 
   constructor(executable?: string | null) {
-    this.executable =
-      executable !== undefined
-        ? executable
-        : process.platform === "win32"
-          ? detectPowerShellExecutable()
-          : null;
+    this.explicitExecutable = executable;
+  }
+
+  private resolveExecutable(): string | null {
+    if (this.explicitExecutable !== undefined) {
+      return this.explicitExecutable;
+    }
+    if (process.platform !== "win32") {
+      return null;
+    }
+    return detectPowerShellExecutable();
   }
 
   public isAvailable(): boolean {
-    return process.platform === "win32" && this.executable !== null;
+    return process.platform === "win32" && this.resolveExecutable() !== null;
   }
 
   public unavailableReason(): string | null {
     if (process.platform !== "win32") {
       return "Windows Credential Manager is only available on win32";
     }
-    if (!this.executable) {
+    if (!this.resolveExecutable()) {
       return "No PowerShell runtime available to access Windows Credential Manager";
     }
     return null;
@@ -160,7 +182,8 @@ export class WindowsCredentialManagerBackend implements ICredentialVaultBackend 
     target: string;
     secret?: string;
   }): string {
-    if (!this.executable) {
+    const executable = this.resolveExecutable();
+    if (!executable) {
       throw new VaultError("Windows Credential Manager backend is unavailable");
     }
 
@@ -179,7 +202,7 @@ export class WindowsCredentialManagerBackend implements ICredentialVaultBackend 
     const encoded = Buffer.from(script, "utf16le").toString("base64");
     try {
       return execFileSync(
-        this.executable,
+        executable,
         ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
         {
           input: JSON.stringify(payload),

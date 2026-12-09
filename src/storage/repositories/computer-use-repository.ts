@@ -31,10 +31,8 @@ export const DEFAULT_DOMAIN_POLICY: DomainPolicyConfig = {
     "docs.python.org",
     "typescriptlang.org",
     "www.typescriptlang.org",
-    "127.0.0.1",
-    "localhost",
   ],
-  blockedDomains: ["169.254.169.254", "metadata.google.internal"],
+  blockedDomains: ["169.254.169.254", "metadata.google.internal", "metadata.goog"],
   allowDownloads: false,
   maxRedirects: 5,
   maxSessionMinutes: 15,
@@ -263,6 +261,36 @@ export class SqliteComputerUseRepository {
         action.error,
         action.createdAt,
       );
+  }
+
+  public findActionById(id: string): ComputerUseActionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM computer_use_actions WHERE id = ?")
+      .get(id) as unknown as ActionRow | undefined;
+    return row ? this.mapAction(row) : null;
+  }
+
+  public updateActionApproval(params: {
+    id: string;
+    approvalStatus: ComputerUseActionRecord["approvalStatus"];
+    status: ComputerUseActionRecord["status"];
+    result: Record<string, unknown>;
+    error: string | null;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE computer_use_actions
+         SET approval_status = ?, status = ?, result_json = ?, error = ?
+         WHERE id = ?`,
+      )
+      .run(
+        params.approvalStatus,
+        params.status,
+        JSON.stringify(params.result),
+        params.error,
+        params.id,
+      );
+    return Number(res.changes) > 0;
   }
 
   public listActions(filter?: {

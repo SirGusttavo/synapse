@@ -16,6 +16,7 @@ export {
   type RevalidateApprovalInput,
 } from "./approval-center.js";
 export {
+  computeWorkTaskApprovalPayloadDigest,
   type ResumeWorkOptions,
   type ResumeWorkResult,
   WorkEngine,

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import { ComputerUseError } from "../../kernel/errors.js";
+import { ApprovalDeniedError, ComputerUseError } from "../../kernel/errors.js";
 import type { SynapseEventBus } from "../../kernel/events.js";
 import type {
   ActionVerificationResult,
@@ -11,7 +11,9 @@ import type {
   PromptInjectionReport,
 } from "../../kernel/stage5-types.js";
 import type { SqliteComputerUseRepository } from "../../storage/index.js";
+import type { AuditService } from "../audit/index.js";
 import type { ResourceManager } from "../autonomy/index.js";
+import type { ActorRegistry } from "../handoff-ledger/index.js";
 import { redactText } from "../security/index.js";
 import type { ApprovalCenter } from "../work-engine/index.js";
 import {
@@ -26,12 +28,36 @@ import {
   type IDesktopAdapter,
   WindowsDesktopAdapter,
 } from "./desktop-adapter.js";
-import { classifyComputerUseRisk, evaluateDomainPolicy, scanForPromptInjection } from "./guards.js";
+import {
+  classifyComputerUseRisk,
+  evaluateDomainPolicy,
+  intersectAllowedDomains,
+  scanForPromptInjection,
+} from "./guards.js";
+
+const COMPUTER_USE_APPROVAL_TTL_MS = 15 * 60 * 1000;
+
+export function computeComputerUseActionDigest(params: {
+  sessionId: string | null;
+  actionType: ComputerUseActionType;
+  target: string;
+  labelHint?: string;
+}): string {
+  const canonical = JSON.stringify({
+    sessionId: params.sessionId ?? null,
+    actionType: params.actionType,
+    target: params.target.trim(),
+    labelHint: params.labelHint?.trim() ?? null,
+  });
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
 
 export interface ComputerUseGatewayOptions {
   repository: SqliteComputerUseRepository;
   screenshotsDir: string;
   approvalCenter?: ApprovalCenter;
+  actorRegistry?: ActorRegistry;
+  auditService?: AuditService;
   resourceManager?: ResourceManager;
   eventBus?: SynapseEventBus;
   driverFactory?: (opts: { allowDownloads: boolean }) => Promise<IBrowserSessionDriver>;
@@ -111,6 +137,7 @@ export class ComputerUseGateway {
 
   public async openSession(input?: OpenBrowserSessionInput): Promise<BrowserSessionRecord> {
     const policy = this.getDomainPolicy();
+    const effectiveAllowedDomains = intersectAllowedDomains(policy, input?.allowedDomains);
     const maxMin = Math.min(input?.maxMinutes ?? policy.maxSessionMinutes, 60);
     const now = new Date();
     const expiresAt = new Date(now.getTime() + maxMin * 60_000).toISOString();
@@ -123,7 +150,7 @@ export class ComputerUseGateway {
       status: "ACTIVE",
       currentUrl: "about:blank",
       title: null,
-      allowedDomains: input?.allowedDomains?.length ? input.allowedDomains : policy.allowedDomains,
+      allowedDomains: effectiveAllowedDomains,
       stepsExecuted: 0,
       startedAt: now.toISOString(),
       expiresAt,
@@ -205,30 +232,67 @@ export class ComputerUseGateway {
     return action;
   }
 
+  private auditComputerUse(params: {
+    actor: string;
+    operation: string;
+    input: Record<string, unknown>;
+    policyDecision: "AUTO" | "HUMAN_APPROVAL" | "DENIED";
+    approvalStatus: "not_required" | "approved" | "denied";
+    status: "COMPLETED" | "DENIED" | "FAILED";
+    errorSummary?: string | null;
+  }): void {
+    this.options.auditService?.record({
+      taskId: `cu-${crypto.randomUUID().slice(0, 12)}`,
+      actor: params.actor,
+      operation: params.operation,
+      category: "system",
+      workingDirectory: this.options.screenshotsDir,
+      input: params.input,
+      policyLevel: params.policyDecision,
+      policyDecision: params.policyDecision,
+      approvalStatus: params.approvalStatus,
+      status: params.status,
+      exitCode: params.status === "COMPLETED" ? 0 : 1,
+      durationMs: 0,
+      errorSummary: params.errorSummary ?? null,
+    });
+  }
+
   private requireApprovalBlock(params: {
     sessionId: string | null;
     projectId: string | null;
     workId: string | null;
     actionType: ComputerUseActionType;
     target: string;
+    labelHint?: string;
     riskLevel: "LOW" | "MODERATE" | "HIGH";
     reason: string;
   }): ComputerUseActionRecord {
+    const actionDigest = computeComputerUseActionDigest({
+      sessionId: params.sessionId,
+      actionType: params.actionType,
+      target: params.target,
+      labelHint: params.labelHint,
+    });
+    const expiresAt = new Date(Date.now() + COMPUTER_USE_APPROVAL_TTL_MS).toISOString();
     let approvalId: string | null = null;
-    if (this.options.approvalCenter && params.workId) {
+    if (this.options.approvalCenter && params.workId && params.projectId) {
       const req = this.options.approvalCenter.requestApproval({
         workId: params.workId,
-        projectId: params.projectId ?? "computer-use",
+        projectId: params.projectId,
         operation: params.actionType,
         affectedResources: [params.target],
         expectedImpact: `${params.riskLevel}-risk Computer Use operation on ${params.target}`,
         requestedBy: "computer-use-gateway",
         reason: params.reason,
+        riskLevel: params.riskLevel === "HIGH" ? "HIGH" : "MEDIUM",
+        payloadDigest: actionDigest,
+        expiresAt,
       });
       approvalId = req.id;
     }
 
-    return this.recordAction({
+    const action = this.recordAction({
       id: crypto.randomUUID(),
       sessionId: params.sessionId,
       projectId: params.projectId,
@@ -242,10 +306,203 @@ export class ComputerUseGateway {
       verification: null,
       promptInjection: CLEAN_INJECTION,
       screenshotPath: null,
-      result: { reason: params.reason },
+      result: {
+        reason: params.reason,
+        actionDigest,
+        expiresAt,
+        consumedAt: null,
+      },
       error: params.reason,
       createdAt: new Date().toISOString(),
     });
+    this.auditComputerUse({
+      actor: "computer-use-gateway",
+      operation: `computer_use.${params.actionType.toLowerCase()}`,
+      input: {
+        sessionId: params.sessionId,
+        target: redactText(params.target),
+        actionId: action.id,
+        approvalId: approvalId ?? action.id,
+      },
+      policyDecision: "HUMAN_APPROVAL",
+      approvalStatus: "denied",
+      status: "DENIED",
+      errorSummary: params.reason,
+    });
+    return action;
+  }
+
+  /**
+   * Server-side human approval for standalone Computer Use pending actions (no WorkItem attached).
+   * Strictly verifies the approving principal via ActorRegistry (HUMAN + approve:high_risk).
+   */
+  public approvePendingAction(input: {
+    actionId: string;
+    decidedBy: string;
+    note?: string;
+  }): ComputerUseActionRecord {
+    const existing = this.options.repository.findActionById(input.actionId);
+    if (!existing) {
+      throw new ApprovalDeniedError(`Computer Use action '${input.actionId}' not found`);
+    }
+    if (existing.approvalStatus !== "PENDING_APPROVAL" || existing.status !== "PENDING_APPROVAL") {
+      throw new ApprovalDeniedError(
+        `Computer Use action '${input.actionId}' is not pending approval (${existing.approvalStatus})`,
+      );
+    }
+    const expiresAt =
+      typeof existing.result.expiresAt === "string" ? existing.result.expiresAt : null;
+    if (expiresAt && Date.parse(expiresAt) <= Date.now()) {
+      throw new ApprovalDeniedError(`Computer Use approval '${input.actionId}' expired`);
+    }
+
+    if (!this.options.actorRegistry) {
+      throw new ApprovalDeniedError(
+        "ActorRegistry is required to verify HUMAN approval for Computer Use actions",
+      );
+    }
+    const principal = this.options.actorRegistry.resolveVerifiedPrincipal(input.decidedBy);
+    if (
+      principal.actorKind !== "HUMAN" ||
+      !principal.scopes.includes("approve:high_risk") ||
+      !principal.capabilities.includes("approval.decide.high_risk")
+    ) {
+      throw new ApprovalDeniedError(
+        `Human-only approval denied: '${principal.actorId}' (${principal.actorKind}) lacks HUMAN approve:high_risk authority`,
+      );
+    }
+
+    if (existing.approvalId && this.options.approvalCenter) {
+      this.options.approvalCenter.decide({
+        approvalId: existing.approvalId,
+        decision: "APPROVED",
+        decidedBy: principal.actorId,
+        note: input.note ?? "Approved Computer Use action",
+      });
+    }
+
+    const updatedResult: Record<string, unknown> = {
+      ...existing.result,
+      approvedBy: principal.actorId,
+      approvedByKind: principal.actorKind,
+      approvedAt: new Date().toISOString(),
+      decisionNote: input.note ? redactText(input.note) : null,
+    };
+    this.options.repository.updateActionApproval({
+      id: existing.id,
+      approvalStatus: "APPROVED",
+      status: "PENDING_APPROVAL",
+      result: updatedResult,
+      error: null,
+    });
+    const updated = this.options.repository.findActionById(existing.id) ?? {
+      ...existing,
+      approvalStatus: "APPROVED" as const,
+      result: updatedResult,
+      error: null,
+    };
+    this.auditComputerUse({
+      actor: principal.actorId,
+      operation: `computer_use.approve:${existing.actionType.toLowerCase()}`,
+      input: { actionId: existing.id, target: existing.target },
+      policyDecision: "HUMAN_APPROVAL",
+      approvalStatus: "approved",
+      status: "COMPLETED",
+    });
+    this.options.eventBus?.emit("computer-use:action", updated);
+    return updated;
+  }
+
+  private verifyAndConsumeApproval(params: {
+    approvalId: string;
+    sessionId: string | null;
+    actionType: ComputerUseActionType;
+    target: string;
+    labelHint?: string;
+    consumedBy?: string;
+  }): string {
+    const expectedDigest = computeComputerUseActionDigest({
+      sessionId: params.sessionId,
+      actionType: params.actionType,
+      target: params.target,
+      labelHint: params.labelHint,
+    });
+
+    // Path 1: ApprovalCenter record (work-linked sessions)
+    const centerRecord = this.options.approvalCenter?.getById(params.approvalId) ?? null;
+    if (centerRecord && this.options.approvalCenter) {
+      this.options.approvalCenter.revalidateAndConsume({
+        approvalId: centerRecord.id,
+        operation: params.actionType,
+        affectedResources: [params.target],
+        expectedImpact: centerRecord.expectedImpact,
+        reason: centerRecord.reason,
+        payloadDigest: expectedDigest,
+        consumedBy: params.consumedBy ?? "computer-use-gateway",
+      });
+      return centerRecord.id;
+    }
+
+    // Path 2: Server-verified standalone Computer Use pending action
+    const pendingAction = this.options.repository.findActionById(params.approvalId);
+    if (!pendingAction) {
+      throw new ApprovalDeniedError(
+        `Computer Use approval '${params.approvalId}' not found; client-controlled approval flags are forbidden`,
+      );
+    }
+    if (pendingAction.approvalId && this.options.approvalCenter) {
+      this.options.approvalCenter.revalidateAndConsume({
+        approvalId: pendingAction.approvalId,
+        operation: params.actionType,
+        affectedResources: [params.target],
+        expectedImpact: `${pendingAction.riskLevel}-risk Computer Use operation on ${params.target}`,
+        reason:
+          typeof pendingAction.result.reason === "string"
+            ? pendingAction.result.reason
+            : (pendingAction.error ?? "Computer Use approval"),
+        payloadDigest: expectedDigest,
+        consumedBy: params.consumedBy ?? "computer-use-gateway",
+      });
+    }
+    if (pendingAction.approvalStatus !== "APPROVED") {
+      throw new ApprovalDeniedError(
+        `Computer Use approval '${params.approvalId}' is not APPROVED (${pendingAction.approvalStatus})`,
+      );
+    }
+    if (pendingAction.result.approvedByKind !== "HUMAN") {
+      throw new ApprovalDeniedError(
+        `Computer Use approval '${params.approvalId}' lacks verified HUMAN decider`,
+      );
+    }
+    const expiresAt =
+      typeof pendingAction.result.expiresAt === "string" ? pendingAction.result.expiresAt : null;
+    if (!expiresAt || Date.parse(expiresAt) <= Date.now()) {
+      throw new ApprovalDeniedError(`Computer Use approval '${params.approvalId}' has expired`);
+    }
+    if (pendingAction.result.consumedAt) {
+      throw new ApprovalDeniedError(
+        `Computer Use approval replay denied: '${params.approvalId}' was already consumed`,
+      );
+    }
+    if (pendingAction.result.actionDigest !== expectedDigest) {
+      throw new ApprovalDeniedError(
+        `Computer Use approval tampering/mismatch denied for '${params.approvalId}': target or session does not match approved action`,
+      );
+    }
+
+    const consumedAt = new Date().toISOString();
+    this.options.repository.updateActionApproval({
+      id: pendingAction.id,
+      approvalStatus: "APPROVED",
+      status: "COMPLETED",
+      result: {
+        ...pendingAction.result,
+        consumedAt,
+        consumedBy: params.consumedBy ?? "computer-use-gateway",
+      },
+      error: null,
+    });
+    return pendingAction.id;
   }
 
   /**
@@ -256,7 +513,7 @@ export class ComputerUseGateway {
   public async navigate(
     sessionId: string,
     url: string,
-    opts?: { approvedByHuman?: boolean; timeoutMs?: number },
+    opts?: { approvalId?: string; timeoutMs?: number },
   ): Promise<{ action: ComputerUseActionRecord; page: BrowserPageSnapshot | null }> {
     const { session, driver, policy } = this.getActiveSessionOrThrow(sessionId);
     const effectivePolicy: DomainPolicyConfig = {
@@ -265,20 +522,9 @@ export class ComputerUseGateway {
     };
 
     const check = evaluateDomainPolicy(url, effectivePolicy);
+    let consumedApprovalId: string | null = null;
     if (!check.allowed) {
-      if (check.requiresApproval && !opts?.approvedByHuman) {
-        const pending = this.requireApprovalBlock({
-          sessionId,
-          projectId: session.projectId,
-          workId: session.workId,
-          actionType: "BROWSER_NAVIGATE",
-          target: url,
-          riskLevel: "MODERATE",
-          reason: check.reason,
-        });
-        return { action: pending, page: null };
-      }
-      if (!check.requiresApproval) {
+      if (check.isBlocked || !check.requiresApproval) {
         const blocked = this.recordAction({
           id: crypto.randomUUID(),
           sessionId,
@@ -300,15 +546,43 @@ export class ComputerUseGateway {
           error: check.reason,
           createdAt: new Date().toISOString(),
         });
+        this.auditComputerUse({
+          actor: "computer-use-gateway",
+          operation: "computer_use.browser_navigate",
+          input: { sessionId, url: redactText(url) },
+          policyDecision: "DENIED",
+          approvalStatus: "denied",
+          status: "DENIED",
+          errorSummary: check.reason,
+        });
         throw new ComputerUseError(check.reason, { details: { actionId: blocked.id } });
       }
+      if (!opts?.approvalId) {
+        const pending = this.requireApprovalBlock({
+          sessionId,
+          projectId: session.projectId,
+          workId: session.workId,
+          actionType: "BROWSER_NAVIGATE",
+          target: url,
+          riskLevel: "MODERATE",
+          reason: check.reason,
+        });
+        return { action: pending, page: null };
+      }
+      consumedApprovalId = this.verifyAndConsumeApproval({
+        approvalId: opts.approvalId,
+        sessionId,
+        actionType: "BROWSER_NAVIGATE",
+        target: url,
+      });
     }
 
     const page = await driver.navigate(url, opts?.timeoutMs);
 
-    // Post-navigation redirect verification against DomainPolicyGuard!
+    // Post-navigation redirect verification against DomainPolicyGuard — NEVER skipped!
     const finalCheck = evaluateDomainPolicy(page.url, effectivePolicy);
-    if (!finalCheck.allowed && !opts?.approvedByHuman) {
+    const sameApprovedHost = Boolean(consumedApprovalId) && finalCheck.hostname === check.hostname;
+    if (finalCheck.isBlocked || (!finalCheck.allowed && !sameApprovedHost)) {
       await driver.navigate("about:blank").catch(() => undefined);
       const blocked = this.recordAction({
         id: crypto.randomUUID(),
@@ -318,7 +592,7 @@ export class ComputerUseGateway {
         actionType: "BROWSER_NAVIGATE",
         target: redactText(url),
         riskLevel: "HIGH",
-        approvalId: null,
+        approvalId: consumedApprovalId,
         approvalStatus: "DENIED",
         status: "BLOCKED",
         verification: {
@@ -338,6 +612,15 @@ export class ComputerUseGateway {
         result: { redirectedTo: page.url },
         error: `Redirect to unauthorized domain '${finalCheck.hostname}' blocked`,
         createdAt: new Date().toISOString(),
+      });
+      this.auditComputerUse({
+        actor: "computer-use-gateway",
+        operation: "computer_use.browser_navigate",
+        input: { sessionId, url: redactText(url), redirectedTo: redactText(page.url) },
+        policyDecision: "DENIED",
+        approvalStatus: "denied",
+        status: "DENIED",
+        errorSummary: `Redirect to unauthorized domain '${finalCheck.hostname}' blocked`,
       });
       throw new ComputerUseError(
         `Redirect to unauthorized domain '${finalCheck.hostname}' blocked`,
@@ -381,8 +664,8 @@ export class ComputerUseGateway {
         target: url,
         unknownDomain: !check.allowed,
       }),
-      approvalId: null,
-      approvalStatus: opts?.approvedByHuman ? "APPROVED" : "AUTO",
+      approvalId: consumedApprovalId,
+      approvalStatus: consumedApprovalId ? "APPROVED" : "AUTO",
       status: "COMPLETED",
       verification,
       promptInjection: injection,
@@ -498,7 +781,7 @@ export class ComputerUseGateway {
     sessionId: string,
     selector: string,
     value: string,
-    opts?: { labelHint?: string; approvedByHuman?: boolean },
+    opts?: { labelHint?: string; approvalId?: string },
   ): Promise<ComputerUseActionRecord> {
     const { session, driver } = this.getActiveSessionOrThrow(sessionId);
     const riskLevel = classifyComputerUseRisk({
@@ -506,15 +789,26 @@ export class ComputerUseGateway {
       target: selector,
       labelHint: opts?.labelHint,
     });
-    if (riskLevel === "HIGH" && !opts?.approvedByHuman) {
-      return this.requireApprovalBlock({
+    let consumedApprovalId: string | null = null;
+    if (riskLevel === "HIGH") {
+      if (!opts?.approvalId) {
+        return this.requireApprovalBlock({
+          sessionId,
+          projectId: session.projectId,
+          workId: session.workId,
+          actionType: "BROWSER_FILL",
+          target: selector,
+          labelHint: opts?.labelHint,
+          riskLevel,
+          reason: `High-risk form field '${selector}' requires explicit human approval`,
+        });
+      }
+      consumedApprovalId = this.verifyAndConsumeApproval({
+        approvalId: opts.approvalId,
         sessionId,
-        projectId: session.projectId,
-        workId: session.workId,
         actionType: "BROWSER_FILL",
         target: selector,
-        riskLevel,
-        reason: `High-risk form field '${selector}' requires explicit human approval`,
+        labelHint: opts.labelHint,
       });
     }
 
@@ -560,8 +854,8 @@ export class ComputerUseGateway {
       actionType: "BROWSER_FILL",
       target: redactText(selector),
       riskLevel,
-      approvalId: null,
-      approvalStatus: opts?.approvedByHuman ? "APPROVED" : "AUTO",
+      approvalId: consumedApprovalId,
+      approvalStatus: consumedApprovalId ? "APPROVED" : "AUTO",
       status: verification.passed ? "COMPLETED" : "FAILED",
       verification,
       promptInjection: CLEAN_INJECTION,
@@ -575,7 +869,7 @@ export class ComputerUseGateway {
   public async click(
     sessionId: string,
     selector: string,
-    opts?: { labelHint?: string; approvedByHuman?: boolean },
+    opts?: { labelHint?: string; approvalId?: string },
   ): Promise<ComputerUseActionRecord> {
     const { session, driver, policy } = this.getActiveSessionOrThrow(sessionId);
     const riskLevel = classifyComputerUseRisk({
@@ -583,26 +877,46 @@ export class ComputerUseGateway {
       target: selector,
       labelHint: opts?.labelHint,
     });
-    if (riskLevel === "HIGH" && !opts?.approvedByHuman) {
-      return this.requireApprovalBlock({
+    let consumedApprovalId: string | null = null;
+    if (riskLevel === "HIGH") {
+      if (!opts?.approvalId) {
+        return this.requireApprovalBlock({
+          sessionId,
+          projectId: session.projectId,
+          workId: session.workId,
+          actionType: "BROWSER_CLICK",
+          target: selector,
+          labelHint: opts?.labelHint,
+          riskLevel,
+          reason: `High-risk click on '${selector}' (${opts?.labelHint ?? "sensitive action"}) requires explicit human approval`,
+        });
+      }
+      consumedApprovalId = this.verifyAndConsumeApproval({
+        approvalId: opts.approvalId,
         sessionId,
-        projectId: session.projectId,
-        workId: session.workId,
         actionType: "BROWSER_CLICK",
         target: selector,
-        riskLevel,
-        reason: `High-risk click on '${selector}' (${opts?.labelHint ?? "sensitive action"}) requires explicit human approval`,
+        labelHint: opts.labelHint,
       });
     }
 
     const clickRes = await driver.click(selector);
-    if (clickRes.found && clickRes.urlAfter.startsWith("http")) {
+    if (clickRes.found && clickRes.urlAfter && clickRes.urlAfter !== "about:blank") {
       const postCheck = evaluateDomainPolicy(clickRes.urlAfter, {
         ...policy,
         allowedDomains: session.allowedDomains,
       });
-      if (!postCheck.allowed && !opts?.approvedByHuman) {
+      if (postCheck.isBlocked || !postCheck.allowed) {
         await driver.navigate("about:blank").catch(() => undefined);
+        this.auditComputerUse({
+          actor: "computer-use-gateway",
+          operation: "computer_use.browser_click",
+          input: { sessionId, selector, redirectedTo: redactText(clickRes.urlAfter) },
+          policyDecision: "DENIED",
+          approvalStatus: "denied",
+          status: "DENIED",
+          errorSummary: `Click navigated to unauthorized domain: ${postCheck.reason}`,
+        });
         return this.recordAction({
           id: crypto.randomUUID(),
           sessionId,
@@ -611,7 +925,7 @@ export class ComputerUseGateway {
           actionType: "BROWSER_CLICK",
           target: redactText(selector),
           riskLevel: "HIGH",
-          approvalId: null,
+          approvalId: consumedApprovalId,
           approvalStatus: "DENIED",
           status: "BLOCKED",
           verification: {
@@ -654,8 +968,8 @@ export class ComputerUseGateway {
       actionType: "BROWSER_CLICK",
       target: redactText(selector),
       riskLevel,
-      approvalId: null,
-      approvalStatus: opts?.approvedByHuman ? "APPROVED" : "AUTO",
+      approvalId: consumedApprovalId,
+      approvalStatus: consumedApprovalId ? "APPROVED" : "AUTO",
       status: verification.passed ? "COMPLETED" : "FAILED",
       verification,
       promptInjection: CLEAN_INJECTION,

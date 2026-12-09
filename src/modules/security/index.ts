@@ -7,6 +7,8 @@ export {
   type CredentialVaultOptions,
   createDefaultOsCredentialBackend,
   type ICredentialVaultBackend,
+  isReservedInternalCredentialKey,
+  RESERVED_INTERNAL_CREDENTIAL_PREFIXES,
   type SaveCredentialInput,
   UnavailableCredentialBackend,
   WindowsCredentialManagerBackend,
