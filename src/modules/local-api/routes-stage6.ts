@@ -173,8 +173,7 @@ export async function handleStage6ApiRoute(
       expiresAt: p.expiresAt,
       revokedAt: p.revokedAt,
       active:
-        p.revokedAt === null &&
-        (p.expiresAt === null || Date.parse(p.expiresAt) > Date.now()),
+        p.revokedAt === null && (p.expiresAt === null || Date.parse(p.expiresAt) > Date.now()),
     }));
     sendJson(res, 200, {
       currentActor: {

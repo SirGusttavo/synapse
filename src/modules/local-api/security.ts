@@ -316,7 +316,9 @@ export function sendError(res: http.ServerResponse, error: unknown): void {
     };
     const isConflict = error.details?.conflict === true;
     const isNotFound =
-      (error.code === "HANDOFF_ERROR" || error.code === "WORK_ERROR" || error.code === "PROJECT_ERROR") &&
+      (error.code === "HANDOFF_ERROR" ||
+        error.code === "WORK_ERROR" ||
+        error.code === "PROJECT_ERROR") &&
       /not found/i.test(error.message);
     const httpStatus = isConflict ? 409 : isNotFound ? 404 : (statusMap[error.code] ?? 500);
     sendJson(res, httpStatus, {

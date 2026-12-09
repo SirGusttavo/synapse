@@ -140,9 +140,7 @@ export async function handleApiRoute(
     const workOrderId = url.searchParams.get("workOrderId") ?? null;
     const lastEventParam = url.searchParams.get("lastEventId");
     const lastEventId =
-      lastEventParam && /^\d+$/.test(lastEventParam)
-        ? Number.parseInt(lastEventParam, 10)
-        : null;
+      lastEventParam && /^\d+$/.test(lastEventParam) ? Number.parseInt(lastEventParam, 10) : null;
     sseBroker.addClient(req, res, { projectId, workOrderId, lastEventId });
     return true;
   }
@@ -161,9 +159,14 @@ export async function handleApiRoute(
       limit: 50,
     });
     const activeWorkOrders = workOrders.filter((wo) =>
-      ["OPEN", "ASSIGNED", "IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "ESCALATED_TO_HUMAN"].includes(
-        wo.order.status,
-      ),
+      [
+        "OPEN",
+        "ASSIGNED",
+        "IN_PROGRESS",
+        "IN_REVIEW",
+        "CHANGES_REQUESTED",
+        "ESCALATED_TO_HUMAN",
+      ].includes(wo.order.status),
     );
     const inReviewWorkOrders = workOrders.filter((wo) => wo.order.status === "IN_REVIEW");
 

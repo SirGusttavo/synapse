@@ -247,7 +247,8 @@ export class SseBroker {
           `id: ${this.seq}\nevent: resync_required\ndata: ${JSON.stringify({
             requestedAfterEventId: lastEventId,
             latestEventId: replay.latestEventId,
-            reason: "Requested Last-Event-ID is outside the transient replay buffer; reload persisted state via REST API",
+            reason:
+              "Requested Last-Event-ID is outside the transient replay buffer; reload persisted state via REST API",
           })}\n\n`,
         );
       }

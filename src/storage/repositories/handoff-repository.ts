@@ -879,7 +879,9 @@ export class SqliteHandoffRepository implements IHandoffRepository {
       if (existingOrder && existingOrder !== link.orderId) {
         throw new HandoffError(
           `WorkItem '${link.workId}' is already owned by WorkOrder '${existingOrder}' and cannot be linked to '${link.orderId}'`,
-          { details: { workId: link.workId, existingOrderId: existingOrder, orderId: link.orderId } },
+          {
+            details: { workId: link.workId, existingOrderId: existingOrder, orderId: link.orderId },
+          },
         );
       }
       this.db
@@ -898,7 +900,11 @@ export class SqliteHandoffRepository implements IHandoffRepository {
       throw new StorageError(
         `Failed to link WorkItem '${link.workId}' to WorkOrder '${link.orderId}'`,
         {
-          details: { orderId: link.orderId, workId: link.workId, sqliteBusy: isSqliteBusyError(error) },
+          details: {
+            orderId: link.orderId,
+            workId: link.workId,
+            sqliteBusy: isSqliteBusyError(error),
+          },
           cause: error,
         },
       );
@@ -912,13 +918,10 @@ export class SqliteHandoffRepository implements IHandoffRepository {
         .run(orderId, workId);
       return Number(res.changes) > 0;
     } catch (error) {
-      throw new StorageError(
-        `Failed to unlink WorkItem '${workId}' from WorkOrder '${orderId}'`,
-        {
-          details: { orderId, workId, sqliteBusy: isSqliteBusyError(error) },
-          cause: error,
-        },
-      );
+      throw new StorageError(`Failed to unlink WorkItem '${workId}' from WorkOrder '${orderId}'`, {
+        details: { orderId, workId, sqliteBusy: isSqliteBusyError(error) },
+        cause: error,
+      });
     }
   }
 
