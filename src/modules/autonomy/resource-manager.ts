@@ -60,8 +60,24 @@ export function isWithinAllowedHours(
 
 export class ResourceManager {
   private activeConcurrentJobs = 0;
+  private unknownCostEventsDay = "";
+  private unknownCostEventsCount = 0;
+  private knownCostEventsCount = 0;
+  private unknownTokenEventsCount = 0;
+  private knownTokenEventsCount = 0;
 
   constructor(private readonly repository: SqliteResourceRepository) {}
+
+  private ensureDayBucket(now: Date = new Date()): void {
+    const dayKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+    if (this.unknownCostEventsDay !== dayKey) {
+      this.unknownCostEventsDay = dayKey;
+      this.unknownCostEventsCount = 0;
+      this.knownCostEventsCount = 0;
+      this.unknownTokenEventsCount = 0;
+      this.knownTokenEventsCount = 0;
+    }
+  }
 
   public getLimits(): ResourceLimitsConfig {
     const stored = this.repository.getLimits();
@@ -153,9 +169,27 @@ export class ResourceManager {
     category: ResourceUsageRecord["category"];
     durationMs: number;
     downloadBytes?: number;
-    tokensUsed?: number;
-    estimatedCostUsd?: number;
+    /** Actual provider-reported tokens; pass null/undefined when provider did not supply token usage (never fabricated). */
+    tokensUsed?: number | null;
+    /** Actual known cost in USD (0 for local free models); pass null when provider does not supply cost (classified as UNKNOWN). */
+    estimatedCostUsd?: number | null;
   }): ResourceUsageRecord {
+    this.ensureDayBucket();
+    if (params.tokensUsed === null || params.tokensUsed === undefined) {
+      if (params.providerId) {
+        this.unknownTokenEventsCount += 1;
+      }
+    } else {
+      this.knownTokenEventsCount += 1;
+    }
+    if (params.estimatedCostUsd === null || params.estimatedCostUsd === undefined) {
+      if (params.providerId) {
+        this.unknownCostEventsCount += 1;
+      }
+    } else {
+      this.knownCostEventsCount += 1;
+    }
+
     const memMb = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10;
     const record: ResourceUsageRecord = {
       id: crypto.randomUUID(),
@@ -165,13 +199,46 @@ export class ResourceManager {
       category: params.category,
       durationMs: Math.max(0, Math.round(params.durationMs)),
       downloadBytes: Math.max(0, Math.round(params.downloadBytes ?? 0)),
-      tokensUsed: Math.max(0, Math.round(params.tokensUsed ?? 0)),
-      estimatedCostUsd: Math.max(0, params.estimatedCostUsd ?? 0),
+      tokensUsed:
+        typeof params.tokensUsed === "number" && Number.isFinite(params.tokensUsed)
+          ? Math.max(0, Math.round(params.tokensUsed))
+          : 0,
+      estimatedCostUsd:
+        typeof params.estimatedCostUsd === "number" && Number.isFinite(params.estimatedCostUsd)
+          ? Math.max(0, params.estimatedCostUsd)
+          : 0,
       cpuPercent: null,
       memoryRssMb: memMb,
       recordedAt: new Date().toISOString(),
     };
     return this.repository.recordUsage(record);
+  }
+
+  public getTelemetryCompleteness(now: Date = new Date()): {
+    costDataStatus: "KNOWN" | "PARTIAL_UNKNOWN" | "UNKNOWN";
+    tokenDataStatus: "KNOWN" | "PARTIAL_UNKNOWN" | "UNKNOWN";
+    unknownCostEventsToday: number;
+    unknownTokenEventsToday: number;
+  } {
+    this.ensureDayBucket(now);
+    const costDataStatus =
+      this.unknownCostEventsCount === 0
+        ? "KNOWN"
+        : this.knownCostEventsCount > 0
+          ? "PARTIAL_UNKNOWN"
+          : "UNKNOWN";
+    const tokenDataStatus =
+      this.unknownTokenEventsCount === 0
+        ? "KNOWN"
+        : this.knownTokenEventsCount > 0
+          ? "PARTIAL_UNKNOWN"
+          : "UNKNOWN";
+    return {
+      costDataStatus,
+      tokenDataStatus,
+      unknownCostEventsToday: this.unknownCostEventsCount,
+      unknownTokenEventsToday: this.unknownTokenEventsCount,
+    };
   }
 
   public getSnapshot(now: Date = new Date()): ResourceUsageSnapshot {

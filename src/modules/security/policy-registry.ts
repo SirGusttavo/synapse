@@ -618,8 +618,8 @@ export function createGitOperationClassifier(): OperationPolicyClassifier {
             }
             assertSafeGitRef(input.branch, "merge branch");
             return {
-              level: "CONDITIONAL",
-              reasons: ["Merging a branch requires conditional validation/approval"],
+              level: "HUMAN_APPROVAL",
+              reasons: ["Merging a branch requires explicit human approval"],
               detectedRisks: ["git_merge"],
             };
           }

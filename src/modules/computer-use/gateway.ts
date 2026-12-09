@@ -164,19 +164,41 @@ export class ComputerUseGateway {
     return session;
   }
 
-  public async stopSession(sessionId: string, reason?: string): Promise<BrowserSessionRecord> {
-    const session = this.options.repository.findSession(sessionId);
-    if (!session) {
+  public async stopSession(
+    sessionId: string,
+    reason?: string,
+    opts?: { finalStatus?: "STOPPED" | "EXPIRED"; persist?: boolean },
+  ): Promise<BrowserSessionRecord> {
+    const finalStatus = opts?.finalStatus ?? "STOPPED";
+    const persist = opts?.persist ?? true;
+    const session = persist ? this.options.repository.findSession(sessionId) : null;
+    if (persist && !session) {
       throw new ComputerUseError(`Browser session '${sessionId}' not found`);
     }
     const driver = this.liveDrivers.get(sessionId);
     if (driver) {
-      await driver.close();
       this.liveDrivers.delete(sessionId);
+      await driver.close().catch(() => undefined);
+    }
+    if (!persist || !session) {
+      return {
+        id: sessionId,
+        projectId: null,
+        workId: null,
+        status: finalStatus,
+        currentUrl: null,
+        title: null,
+        allowedDomains: [],
+        stepsExecuted: 0,
+        startedAt: new Date().toISOString(),
+        expiresAt: new Date().toISOString(),
+        stoppedAt: new Date().toISOString(),
+        error: reason ?? null,
+      };
     }
     const updated: BrowserSessionRecord = {
       ...session,
-      status: "STOPPED",
+      status: finalStatus,
       stoppedAt: new Date().toISOString(),
       error: reason ?? session.error,
     };
@@ -191,6 +213,18 @@ export class ComputerUseGateway {
       await this.stopSession(id, reason);
     }
     return ids.length;
+  }
+
+  /**
+   * Closes live browser drivers without writing to SQLite — safe to invoke during synchronous runtime.close()
+   * so async teardown never races against a closed database handle.
+   */
+  public closeLiveDriversDetached(): void {
+    const drivers = [...this.liveDrivers.values()];
+    this.liveDrivers.clear();
+    for (const driver of drivers) {
+      void driver.close().catch(() => undefined);
+    }
   }
 
   private getActiveSessionOrThrow(sessionId: string): {
@@ -208,9 +242,16 @@ export class ComputerUseGateway {
       );
     }
     if (Date.now() > Date.parse(session.expiresAt)) {
-      void this.stopSession(sessionId, "Session expired");
       session.status = "EXPIRED";
+      session.stoppedAt = new Date().toISOString();
+      session.error = "Session expired";
       this.options.repository.upsertSession(session);
+      const expiredDriver = this.liveDrivers.get(sessionId);
+      if (expiredDriver) {
+        this.liveDrivers.delete(sessionId);
+        void expiredDriver.close().catch(() => undefined);
+      }
+      this.options.eventBus?.emit("computer-use:session", session);
       throw new ComputerUseError(`Browser session '${sessionId}' has expired`);
     }
     const policy = this.getDomainPolicy();
@@ -688,7 +729,17 @@ export class ComputerUseGateway {
     selector?: string,
   ): Promise<{ action: ComputerUseActionRecord; elements: BrowserElementSnapshot[] }> {
     const { session, driver } = this.getActiveSessionOrThrow(sessionId);
-    const elements = await driver.inspectElements(selector);
+    const rawElements = await driver.inspectElements(selector);
+    const elements: BrowserElementSnapshot[] = rawElements.map((el) => ({
+      ...el,
+      label: redactText(el.label ?? ""),
+      value: el.value !== null ? redactText(el.value) : null,
+    }));
+    const inspectionText = elements
+      .map((el) => `${el.label ?? ""} ${el.value ?? ""}`)
+      .join("\n")
+      .slice(0, 32_000);
+    const injection = scanForPromptInjection(inspectionText);
     session.stepsExecuted += 1;
     this.options.repository.upsertSession(session);
 
@@ -715,9 +766,9 @@ export class ComputerUseGateway {
         observedUrl: session.currentUrl,
         observedTitle: session.title,
       },
-      promptInjection: CLEAN_INJECTION,
+      promptInjection: injection,
       screenshotPath: null,
-      result: { elementsCount: elements.length },
+      result: { elementsCount: elements.length, untrustedExternalData: true },
       error: null,
       createdAt: new Date().toISOString(),
     });
@@ -1025,7 +1076,11 @@ export class ComputerUseGateway {
     projectId?: string | null;
     workId?: string | null;
   }): Promise<{ action: ComputerUseActionRecord; windows: DesktopWindowInfo[] }> {
-    const windows = await this.desktopAdapter.inspectVisibleWindows();
+    const rawWindows = await this.desktopAdapter.inspectVisibleWindows();
+    const windows = rawWindows.map((w) => ({
+      ...w,
+      title: redactText(w.title ?? ""),
+    }));
     const action = this.recordAction({
       id: crypto.randomUUID(),
       sessionId: null,
@@ -1033,7 +1088,7 @@ export class ComputerUseGateway {
       workId: opts?.workId ?? null,
       actionType: "DESKTOP_INSPECT",
       target: "windows-ui-tree",
-      riskLevel: "LOW",
+      riskLevel: "MODERATE",
       approvalId: null,
       approvalStatus: "AUTO",
       status: "COMPLETED",
@@ -1053,6 +1108,14 @@ export class ComputerUseGateway {
       error: null,
       createdAt: new Date().toISOString(),
     });
+    this.auditComputerUse({
+      actor: "computer-use-gateway",
+      operation: "computer_use.desktop_inspect",
+      input: { windowsCount: windows.length },
+      policyDecision: "AUTO",
+      approvalStatus: "not_required",
+      status: "COMPLETED",
+    });
     return { action, windows };
   }
 
@@ -1060,7 +1123,30 @@ export class ComputerUseGateway {
     label?: string;
     projectId?: string | null;
     workId?: string | null;
+    approvalId?: string;
   }): Promise<ComputerUseActionRecord> {
+    let consumedApprovalId: string | null = null;
+    if (this.options.actorRegistry) {
+      if (!opts?.approvalId) {
+        return this.requireApprovalBlock({
+          sessionId: null,
+          projectId: opts?.projectId ?? null,
+          workId: opts?.workId ?? null,
+          actionType: "DESKTOP_SCREENSHOT",
+          target: "desktop-virtual-screen",
+          riskLevel: "HIGH",
+          reason:
+            "Full desktop screenshot capture may expose sensitive screen contents and requires explicit HUMAN approval",
+        });
+      }
+      consumedApprovalId = this.verifyAndConsumeApproval({
+        approvalId: opts.approvalId,
+        sessionId: null,
+        actionType: "DESKTOP_SCREENSHOT",
+        target: "desktop-virtual-screen",
+      });
+    }
+
     const safeLabel =
       (opts?.label ?? "desktop").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "desktop";
     const filePath = path.join(
@@ -1068,6 +1154,14 @@ export class ComputerUseGateway {
       `${safeLabel}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}.png`,
     );
     const shot = await this.desktopAdapter.captureScreenshot(filePath);
+    this.auditComputerUse({
+      actor: "computer-use-gateway",
+      operation: "computer_use.desktop_screenshot",
+      input: { path: shot.path, bytes: shot.bytes, approvalId: consumedApprovalId },
+      policyDecision: consumedApprovalId ? "HUMAN_APPROVAL" : "AUTO",
+      approvalStatus: consumedApprovalId ? "approved" : "not_required",
+      status: "COMPLETED",
+    });
     return this.recordAction({
       id: crypto.randomUUID(),
       sessionId: null,
@@ -1075,9 +1169,9 @@ export class ComputerUseGateway {
       workId: opts?.workId ?? null,
       actionType: "DESKTOP_SCREENSHOT",
       target: "desktop-virtual-screen",
-      riskLevel: "LOW",
-      approvalId: null,
-      approvalStatus: "AUTO",
+      riskLevel: "HIGH",
+      approvalId: consumedApprovalId,
+      approvalStatus: consumedApprovalId ? "APPROVED" : "AUTO",
       status: "COMPLETED",
       verification: {
         passed: shot.bytes > 0,

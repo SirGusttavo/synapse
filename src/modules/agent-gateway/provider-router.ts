@@ -152,12 +152,25 @@ export function extractJsonFromLlmOutput(raw: string): unknown {
   }
 }
 
+export interface ProviderRouterUsageEvent {
+  providerId: string;
+  model: string;
+  workId: string | null;
+  durationMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  /** 0 for local free models; null when unknown (cloud provider without pricing data — never fabricated). */
+  estimatedCostUsd: number | null;
+}
+
 export interface ProviderRouterOptions {
   providerManager: ProviderManager;
   gateway: AgentGateway;
   intelligenceRepository?: SqliteIntelligenceRepository;
   eventBus?: SynapseEventBus;
   allowPaidProviders?: () => boolean;
+  onUsageRecorded?: (event: ProviderRouterUsageEvent) => void;
 }
 
 export interface RouteInvocationInput {
@@ -194,6 +207,7 @@ export class ProviderRouter {
   private readonly intelligenceRepo?: SqliteIntelligenceRepository;
   private readonly eventBus?: SynapseEventBus;
   private readonly allowPaidProvidersFn: () => boolean;
+  private readonly onUsageRecorded?: (event: ProviderRouterUsageEvent) => void;
   private readonly activeStreams = new Map<string, AbortController>();
   private readonly modelCache = new Map<
     string,
@@ -206,6 +220,17 @@ export class ProviderRouter {
     this.intelligenceRepo = options.intelligenceRepository;
     this.eventBus = options.eventBus;
     this.allowPaidProvidersFn = options.allowPaidProviders ?? (() => false);
+    this.onUsageRecorded = options.onUsageRecorded;
+  }
+
+  public cancelAllStreams(reason = "Runtime shutting down"): number {
+    let count = 0;
+    for (const [id, controller] of this.activeStreams.entries()) {
+      controller.abort(new Error(reason));
+      this.activeStreams.delete(id);
+      count += 1;
+    }
+    return count;
   }
 
   public isPaidAllowed(): boolean {
@@ -653,6 +678,22 @@ export class ProviderRouter {
         error: null,
         recordedAt: new Date().toISOString(),
       });
+
+      if (this.onUsageRecorded) {
+        const meta = live.metadata;
+        const reportedTotal = inputTokens + outputTokens;
+        const estimatedCostUsd = meta.locality === "local" && meta.costClass === "free" ? 0 : null;
+        this.onUsageRecorded({
+          providerId: decision.providerId,
+          model: decision.model,
+          workId: input.workId ?? null,
+          durationMs: latencyMs,
+          inputTokens: reportedTotal > 0 ? inputTokens : null,
+          outputTokens: reportedTotal > 0 ? outputTokens : null,
+          totalTokens: reportedTotal > 0 ? reportedTotal : null,
+          estimatedCostUsd,
+        });
+      }
 
       return {
         decision,

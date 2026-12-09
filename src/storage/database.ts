@@ -154,9 +154,19 @@ export class SynapseDatabase {
       }
 
       this.db = new DatabaseSync(dbPath);
-      this.configurePragmas();
-      this.runMigrations(migrations);
-      this.restrictDatabaseFilePermissions(isDedicatedStateDir, dbExistedBefore);
+      try {
+        this.configurePragmas();
+        this.runMigrations(migrations);
+        this.restrictDatabaseFilePermissions(isDedicatedStateDir, dbExistedBefore);
+      } catch (initError) {
+        try {
+          this.db.close();
+          this.closed = true;
+        } catch {
+          // Ignore secondary close errors during failed startup
+        }
+        throw initError;
+      }
     } catch (error) {
       if (error instanceof StorageError) {
         throw error;
@@ -272,8 +282,36 @@ export class SynapseDatabase {
     return this.closed;
   }
 
+  /**
+   * Executes `fn` atomically inside a SQLite SAVEPOINT transaction (safe for nested calls).
+   */
+  public transaction<T>(fn: () => T): T {
+    const savepoint = `sp_${Math.random().toString(36).slice(2, 10)}`;
+    this.db.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      const result = fn();
+      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      } catch {
+        // Ignore rollback failure if transaction was already aborted by SQLite
+      }
+      throw error;
+    }
+  }
+
   public close(): void {
     if (!this.closed) {
+      if (this.dbPath !== ":memory:") {
+        try {
+          this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+        } catch {
+          // Best-effort WAL checkpoint before close
+        }
+      }
       this.db.close();
       this.closed = true;
     }

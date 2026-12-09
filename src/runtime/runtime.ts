@@ -358,6 +358,15 @@ export class SynapseRuntime {
       pretty: config.logging.pretty,
       destination: options.logDestination,
     });
+    eventBus.setErrorHandler((event, err) => {
+      logger.warn(
+        {
+          event: String(event),
+          error: redactText(err instanceof Error ? err.message : String(err)),
+        },
+        "EventBus listener error isolated",
+      );
+    });
 
     const taskRepository = new SqliteTaskRepository(database.db);
     const auditRepository = new SqliteAuditRepository(database.db);
@@ -536,6 +545,7 @@ export class SynapseRuntime {
       repository: approvalRepository,
       governanceRepository: handoffRepository,
       actorLookup: actorRegistry,
+      runInTransaction: (fn) => database.transaction(fn),
       eventBus,
       hooks: {
         onTaskApproved: (workId, taskId, actor) => {
@@ -677,11 +687,37 @@ export class SynapseRuntime {
       intelligenceRepository,
       eventBus,
       allowPaidProviders: () => resourceManager.getLimits().allowPaidProviders,
+      onUsageRecorded: (ev) => {
+        resourceManager.recordUsage({
+          providerId: ev.providerId,
+          workId: ev.workId,
+          category: "WORK",
+          durationMs: ev.durationMs,
+          tokensUsed: ev.totalTokens,
+          estimatedCostUsd: ev.estimatedCostUsd,
+        });
+      },
     });
 
-    // Wire ProviderRouter across AgentLoop, ProjectExecutionScopeFactory, and AgentLoopTaskExecutor
+    // Wire ProviderRouter & honest LLM usage telemetry across AgentLoop, ProjectExecutionScopeFactory, and AgentLoopTaskExecutor
+    const recordAgentLoopUsage = (ev: {
+      providerId: string;
+      durationMs: number;
+      totalTokens: number;
+      estimatedCostUsd: number | null;
+    }) => {
+      resourceManager.recordUsage({
+        providerId: ev.providerId,
+        category: "WORK",
+        durationMs: ev.durationMs,
+        tokensUsed: ev.totalTokens,
+        estimatedCostUsd: ev.estimatedCostUsd,
+      });
+    };
     agentLoop.setProviderRouter(providerRouter);
+    agentLoop.setUsageRecorder(recordAgentLoopUsage);
     projectScopeFactory.setProviderRouter(providerRouter);
+    projectScopeFactory.setUsageRecorder(recordAgentLoopUsage);
     defaultAgentTaskExecutor?.setProviderRouter(providerRouter);
 
     // Register local-LLM-assisted strategies (deterministic remains default/fallback offline)
@@ -702,6 +738,34 @@ export class SynapseRuntime {
       knowledgeRepository,
       semanticRepository,
       semanticAdapter,
+    });
+
+    // Wire HybridKnowledgeSearch into ContextBridge with strict project isolation and provenance
+    contextBridge.setKnowledgeRetriever(async ({ projectId, query, limit }) => {
+      const result = await hybridSearch.search({
+        query,
+        projectId,
+        limit,
+        mode: "HYBRID",
+      });
+      return result.hits
+        .filter((h) => {
+          if (h.item.contentAccessMode === "INACCESSIBLE") return false;
+          const itemPid =
+            typeof h.item.metadata?.projectId === "string" &&
+            h.item.metadata.projectId.trim().length > 0
+              ? h.item.metadata.projectId.trim()
+              : null;
+          return itemPid === null || itemPid === projectId;
+        })
+        .map((h) => ({
+          id: h.item.id,
+          title: h.item.title,
+          summary: h.item.extraction.summary || h.snippet,
+          sourceUrl: h.item.canonicalUrl,
+          accessMode: h.item.contentAccessMode,
+          matchReasons: h.matchReasons,
+        }));
     });
 
     const researchEngine = new ResearchEngine({
@@ -801,6 +865,8 @@ export class SynapseRuntime {
       leaseManager,
       resourceManager,
       autonomyGovernance,
+      auditService,
+      workspaceDir: config.workspaceDir,
       eventBus,
       dispatcher: async ({ schedule, signal }) => {
         if (schedule.jobKind === "KNOWLEDGE_RADAR") {
@@ -897,6 +963,7 @@ export class SynapseRuntime {
       leaseManager,
       leaseRepository,
       scheduler,
+      auditService,
       eventBus,
       recoverInterruptedWorks: async () => {
         const running = workEngine.listWorks({ status: "RUNNING", limit: 50 });
@@ -911,6 +978,7 @@ export class SynapseRuntime {
         return recovered;
       },
     });
+    scheduler.setDaemonAutonomyModeProvider(() => daemon.getStatus().autonomyMode);
 
     const handoffSigningKeys = new HandoffSigningKeyManager({
       credentialVault,
@@ -1164,8 +1232,39 @@ export class SynapseRuntime {
     });
   }
 
+  /**
+   * Async graceful shutdown: stops daemon, cancels active scheduler runs and LLM streams,
+   * awaits Computer Use session teardown, clears cached scopes and listeners, then closes SQLite.
+   */
+  public async dispose(): Promise<void> {
+    try {
+      await this.daemon.stop();
+    } catch {
+      // Non-fatal during shutdown
+    }
+    this.scheduler.abortAllRuns("Runtime disposing");
+    this.providerRouter.cancelAllStreams("Runtime disposing");
+    try {
+      await this.computerUseGateway.stopAllSessions("Runtime disposing");
+    } catch {
+      // Non-fatal during shutdown
+    }
+    this.projectScopeFactory.clearScopes();
+    this.eventBus.clear();
+    this.database.close();
+  }
+
+  /**
+   * Synchronous teardown for callers that cannot await. Detaches live browser drivers
+   * without firing post-close SQLite writes, aborts active runs/streams, clears listeners,
+   * and closes SQLite cleanly. Prefer `await runtime.dispose()` when async is available.
+   */
   public close(): void {
-    void this.computerUseGateway.stopAllSessions("Runtime closing");
+    this.scheduler.abortAllRuns("Runtime closing");
+    this.providerRouter.cancelAllStreams("Runtime closing");
+    this.computerUseGateway.closeLiveDriversDetached();
+    this.projectScopeFactory.clearScopes();
+    this.eventBus.clear();
     this.database.close();
   }
 }

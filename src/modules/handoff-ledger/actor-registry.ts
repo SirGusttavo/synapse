@@ -235,14 +235,15 @@ export class ActorRegistry {
       throw new ValidationError("actorId is required");
     }
 
-    // Security invariant: non-HUMAN actors can NEVER hold approve:high_risk or approval.decide.high_risk
+    // Security invariant: non-HUMAN actors can NEVER hold approve:high_risk, approval.decide.high_risk, or admin:actors
     if (
       input.actorKind !== "HUMAN" &&
       (input.scopes.includes("approve:high_risk") ||
+        input.scopes.includes("admin:actors") ||
         input.capabilities.includes("approval.decide.high_risk"))
     ) {
       throw new PolicyDeniedError(
-        `Privilege escalation denied: non-HUMAN actor '${actorId}' (${input.actorKind}) cannot be granted high-risk approval authority`,
+        `Privilege escalation denied: non-HUMAN actor '${actorId}' (${input.actorKind}) cannot be granted high-risk approval or actor-admin authority`,
         { details: { actorId, actorKind: input.actorKind } },
       );
     }
@@ -312,8 +313,26 @@ export class ActorRegistry {
     return this.repository.listPrincipals(kind);
   }
 
-  public revokePrincipal(actorId: string): ActorPrincipal | null {
-    return this.repository.revokePrincipal(actorId.trim());
+  public revokePrincipal(actorId: string, revokedByActorId?: string): ActorPrincipal | null {
+    const cleanTarget = actorId.trim();
+    const target = this.repository.findPrincipal(cleanTarget);
+    if (!target) {
+      return null;
+    }
+    if (revokedByActorId !== undefined || target.actorKind === "HUMAN") {
+      if (!revokedByActorId) {
+        throw new PolicyDeniedError(
+          `Revoking HUMAN principal '${cleanTarget}' requires an explicit verified HUMAN operator`,
+        );
+      }
+      const operator = this.resolveVerifiedPrincipal(revokedByActorId);
+      if (operator.actorKind !== "HUMAN" || !operator.scopes.includes("admin:actors")) {
+        throw new PolicyDeniedError(
+          `Actor '${operator.actorId}' (${operator.actorKind}) lacks HUMAN admin:actors authority to revoke '${cleanTarget}'`,
+        );
+      }
+    }
+    return this.repository.revokePrincipal(cleanTarget);
   }
 
   public resolveVerifiedPrincipal(

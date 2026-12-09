@@ -285,6 +285,11 @@ export class HandoffSigningKeyManager {
 
     const existing = this.keys.get(keyId);
     const fingerprint = computePublicKeyFingerprint(params.publicKeyPem);
+    if (existing && (existing.status === "REVOKED" || existing.revokedAt !== null)) {
+      throw new PolicyDeniedError(
+        `Un-revocation denied: keyId '${keyId}' was permanently revoked at ${existing.revokedAt ?? "unknown"} and cannot be re-activated`,
+      );
+    }
     if (existing && existing.publicKeyFingerprint !== fingerprint) {
       throw new PolicyDeniedError(
         `Public key substitution denied: keyId '${keyId}' is already bound to fingerprint '${existing.publicKeyFingerprint}'`,
@@ -332,10 +337,20 @@ export class HandoffSigningKeyManager {
     }
     this.assertKeyAdminAuthority(operatorActorId, existing.ownerActorId);
 
+    // Purge private key material from OS CredentialVault upon revocation
+    if (existing.vaultCredentialKey) {
+      try {
+        this.credentialVault.deleteCredential(existing.vaultCredentialKey);
+      } catch {
+        // Vault may be unavailable on read-only/remote verifier hosts; still mark key revoked
+      }
+    }
+
     const revoked: HandoffSigningKeyRecord = {
       ...existing,
       status: "REVOKED",
       revokedAt: new Date().toISOString(),
+      vaultCredentialKey: null,
     };
     this.keys.set(keyId, revoked);
     this.saveStore();

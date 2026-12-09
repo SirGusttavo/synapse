@@ -23,6 +23,7 @@ export {
   extractJsonFromLlmOutput,
   ProviderRouter,
   type ProviderRouterOptions,
+  type ProviderRouterUsageEvent,
   type RouteInvocationInput,
   type RouteInvocationResult,
 } from "./provider-router.js";

@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { ComputerUseError } from "../../kernel/errors.js";
+import { type IProcessRunner, NodeProcessRunner } from "../execution-engine/index.js";
+import { redactText } from "../security/index.js";
 
 export interface DesktopWindowInfo {
   title: string;
@@ -20,48 +21,41 @@ export interface IDesktopAdapter {
   ): Promise<{ path: string; bytes: number }>;
 }
 
-function runPowerShellScript(
-  script: string,
-  timeoutMs: number,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  return new Promise((resolve, reject) => {
-    const encoded = Buffer.from(script, "utf16le").toString("base64");
-    const bin = process.platform === "win32" ? "powershell.exe" : "pwsh";
-    const child = spawn(bin, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
-      shell: false,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new ComputerUseError(`Windows Desktop adapter timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    child.stdout?.on("data", (c: Buffer) => {
-      stdout += c.toString("utf8");
-    });
-    child.stderr?.on("data", (c: Buffer) => {
-      stderr += c.toString("utf8");
-    });
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      reject(new ComputerUseError(`Desktop adapter spawn failed: ${err.message}`, { cause: err }));
-    });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      resolve({ stdout, stderr, exitCode: code ?? 1 });
-    });
-  });
-}
-
 /**
- * Controlled Windows Desktop Inspection & Screenshot Adapter using .NET Process/UI metadata
- * and System.Drawing (`shell: false`), preferring identifiable UI windows/controls over
- * blind screen coordinates.
+ * Controlled Windows Desktop Inspection & Screenshot Adapter using NodeProcessRunner
+ * (sanitized environment, shell: false, bounded stdout/stderr, process-tree timeout kill)
+ * and .NET Process/UI metadata.
  */
 export class WindowsDesktopAdapter implements IDesktopAdapter {
+  private readonly processRunner: IProcessRunner;
+
+  constructor(processRunner?: IProcessRunner) {
+    this.processRunner = processRunner ?? new NodeProcessRunner();
+  }
+
+  private async runPowerShellScript(
+    script: string,
+    timeoutMs: number,
+  ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+    const encoded = Buffer.from(script, "utf16le").toString("base64");
+    const bin = process.platform === "win32" ? "powershell.exe" : "pwsh";
+    const res = await this.processRunner.run({
+      executable: bin,
+      args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      cwd: process.cwd(),
+      timeoutMs,
+      maxOutputBytes: 262_144,
+    });
+    if (res.status === "timed_out") {
+      throw new ComputerUseError(`Windows Desktop adapter timed out after ${timeoutMs}ms`);
+    }
+    return {
+      stdout: res.stdout,
+      stderr: res.stderr,
+      exitCode: res.exitCode ?? 1,
+    };
+  }
+
   public isSupported(): boolean {
     return process.platform === "win32";
   }
@@ -78,14 +72,20 @@ export class WindowsDesktopAdapter implements IDesktopAdapter {
       "ConvertTo-Json -InputObject @($wins) -Compress",
     ].join("\n");
 
-    const res = await runPowerShellScript(script, timeoutMs);
+    const res = await this.runPowerShellScript(script, timeoutMs);
     if (res.exitCode !== 0) {
-      throw new ComputerUseError(`Desktop window inspection failed: ${res.stderr.slice(0, 240)}`);
+      throw new ComputerUseError(
+        `Desktop window inspection failed: ${redactText(res.stderr.slice(0, 240))}`,
+      );
     }
     const trimmed = res.stdout.trim();
     if (!trimmed) return [];
     const parsed = JSON.parse(trimmed) as DesktopWindowInfo | DesktopWindowInfo[];
-    return Array.isArray(parsed) ? parsed : [parsed];
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    return list.map((w) => ({
+      ...w,
+      title: redactText(w.title ?? ""),
+    }));
   }
 
   public async captureScreenshot(
@@ -110,9 +110,11 @@ export class WindowsDesktopAdapter implements IDesktopAdapter {
       "$bmp.Dispose()",
     ].join("\n");
 
-    const res = await runPowerShellScript(script, timeoutMs);
+    const res = await this.runPowerShellScript(script, timeoutMs);
     if (res.exitCode !== 0 || !fs.existsSync(outputPath)) {
-      throw new ComputerUseError(`Desktop screenshot capture failed: ${res.stderr.slice(0, 240)}`);
+      throw new ComputerUseError(
+        `Desktop screenshot capture failed: ${redactText(res.stderr.slice(0, 240))}`,
+      );
     }
     return { path: outputPath, bytes: fs.statSync(outputPath).size };
   }

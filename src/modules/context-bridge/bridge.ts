@@ -27,6 +27,9 @@ export interface BuildContextInput {
 
 export interface IContextBridge {
   buildContext(input: BuildContextInput): ContextBundle;
+  buildContextWithKnowledge?(
+    input: BuildContextInput,
+  ): Promise<ContextBundle & { semanticReferences: ContextualKnowledgeSnippet[] }>;
 }
 
 export interface ContextualKnowledgeSnippet {
@@ -81,7 +84,7 @@ export class ContextBridge implements IContextBridge {
   private readonly workRepository: IWorkRepository;
   private readonly memoryStore: IMemoryStore;
   private readonly selectionStrategy: IContextSelectionStrategy;
-  private readonly knowledgeRetriever?: ContextBridgeOptions["knowledgeRetriever"];
+  private knowledgeRetriever?: ContextBridgeOptions["knowledgeRetriever"];
 
   constructor(options: ContextBridgeOptions) {
     this.projectRegistry = options.projectRegistry;
@@ -89,6 +92,12 @@ export class ContextBridge implements IContextBridge {
     this.memoryStore = options.memoryStore;
     this.selectionStrategy = options.selectionStrategy ?? new RelevancePriorityRecencyStrategy();
     this.knowledgeRetriever = options.knowledgeRetriever;
+  }
+
+  public setKnowledgeRetriever(
+    retriever: NonNullable<ContextBridgeOptions["knowledgeRetriever"]>,
+  ): void {
+    this.knowledgeRetriever = retriever;
   }
 
   /**
@@ -105,11 +114,13 @@ export class ContextBridge implements IContextBridge {
       return { ...base, semanticReferences: [] };
     }
 
-    const refs = await this.knowledgeRetriever({
+    const rawRefs = await this.knowledgeRetriever({
       projectId: input.projectId,
       query,
       limit: 5,
     });
+    // Filter out any snippet referencing sensitive local files before injecting into context
+    const refs = rawRefs.filter((r) => !referencesSensitiveFile(r.sourceUrl));
     if (refs.length === 0) {
       return { ...base, semanticReferences: [] };
     }

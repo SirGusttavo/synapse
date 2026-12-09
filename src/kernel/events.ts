@@ -68,6 +68,11 @@ type EventListener<T> = (payload: T) => void;
 
 export class SynapseEventBus {
   private readonly listeners = new Map<keyof SynapseEventMap, Set<EventListener<unknown>>>();
+  private onListenerError?: (event: keyof SynapseEventMap, error: unknown) => void;
+
+  public setErrorHandler(handler: (event: keyof SynapseEventMap, error: unknown) => void): void {
+    this.onListenerError = handler;
+  }
 
   public on<K extends keyof SynapseEventMap>(
     event: K,
@@ -91,8 +96,21 @@ export class SynapseEventBus {
     if (!set) {
       return;
     }
-    for (const listener of set) {
-      listener(payload);
+    for (const listener of [...set]) {
+      try {
+        listener(payload);
+      } catch (error) {
+        // Isolate faulty listeners so one broken bridge cannot abort other listeners or crash domain ops
+        try {
+          this.onListenerError?.(event, error);
+        } catch {
+          // Never allow error handler itself to throw back into emitter
+        }
+      }
     }
+  }
+
+  public clear(): void {
+    this.listeners.clear();
   }
 }

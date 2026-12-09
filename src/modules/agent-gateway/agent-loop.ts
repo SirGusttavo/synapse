@@ -24,6 +24,7 @@ export interface IAgentLoopProviderRouter {
 export interface AgentLoopUsageEvent {
   providerId: string;
   model: string;
+  durationMs: number;
   inputTokens: number;
   outputTokens: number;
   thoughtTokens: number;
@@ -234,6 +235,7 @@ export class AgentLoop {
           );
         }
 
+        const turnStartedMs = Date.now();
         const turnResponse = await this.gateway.generateInteraction(
           {
             model,
@@ -244,6 +246,7 @@ export class AgentLoop {
           },
           providerId,
         );
+        const turnDurationMs = Math.max(0, Date.now() - turnStartedMs);
 
         iterationsUsed += 1;
         runUsage.inputTokens += turnResponse.usage.inputTokens;
@@ -258,6 +261,7 @@ export class AgentLoop {
           this.onUsageRecorded({
             providerId,
             model,
+            durationMs: turnDurationMs,
             inputTokens: turnResponse.usage.inputTokens,
             outputTokens: turnResponse.usage.outputTokens,
             thoughtTokens: turnResponse.usage.thoughtTokens,

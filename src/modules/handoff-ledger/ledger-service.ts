@@ -17,6 +17,38 @@ import type { AuditService } from "../audit/index.js";
 import { redactText } from "../security/index.js";
 import type { ActorRegistry } from "./actor-registry.js";
 
+export const RISK_RANK: Readonly<Record<GovernanceRiskLevel, number>> = {
+  LOW: 0,
+  MEDIUM: 1,
+  HIGH: 2,
+  CRITICAL: 3,
+};
+
+const CRITICAL_ORDER_PATTERNS =
+  /\b(credential|vault|secret|token|private.?key|policy\.json|approval.?center|disable.?security|bypass.?policy|rm\s+-rf|format-volume|reset\s+--hard|force.?push)\b/i;
+
+const HIGH_ORDER_PATTERNS =
+  /\b(git\s+push|git\.push|git\s+merge|git\.merge|pull\s+request\s+merge|merge\s+into\s+main|expose|public\s+tunnel|0\.0\.0\.0|windows\s+startup|schtasks|registry|hkcu|delete\s+branch|permission\s+change)\b/i;
+
+function classifyWorkOrderMinimumRisk(params: {
+  objective: string;
+  scope: readonly string[];
+  requestedCapabilities: readonly string[];
+}): GovernanceRiskLevel {
+  const combined = `${params.objective} ${params.scope.join(" ")} ${params.requestedCapabilities.join(" ")}`;
+  if (CRITICAL_ORDER_PATTERNS.test(combined)) {
+    return "CRITICAL";
+  }
+  if (HIGH_ORDER_PATTERNS.test(combined)) {
+    return "HIGH";
+  }
+  return "LOW";
+}
+
+function maxRiskLevel(a: GovernanceRiskLevel, b: GovernanceRiskLevel): GovernanceRiskLevel {
+  return RISK_RANK[a] >= RISK_RANK[b] ? a : b;
+}
+
 export const DEFAULT_MAX_REVIEW_CYCLES = 3;
 
 const ALLOWED_ORDER_TRANSITIONS: Readonly<Record<WorkOrderStatus, readonly WorkOrderStatus[]>> = {
@@ -174,6 +206,14 @@ export class HandoffLedgerService {
       Math.min(10, input.maxReviewCycles ?? DEFAULT_MAX_REVIEW_CYCLES),
     );
 
+    const cleanedScope = (input.scope ?? []).map((s) => redactText(s.trim())).filter(Boolean);
+    const serverMinRisk = classifyWorkOrderMinimumRisk({
+      objective,
+      scope: cleanedScope,
+      requestedCapabilities,
+    });
+    const effectiveRiskLevel = maxRiskLevel(input.riskLevel ?? "MEDIUM", serverMinRisk);
+
     const order: WorkOrderRecord = {
       orderId,
       projectId: input.projectId ?? null,
@@ -183,12 +223,12 @@ export class HandoffLedgerService {
       createdBy: creator.actorId,
       assignedTo: input.assignedTo?.trim() || null,
       objective,
-      scope: (input.scope ?? []).map((s) => redactText(s.trim())).filter(Boolean),
+      scope: cleanedScope,
       constraints: (input.constraints ?? []).map((c) => redactText(c.trim())).filter(Boolean),
       acceptanceCriteria,
       contextSummary: redactText((input.contextSummary ?? "").trim()),
       dependencies: (input.dependencies ?? []).map((d) => redactText(d.trim())).filter(Boolean),
-      riskLevel: input.riskLevel ?? "MEDIUM",
+      riskLevel: effectiveRiskLevel,
       requestedCapabilities,
       status: initialStatus,
       reviewCycleCount: 0,
@@ -574,27 +614,36 @@ export class HandoffLedgerService {
       actor.actorKind === "HUMAN";
 
     if (!allowHumanOverride) {
-      const passingReceipt = receipts.find((r) => r.checksPassed);
-      if (!passingReceipt) {
+      // Receipts and verdicts are ordered newest-first; closure MUST bind to the latest RunReceipt and latest ReviewVerdict
+      const latestReceipt = receipts[0];
+      if (!latestReceipt?.checksPassed) {
         throw new HandoffError(
-          `Closure gate rejected for '${existing.orderId}': requires at least one RunReceipt with passing verification checks`,
+          `Closure gate rejected for '${existing.orderId}': latest RunReceipt must exist and have passing verification checks`,
         );
       }
 
-      const approvedVerdict = verdicts.find(
-        (v) =>
-          v.outcome === "APPROVED" &&
-          v.reviewerId.toLowerCase() !== passingReceipt.actorId.toLowerCase(),
-      );
-      if (!approvedVerdict) {
+      const latestVerdict = verdicts[0];
+      if (latestVerdict?.outcome !== "APPROVED") {
         throw new HandoffError(
-          `Closure gate rejected for '${existing.orderId}': requires an APPROVED ReviewVerdict from an independent reviewer`,
+          `Closure gate rejected for '${existing.orderId}': latest ReviewVerdict must be APPROVED (not superseded by CHANGES_REQUESTED/REJECTED)`,
+        );
+      }
+
+      if (latestVerdict.reviewerId.toLowerCase() === latestReceipt.actorId.toLowerCase()) {
+        throw new HandoffError(
+          `Closure gate rejected for '${existing.orderId}': latest APPROVED ReviewVerdict must come from an independent reviewer`,
+        );
+      }
+
+      if (latestVerdict.receiptId && latestVerdict.receiptId !== latestReceipt.receiptId) {
+        throw new HandoffError(
+          `Closure gate rejected for '${existing.orderId}': APPROVED verdict references stale receipt '${latestVerdict.receiptId}' instead of latest receipt '${latestReceipt.receiptId}'`,
         );
       }
 
       if (
         (existing.riskLevel === "HIGH" || existing.riskLevel === "CRITICAL") &&
-        approvedVerdict.reviewerKind !== "HUMAN"
+        latestVerdict.reviewerKind !== "HUMAN"
       ) {
         throw new PolicyDeniedError(
           `Closure gate rejected for '${existing.orderId}': ${existing.riskLevel} WorkOrder requires HUMAN approval verdict`,

@@ -9,6 +9,7 @@ import type {
   ScheduleRunRecord,
 } from "../../kernel/stage4-types.js";
 import type { SqliteLeaseRepository } from "../../storage/index.js";
+import type { AuditService } from "../audit/index.js";
 import { redactText } from "../security/index.js";
 import { isPidAlive, type LeaseHandle, type ProcessLeaseManager } from "./lease-manager.js";
 import type { PersistentScheduler } from "./scheduler.js";
@@ -20,6 +21,7 @@ export interface SynapseDaemonOptions {
   leaseManager: ProcessLeaseManager;
   leaseRepository: SqliteLeaseRepository;
   scheduler: PersistentScheduler;
+  auditService?: AuditService;
   eventBus?: SynapseEventBus;
   recoverInterruptedWorks?: () => Promise<number>;
   tickIntervalMs?: number;
@@ -176,7 +178,9 @@ export class SynapseDaemon {
         const msg = "Lost daemon single-instance lease; stopping cleanly";
         this.appendLog("ERROR", msg);
         this.persistState({ state: "ERROR", lastError: msg });
-        await this.stop();
+        // Release ticking flag BEFORE calling stop() to prevent a 5s self-deadlock
+        this.ticking = false;
+        await this.stop({ fromTick: true });
         return [];
       }
 
@@ -219,40 +223,74 @@ export class SynapseDaemon {
     }
   }
 
+  private recordDaemonAudit(
+    operation: string,
+    input: Record<string, unknown>,
+    status: "COMPLETED" | "FAILED" = "COMPLETED",
+  ): void {
+    this.options.auditService?.record({
+      taskId: `daemon-${Date.now()}`,
+      actor: "synapse-daemon",
+      operation,
+      category: "system",
+      workingDirectory: this.options.workspaceDir,
+      input,
+      policyLevel: "AUTO",
+      policyDecision: "AUTO",
+      approvalStatus: "not_required",
+      durationMs: 0,
+      status,
+      exitCode: status === "COMPLETED" ? 0 : 1,
+      errorSummary: null,
+    });
+  }
+
   public pause(): DaemonStateRecord {
     this.appendLog("INFO", "Daemon paused by operator");
+    this.recordDaemonAudit("daemon.pause", {});
     return this.persistState({ state: "PAUSED", lastHeartbeatAt: new Date().toISOString() });
   }
 
   public resume(): DaemonStateRecord {
     this.appendLog("INFO", "Daemon resumed by operator");
+    this.recordDaemonAudit("daemon.resume", {});
     return this.persistState({ state: "RUNNING", lastHeartbeatAt: new Date().toISOString() });
   }
 
   public setAutonomyMode(mode: AutonomyMode): DaemonStateRecord {
     this.appendLog("INFO", `Daemon autonomy mode changed to ${mode}`);
+    this.recordDaemonAudit("daemon.set_autonomy_mode", { mode });
     return this.persistState({ autonomyMode: mode, lastHeartbeatAt: new Date().toISOString() });
   }
 
-  public async stop(): Promise<DaemonStateRecord> {
+  public async stop(opts?: { fromTick?: boolean }): Promise<DaemonStateRecord> {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
 
-    // Wait briefly if a tick is finishing
-    const waitStart = Date.now();
-    while (this.ticking && Date.now() - waitStart < 5_000) {
-      await new Promise((r) => setTimeout(r, 50));
+    // Wait briefly if an external tick is finishing (never self-wait when called from tickOnce)
+    if (!opts?.fromTick) {
+      const waitStart = Date.now();
+      while (this.ticking && Date.now() - waitStart < 5_000) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
     }
 
+    const ownedLease = this.lease !== null;
     if (this.lease) {
       this.lease.release();
       this.lease = null;
     }
 
+    // Never clobber another live daemon instance's persisted state if we didn't hold the lease
+    if (!ownedLease) {
+      return this.getStatus();
+    }
+
     const nowIso = new Date().toISOString();
     this.appendLog("INFO", "Daemon stopped cleanly");
+    this.recordDaemonAudit("daemon.stop", { fromTick: Boolean(opts?.fromTick) });
     return this.persistState({
       pid: null,
       state: "STOPPED",

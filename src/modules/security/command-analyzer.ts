@@ -50,6 +50,11 @@ const HUMAN_APPROVAL_RULES: ReadonlyArray<{ risk: string; reason: string; patter
     pattern: /\bgit\b[^\r\n]*\bpush\b/i,
   },
   {
+    risk: "git_merge",
+    reason: "Merging Git branches requires explicit human approval",
+    pattern: /\bgit\b[^\r\n]*\bmerge\b/i,
+  },
+  {
     risk: "git_branch_or_tag_delete",
     reason: "Deleting Git branches or tags requires explicit human approval",
     pattern:
@@ -99,7 +104,7 @@ const CONDITIONAL_RULES: ReadonlyArray<{ risk: string; reason: string; pattern: 
     risk: "git_mutation",
     reason: "Git write operation requires conditional validation",
     pattern:
-      /\bgit\b[^\r\n]*\b(?:commit|merge|pull|clone|checkout|switch|rebase|cherry-pick|stash|add|init|reset)\b/i,
+      /\bgit\b[^\r\n]*\b(?:commit|pull|clone|checkout|switch|rebase|cherry-pick|stash|add|init|reset)\b/i,
   },
 ];
 

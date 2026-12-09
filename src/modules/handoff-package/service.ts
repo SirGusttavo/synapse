@@ -631,8 +631,9 @@ export class HandoffPackageService {
       );
     }
 
-    const requireSignature = input.requireSignature === true;
-    const allowUnsignedLegacy = input.allowUnsignedLegacy ?? !requireSignature;
+    // Fail-closed by default: cryptographic Ed25519 signature required unless caller explicitly opts in to unsigned v1.0.0 legacy
+    const allowUnsignedLegacy = input.allowUnsignedLegacy ?? false;
+    const requireSignature = input.requireSignature ?? !allowUnsignedLegacy;
     if (
       verification.trustStatus === "UNVERIFIED_LEGACY" &&
       (requireSignature || !allowUnsignedLegacy)

@@ -234,12 +234,15 @@ export class WorkEngine {
     });
 
     try {
-      const contextBundle = this.contextBridge.buildContext({
+      const contextInput = {
         projectId: workspace.project.id,
         workId: planningWork.id,
         query: `${planningWork.title} ${planningWork.objective}`,
         maxChars: options.maxContextChars,
-      });
+      };
+      const contextBundle = this.contextBridge.buildContextWithKnowledge
+        ? await this.contextBridge.buildContextWithKnowledge(contextInput)
+        : this.contextBridge.buildContext(contextInput);
 
       const validation = await this.planner.createPlan(
         {
@@ -901,13 +904,16 @@ export class WorkEngine {
         }
       }
 
-      const contextBundle = this.contextBridge.buildContext({
+      const taskContextInput = {
         projectId: workspace.project.id,
         workId: work.id,
         taskId: taskToStart.id,
         query: `${taskToStart.title} ${taskToStart.description}`,
         maxChars: options.maxContextChars,
-      });
+      };
+      const contextBundle = this.contextBridge.buildContextWithKnowledge
+        ? await this.contextBridge.buildContextWithKnowledge(taskContextInput)
+        : this.contextBridge.buildContext(taskContextInput);
 
       const expectedStatus = taskToStart.status as "READY" | "WAITING_APPROVAL";
       const attemptKey = `attempt:${taskToStart.id}:${taskToStart.executionAttempts + 1}`;

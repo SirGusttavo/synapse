@@ -975,12 +975,45 @@ export class SynapseMcpServer {
       case "synapse.verify.run": {
         const input = this.parseZod(McpVerifyRunInputSchema, rawArgs);
         const cwd = this.resolveTargetRoot(input.projectId);
+        // Inspect the actual npm script and lifecycle hooks in package.json through PolicyEngine
+        const pkgPath = path.join(cwd, "package.json");
+        let resolvedScriptCmd = `npm run ${input.check}`;
+        if (fs.existsSync(pkgPath) && fs.statSync(pkgPath).isFile()) {
+          try {
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+              scripts?: Record<string, unknown>;
+            };
+            const scripts = pkg.scripts ?? {};
+            const targetScript = scripts[input.check];
+            if (typeof targetScript === "string" && targetScript.trim().length > 0) {
+              resolvedScriptCmd = targetScript.trim();
+            }
+            // Reject unexpected pre/post lifecycle hook smuggling unless allowed by PolicyEngine
+            for (const hookName of [`pre${input.check}`, `post${input.check}`]) {
+              const hookVal = scripts[hookName];
+              if (typeof hookVal === "string" && hookVal.trim().length > 0) {
+                this.assertCentralPolicy({
+                  projectId: input.projectId,
+                  workingDirectory: cwd,
+                  toolName: "shell.exec",
+                  category: "shell",
+                  input: { command: hookVal.trim() },
+                  actorId,
+                });
+              }
+            }
+          } catch (error) {
+            if (error instanceof PolicyDeniedError) {
+              throw error;
+            }
+          }
+        }
         this.assertCentralPolicy({
           projectId: input.projectId,
           workingDirectory: cwd,
           toolName: "shell.exec",
           category: "shell",
-          input: { command: `npm run ${input.check}` },
+          input: { command: resolvedScriptCmd },
           actorId,
         });
         const npmCli = resolveNpmCliScript();

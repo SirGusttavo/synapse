@@ -22,6 +22,7 @@ export class McpStdioTransport {
   private readonly onError?: (err: unknown) => void;
   private rl: readline.Interface | null = null;
   private closed = false;
+  private readonly inFlight = new Set<Promise<void>>();
 
   constructor(options: McpStdioTransportOptions) {
     this.server = options.server;
@@ -38,12 +39,17 @@ export class McpStdioTransport {
       });
 
       this.rl.on("line", (line) => {
-        void this.processLine(line);
+        const task = this.processLine(line).finally(() => {
+          this.inFlight.delete(task);
+        });
+        this.inFlight.add(task);
       });
 
       this.rl.on("close", () => {
-        this.closed = true;
-        resolve();
+        void Promise.allSettled([...this.inFlight]).finally(() => {
+          this.closed = true;
+          resolve();
+        });
       });
     });
   }

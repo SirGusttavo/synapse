@@ -66,6 +66,8 @@ export interface ApprovalCenterOptions {
   actorLookup?: ActorIdentityLookup;
   eventBus?: SynapseEventBus;
   hooks?: ApprovalCenterHooks;
+  /** Optional SQLite transaction wrapper ensuring work_approvals + approval_governance stay atomic. */
+  runInTransaction?: <T>(fn: () => T) => T;
 }
 
 const HIGH_RISK_OPERATION_PATTERNS: readonly RegExp[] = [
@@ -134,6 +136,7 @@ export class ApprovalCenter {
   private readonly governanceRepository?: IHandoffRepository;
   private readonly actorLookup?: ActorIdentityLookup;
   private readonly eventBus?: SynapseEventBus;
+  private readonly runInTransaction: <T>(fn: () => T) => T;
   private hooks: ApprovalCenterHooks;
 
   constructor(options: ApprovalCenterOptions) {
@@ -141,6 +144,7 @@ export class ApprovalCenter {
     this.governanceRepository = options.governanceRepository;
     this.actorLookup = options.actorLookup;
     this.eventBus = options.eventBus;
+    this.runInTransaction = options.runInTransaction ?? ((fn) => fn());
     this.hooks = options.hooks ?? {};
   }
 
@@ -181,42 +185,46 @@ export class ApprovalCenter {
       decidedAt: null,
     };
 
-    const created = this.repository.create(record);
+    const created = this.runInTransaction(() => {
+      const createdRow = this.repository.create(record);
 
-    if (this.governanceRepository) {
-      const riskLevel =
-        input.riskLevel ??
-        classifyApprovalRiskLevel(sanitizedOperation, sanitizedImpact, sanitizedReason);
-      const requiresHumanOnly = riskLevel === "HIGH" || riskLevel === "CRITICAL";
-      const requesterPrincipal = this.actorLookup?.getPrincipal(sanitizedRequester) ?? null;
-      const ttlMs = input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
-      const expiresAt = input.expiresAt ?? new Date(nowMs + ttlMs).toISOString();
+      if (this.governanceRepository) {
+        const riskLevel =
+          input.riskLevel ??
+          classifyApprovalRiskLevel(sanitizedOperation, sanitizedImpact, sanitizedReason);
+        const requiresHumanOnly = riskLevel === "HIGH" || riskLevel === "CRITICAL";
+        const requesterPrincipal = this.actorLookup?.getPrincipal(sanitizedRequester) ?? null;
+        const ttlMs = input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
+        const expiresAt = input.expiresAt ?? new Date(nowMs + ttlMs).toISOString();
 
-      const governance: ApprovalGovernanceRecord = {
-        approvalId: created.id,
-        riskLevel,
-        requiresHumanOnly,
-        requesterActorId: sanitizedRequester,
-        requesterActorKind: requesterPrincipal?.actorKind ?? null,
-        deciderActorKind: null,
-        contentDigest: computeApprovalContentDigest({
-          workId: created.workId,
-          taskId: created.taskId,
-          projectId: created.projectId,
-          operation: created.operation,
-          affectedResources: created.affectedResources,
-          expectedImpact: created.expectedImpact,
-          reason: created.reason,
-          payloadDigest: input.payloadDigest,
-        }),
-        nonce: crypto.randomUUID(),
-        expiresAt,
-        consumedAt: null,
-        consumedBy: null,
-        revalidatedAt: null,
-      };
-      this.governanceRepository.createApprovalGovernance(governance);
-    }
+        const governance: ApprovalGovernanceRecord = {
+          approvalId: createdRow.id,
+          riskLevel,
+          requiresHumanOnly,
+          requesterActorId: sanitizedRequester,
+          requesterActorKind: requesterPrincipal?.actorKind ?? null,
+          deciderActorKind: null,
+          contentDigest: computeApprovalContentDigest({
+            workId: createdRow.workId,
+            taskId: createdRow.taskId,
+            projectId: createdRow.projectId,
+            operation: createdRow.operation,
+            affectedResources: createdRow.affectedResources,
+            expectedImpact: createdRow.expectedImpact,
+            reason: createdRow.reason,
+            payloadDigest: input.payloadDigest,
+          }),
+          nonce: crypto.randomUUID(),
+          expiresAt,
+          consumedAt: null,
+          consumedBy: null,
+          revalidatedAt: null,
+        };
+        this.governanceRepository.createApprovalGovernance(governance);
+      }
+
+      return createdRow;
+    });
 
     this.eventBus?.emit("approval:updated", created);
     this.eventBus?.emit("execution:progress", {
@@ -283,8 +291,14 @@ export class ApprovalCenter {
       );
     }
 
-    // Server-side principal verification
+    // Server-side principal verification: when ActorRegistry is wired, reject unregistered actors for any decision
     const verifiedPrincipal = this.actorLookup?.getPrincipal(actor) ?? null;
+    if (this.actorLookup && !verifiedPrincipal) {
+      throw new ApprovalDeniedError(
+        `Approval decision denied: actor '${actor}' is not a registered principal in ActorRegistry`,
+        { details: { approvalId: input.approvalId, actor } },
+      );
+    }
 
     if (verifiedPrincipal) {
       if (verifiedPrincipal.revokedAt) {
@@ -353,19 +367,22 @@ export class ApprovalCenter {
     }
 
     const cleanNote = input.note ? redactText(input.note.trim()) : null;
-    const resolved = this.repository.decide({
-      id: input.approvalId,
-      status: input.decision,
-      decidedBy: redactText(actor),
-      decisionNote: cleanNote,
-    });
+    const resolved = this.runInTransaction(() => {
+      const decidedRow = this.repository.decide({
+        id: input.approvalId,
+        status: input.decision,
+        decidedBy: redactText(actor),
+        decisionNote: cleanNote,
+      });
 
-    if (governance && this.governanceRepository) {
-      this.governanceRepository.recordApprovalDeciderKind(
-        input.approvalId,
-        verifiedPrincipal?.actorKind ?? null,
-      );
-    }
+      if (governance && this.governanceRepository) {
+        this.governanceRepository.recordApprovalDeciderKind(
+          input.approvalId,
+          verifiedPrincipal?.actorKind ?? null,
+        );
+      }
+      return decidedRow;
+    });
 
     if (resolved.taskId) {
       try {
@@ -383,8 +400,12 @@ export class ApprovalCenter {
             cleanNote ?? "Approval denied via Approval Center",
           );
         }
-      } catch {
-        // Task may have already transitioned (e.g. cancelled); keep approval record authoritative
+      } catch (hookError) {
+        // Only swallow expected state-transition errors (e.g. task already cancelled/completed);
+        // rethrow storage/unexpected errors so failed task resumptions never go silent.
+        if (!(hookError instanceof WorkError)) {
+          throw hookError;
+        }
       }
     }
 

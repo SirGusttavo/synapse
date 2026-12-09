@@ -12,10 +12,21 @@ import type {
   ScheduleStatus,
 } from "../../kernel/stage4-types.js";
 import type { SqliteSchedulerRepository } from "../../storage/index.js";
+import type { AuditService } from "../audit/index.js";
 import { redactText } from "../security/index.js";
 import type { AutonomyGovernance } from "./autonomy-policy.js";
 import type { ProcessLeaseManager } from "./lease-manager.js";
 import type { ResourceManager } from "./resource-manager.js";
+
+const AUTONOMY_RANK: Readonly<Record<AutonomyMode, number>> = {
+  OBSERVE: 0,
+  PREPARE: 1,
+  EXECUTE: 2,
+};
+
+function mostRestrictiveAutonomyMode(a: AutonomyMode, b: AutonomyMode): AutonomyMode {
+  return AUTONOMY_RANK[a] <= AUTONOMY_RANK[b] ? a : b;
+}
 
 const TIME_OF_DAY_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -144,6 +155,9 @@ export interface PersistentSchedulerOptions {
   resourceManager: ResourceManager;
   autonomyGovernance: AutonomyGovernance;
   dispatcher: ScheduleDispatcher;
+  auditService?: AuditService;
+  getDaemonAutonomyMode?: () => AutonomyMode;
+  workspaceDir?: string;
   eventBus?: SynapseEventBus;
   /** Grace window before a past due timestamp is classified as a missed run (default 5 min). */
   missedGraceMs?: number;
@@ -163,11 +177,57 @@ export class PersistentScheduler {
   private readonly missedGraceMs: number;
   private readonly relevanceWindowMs: number;
   private readonly retryBackoffBaseMs: number;
+  private daemonAutonomyModeProvider?: () => AutonomyMode;
 
   constructor(private readonly options: PersistentSchedulerOptions) {
     this.missedGraceMs = options.missedGraceMs ?? 5 * 60_000;
     this.relevanceWindowMs = options.relevanceWindowMs ?? 12 * 3_600_000;
     this.retryBackoffBaseMs = options.retryBackoffBaseMs ?? 250;
+    this.daemonAutonomyModeProvider = options.getDaemonAutonomyMode;
+  }
+
+  public setDaemonAutonomyModeProvider(provider: () => AutonomyMode): void {
+    this.daemonAutonomyModeProvider = provider;
+  }
+
+  public abortAllRuns(reason = "Runtime shutting down"): number {
+    let count = 0;
+    for (const [id, ctrl] of this.activeControllers.entries()) {
+      ctrl.abort(new Error(reason));
+      this.activeControllers.delete(id);
+      count += 1;
+    }
+    return count;
+  }
+
+  private recordScheduleAudit(params: {
+    schedule: ScheduleRecord;
+    effectiveMode: AutonomyMode;
+    status: "COMPLETED" | "DENIED" | "FAILED";
+    summary?: string | null;
+    errorSummary?: string | null;
+  }): void {
+    this.options.auditService?.record({
+      taskId: `sched-${params.schedule.id.slice(0, 12)}`,
+      actor: "synapse-daemon",
+      operation: `scheduler.${params.schedule.jobKind.toLowerCase()}`,
+      category: "system",
+      workingDirectory: this.options.workspaceDir ?? process.cwd(),
+      input: {
+        scheduleId: params.schedule.id,
+        name: params.schedule.name,
+        scheduleAutonomyMode: params.schedule.autonomyMode,
+        effectiveAutonomyMode: params.effectiveMode,
+        summary: params.summary ?? null,
+      },
+      policyLevel: params.effectiveMode === "EXECUTE" ? "CONDITIONAL" : "AUTO",
+      policyDecision: params.status === "DENIED" ? "DENIED" : "AUTO",
+      approvalStatus: params.status === "DENIED" ? "denied" : "not_required",
+      durationMs: 0,
+      status: params.status,
+      exitCode: params.status === "COMPLETED" ? 0 : 1,
+      errorSummary: params.errorSummary ?? null,
+    });
   }
 
   public createSchedule(input: CreateScheduleInput, now: Date = new Date()): ScheduleRecord {
@@ -491,10 +551,20 @@ export class PersistentScheduler {
         // RUN_ONCE (or RUN_IF_RELEVANT within window): execute once, then advance past now
       }
 
-      // Check AutonomyMode & Approval Policy
+      // Synchronize Daemon global autonomy mode with per-schedule mode (most restrictive wins!)
+      const daemonMode = this.daemonAutonomyModeProvider?.();
+      const effectiveAutonomyMode = daemonMode
+        ? mostRestrictiveAutonomyMode(daemonMode, schedule.autonomyMode)
+        : schedule.autonomyMode;
+
+      // Check AutonomyMode & Approval Policy:
+      // actionCategory reflects the schedule's intended action; WORK_PLAN mutates works/plans and is
+      // never permitted under effective OBSERVE mode (whether schedule or daemon is in OBSERVE).
       const actionCategory =
-        schedule.jobKind === "WORK_PLAN" && schedule.autonomyMode === "EXECUTE"
-          ? "EXECUTE_WORKSPACE_MUTATION"
+        schedule.jobKind === "WORK_PLAN"
+          ? schedule.autonomyMode === "EXECUTE" || effectiveAutonomyMode === "OBSERVE"
+            ? "EXECUTE_WORKSPACE_MUTATION"
+            : "PREPARE_STUDY_OR_PLAN"
           : schedule.jobKind === "DAILY_BRIEFING"
             ? "GENERATE_INTERNAL_REPORT"
             : schedule.jobKind === "LEARNING_REVIEW"
@@ -502,7 +572,7 @@ export class PersistentScheduler {
               : "OBSERVE_RESEARCH";
 
       const gov = this.options.autonomyGovernance.evaluate(
-        schedule.autonomyMode,
+        effectiveAutonomyMode,
         actionCategory,
         schedule.approvalPolicy,
       );
@@ -521,6 +591,13 @@ export class PersistentScheduler {
           error: null,
           startedAt: nowIso,
           completedAt: nowIso,
+        });
+        this.recordScheduleAudit({
+          schedule,
+          effectiveMode: effectiveAutonomyMode,
+          status: "DENIED",
+          summary: gov.reason,
+          errorSummary: gov.reason,
         });
         this.advanceScheduleAfterTick(schedule, now, run.status, ctx.manual);
         return run;
@@ -563,7 +640,7 @@ export class PersistentScheduler {
 
           try {
             const result = await this.options.dispatcher({
-              schedule,
+              schedule: { ...schedule, autonomyMode: effectiveAutonomyMode },
               run: { ...currentRun, attempt },
               signal: controller.signal,
             });
@@ -586,6 +663,12 @@ export class PersistentScheduler {
               providerId: schedule.allowedProviderId,
               category: "SCHEDULER",
               durationMs: Date.now() - startedMs,
+            });
+            this.recordScheduleAudit({
+              schedule,
+              effectiveMode: effectiveAutonomyMode,
+              status: "COMPLETED",
+              summary: redactText(result.summary),
             });
             this.advanceScheduleAfterTick(schedule, now, finalStatus, ctx.manual);
             return currentRun;
@@ -611,6 +694,13 @@ export class PersistentScheduler {
                 providerId: schedule.allowedProviderId,
                 category: "SCHEDULER",
                 durationMs: Date.now() - startedMs,
+              });
+              this.recordScheduleAudit({
+                schedule,
+                effectiveMode: effectiveAutonomyMode,
+                status: "FAILED",
+                summary: `Schedule run ${failStatus.toLowerCase()}`,
+                errorSummary: errMsg,
               });
               this.advanceScheduleAfterTick(schedule, now, failStatus, ctx.manual);
               return currentRun;

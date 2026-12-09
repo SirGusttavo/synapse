@@ -111,22 +111,26 @@ export class CdpBrowserDriver implements IBrowserSessionDriver {
     }
 
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "synapse-browser-session-"));
-    const proc = spawn(
-      chromeBin,
-      [
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--disable-extensions",
-        "--disable-sync",
-        "--no-first-run",
-        "--remote-debugging-port=0",
-        "--window-size=1280,860",
-        `--user-data-dir=${userDataDir}`,
-        "about:blank",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-    );
+    const needsLinuxContainerNoSandbox =
+      process.platform === "linux" &&
+      (process.env.CI === "true" ||
+        (typeof process.getuid === "function" && process.getuid() === 0));
+    const chromeArgs = [
+      "--headless=new",
+      "--disable-gpu",
+      ...(needsLinuxContainerNoSandbox ? ["--no-sandbox"] : []),
+      "--disable-extensions",
+      "--disable-sync",
+      "--no-first-run",
+      "--remote-debugging-port=0",
+      "--window-size=1280,860",
+      `--user-data-dir=${userDataDir}`,
+      "about:blank",
+    ];
+    const proc = spawn(chromeBin, chromeArgs, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
 
     const wsUrl = await new Promise<string>((resolve, reject) => {
       const timer = setTimeout(

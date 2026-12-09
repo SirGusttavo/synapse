@@ -244,11 +244,14 @@ export class DeterministicCommandAnalysisStrategy implements ICommandAnalysisStr
         );
       } else {
         proposedAction = "PROPOSE_WORK_PLAN";
-        const ctxBundle = context.contextBridge.buildContext({
+        const ctxInput = {
           projectId: resolvedProject.id,
           query: cleanInput,
           maxChars: 4_000,
-        });
+        };
+        const ctxBundle = context.contextBridge.buildContextWithKnowledge
+          ? await context.contextBridge.buildContextWithKnowledge(ctxInput)
+          : context.contextBridge.buildContext(ctxInput);
         const validated = await context.planner.createPlan({
           project: resolvedProject,
           objective: cleanInput,
@@ -274,11 +277,14 @@ export class DeterministicCommandAnalysisStrategy implements ICommandAnalysisStr
         );
       } else {
         proposedAction = "PROPOSE_WORK_PLAN";
-        const ctxBundle = context.contextBridge.buildContext({
+        const ctxInput = {
           projectId: resolvedProject.id,
           query: cleanInput,
           maxChars: 4_000,
-        });
+        };
+        const ctxBundle = context.contextBridge.buildContextWithKnowledge
+          ? await context.contextBridge.buildContextWithKnowledge(ctxInput)
+          : context.contextBridge.buildContext(ctxInput);
         const validated = await context.planner.createPlan({
           project: resolvedProject,
           objective: cleanInput,
