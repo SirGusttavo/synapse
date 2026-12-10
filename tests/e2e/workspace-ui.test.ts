@@ -423,6 +423,7 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
       document.getElementById('cmd-prompt-input').value = 'Modificar README do projeto synthetic-demo com nota tecnica';
       document.getElementById('cmd-analyze-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     })()`);
+    await session.waitForText("INTENT: MODIFY_WORKSPACE");
     await session.waitForText("EXPLICIT APPROVAL REQUIRED");
     await clickSelector("#cmd-approve-commit-btn");
     await waitForCondition(() => rt.workEngine.listWorks({}).length === 2, "mutating work created");

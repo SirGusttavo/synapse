@@ -307,6 +307,7 @@ function renderCommandResult(analysis) {
       });
       state.commandAnalysis = null;
       state.selectedWorkId = committed.work.id;
+      renderCommandResult(null);
       closeCommandCenter();
       toast("Approved & created work: " + committed.work.title);
       ctx.navigate("planner");
@@ -377,6 +378,11 @@ async function bootstrap() {
     const input = document.getElementById("cmd-prompt-input");
     const prompt = input ? input.value.trim() : "";
     if (!prompt) return;
+    state.commandAnalysis = null;
+    const out = document.getElementById("cmd-analysis-result");
+    if (out) {
+      out.innerHTML = '<div class="subtle" style="font-size:12.5px;">Analyzing request...</div>';
+    }
     try {
       const { analysis } = await apiRequest("/api/commands/analyze", {
         method: "POST",
@@ -388,6 +394,7 @@ async function bootstrap() {
       state.commandAnalysis = analysis;
       renderCommandResult(analysis);
     } catch (err) {
+      renderCommandResult(null);
       toast(err.message, "err");
     }
   });
