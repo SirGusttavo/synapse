@@ -657,18 +657,18 @@ export async function renderPlannerView(container, ctx) {
         ctx.refresh();
       } else if (action === "task-approve") {
         const tid = el.getAttribute("data-task-id");
-        await apiRequest("/api/works/" + encodeURIComponent(selectedWorkId) + "/tasks/" + encodeURIComponent(tid) + "/approve", { method: "POST", body: { actor: "human-operator" } });
+        await apiRequest("/api/works/" + encodeURIComponent(selectedWorkId) + "/tasks/" + encodeURIComponent(tid) + "/approve", { method: "POST", body: {} });
         toast("Task approved");
         ctx.refresh();
       } else if (action === "task-deny") {
         const tid = el.getAttribute("data-task-id");
-        await apiRequest("/api/works/" + encodeURIComponent(selectedWorkId) + "/tasks/" + encodeURIComponent(tid) + "/deny", { method: "POST", body: { actor: "human-operator", reason: "Denied in Task Planner" } });
+        await apiRequest("/api/works/" + encodeURIComponent(selectedWorkId) + "/tasks/" + encodeURIComponent(tid) + "/deny", { method: "POST", body: { reason: "Denied in Task Planner" } });
         toast("Task denied");
         ctx.refresh();
       } else if (action === "task-reconcile") {
         const tid = el.getAttribute("data-task-id");
         const decision = el.getAttribute("data-decision");
-        await apiRequest("/api/works/" + encodeURIComponent(selectedWorkId) + "/tasks/" + encodeURIComponent(tid) + "/reconcile", { method: "POST", body: { decision, actor: "human-operator" } });
+        await apiRequest("/api/works/" + encodeURIComponent(selectedWorkId) + "/tasks/" + encodeURIComponent(tid) + "/reconcile", { method: "POST", body: { decision } });
         toast("Task reconciled: " + decision);
         ctx.refresh();
       }

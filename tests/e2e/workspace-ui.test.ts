@@ -304,16 +304,18 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
     session = await launchCdpSession(chromeBin as string, started.bootstrapUrl);
     const rt = runtime;
     const waitForCondition = async (
-      predicate: () => boolean,
+      predicate: () => boolean | Promise<boolean>,
       label: string,
       timeoutMs = 25_000,
+      describeState?: () => string | Promise<string>,
     ) => {
       const startedAt = Date.now();
       while (Date.now() - startedAt < timeoutMs) {
-        if (predicate()) return;
+        if (await predicate()) return;
         await new Promise((r) => setTimeout(r, 100));
       }
-      throw new Error(`Timed out waiting for condition: ${label}`);
+      const extra = describeState ? ` | State: ${await describeState()}` : "";
+      throw new Error(`Timed out waiting for condition: ${label}${extra}`);
     };
     const clickSelector = async (selector: string, timeoutMs = 8000) => {
       const startedAt = Date.now();
@@ -428,8 +430,22 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
       ?.id as string;
     expect(mutatingWorkId).toBeTruthy();
 
-    // Wait for Planner UI to switch to the newly created mutating work before clicking Run
-    await session.waitForText("Modificar README", 20_000);
+    // Wait for Command Center modal to close and Planner UI to mount the newly created mutating work before clicking Run
+    await waitForCondition(
+      async () =>
+        Boolean(
+          await session?.evalJs<boolean>(
+            `(() => {
+              const modal = document.getElementById('command-modal');
+              const sel = document.getElementById('planner-work-select');
+              const runBtn = document.querySelector('[data-action="planner-run"]');
+              return Boolean(modal && modal.classList.contains('hidden') && sel && sel.value === ${JSON.stringify(mutatingWorkId)} && runBtn);
+            })()`,
+          ),
+        ),
+      "Planner UI mounted mutating work with Run button",
+      20_000,
+    );
     await clickSelector('[data-action="planner-run"]', 15_000);
     await waitForCondition(
       () =>
@@ -438,6 +454,27 @@ describeBrowser("Operational Workspace UI — Real Browser E2E (Chromium CDP)", 
           .tasks.some((t) => t.status === "WAITING_APPROVAL"),
       "mutating task stops in WAITING_APPROVAL",
       25_000,
+      async () => {
+        const snap = rt.workEngine.getWorkStatus(mutatingWorkId);
+        const ui = await session
+          ?.evalJs<string>(
+            `JSON.stringify({ toasts: document.getElementById('toast-stack')?.innerText, sel: document.getElementById('planner-work-select')?.value, hasRun: Boolean(document.querySelector('[data-action="planner-run"]')) })`,
+          )
+          .catch(() => "eval-err");
+        return JSON.stringify({
+          workStatus: snap.work.status,
+          tasks: snap.tasks.map((t) => ({
+            key: t.planTaskKey,
+            status: t.status,
+            reqApp: t.requiresApproval,
+            err: t.error?.message,
+          })),
+          pendingApprovals: rt.approvalCenter.listPending().length,
+          exceptions: session?.exceptions,
+          consoleErrors: session?.consoleErrors,
+          ui,
+        });
+      },
     );
     expect(rt.approvalCenter.listPending().length).toBeGreaterThanOrEqual(1);
 
