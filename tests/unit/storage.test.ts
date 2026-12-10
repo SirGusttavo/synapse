@@ -261,9 +261,9 @@ describe("SynapseDatabase and repositories", () => {
     },
   );
 
-  it("configures PRAGMA busy_timeout, applies ordered migrations [1..17], and creates indexes", () => {
+  it("configures PRAGMA busy_timeout, applies ordered migrations [1..18], and creates indexes", () => {
     expect(ALL_MIGRATIONS.map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
     ]);
 
     const database = new SynapseDatabase(":memory:");
@@ -280,7 +280,7 @@ describe("SynapseDatabase and repositories", () => {
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version ASC")
         .all() as Array<{ version: number; name: string }>;
       expect(appliedRows.map((r) => r.version)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
       ]);
 
       const indexRows = database.db
@@ -304,6 +304,12 @@ describe("SynapseDatabase and repositories", () => {
       expect(indexNames.has("idx_cu_actions_session")).toBe(true);
       expect(indexNames.has("idx_work_order_work_items_order")).toBe(true);
       expect(indexNames.has("idx_work_order_work_items_work")).toBe(true);
+      expect(indexNames.has("idx_model_catalog_provider")).toBe(true);
+      expect(indexNames.has("idx_ai_accounting_project")).toBe(true);
+      expect(indexNames.has("idx_agent_profiles_role")).toBe(true);
+      expect(indexNames.has("idx_orchestration_runs_workorder")).toBe(true);
+      expect(indexNames.has("idx_orchestration_checkpoints_run")).toBe(true);
+      expect(indexNames.has("idx_orchestration_handoffs_run")).toBe(true);
     } finally {
       database.close();
     }
