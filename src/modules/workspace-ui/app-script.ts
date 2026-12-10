@@ -100,6 +100,7 @@ const state = {
 };
 
 let refreshTimer = null;
+let renderSeq = 0;
 
 function applyTheme(theme) {
   state.theme = theme === "light" ? "light" : "dark";
@@ -185,14 +186,17 @@ async function reloadProjects() {
 }
 
 async function renderCurrentView() {
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+  const seq = ++renderSeq;
   renderSidebarNav();
   const mainEl = document.getElementById("main-content");
   if (!mainEl) return;
   const renderer = VIEW_RENDERERS[state.route] || renderOverviewView;
   const freshRoot = document.createElement("div");
   freshRoot.className = "view-root";
-  mainEl.innerHTML = "";
-  mainEl.appendChild(freshRoot);
 
   try {
     await renderer(freshRoot, ctx);
@@ -202,11 +206,16 @@ async function renderCurrentView() {
       esc(err.message || "Unexpected error") +
       "</div></div></div></div>";
   }
+
+  // Discard stale out-of-order render and swap DOM atomically so background SSE refreshes never blank active controls
+  if (seq !== renderSeq) return;
+  mainEl.replaceChildren(freshRoot);
 }
 
 function scheduleRefresh() {
   if (refreshTimer) clearTimeout(refreshTimer);
   refreshTimer = setTimeout(async () => {
+    refreshTimer = null;
     await reloadProjects();
     await renderCurrentView();
   }, 250);
@@ -408,6 +417,10 @@ async function bootstrap() {
       }
       // Read-only observational events must NOT trigger full view re-renders (avoids GET -> SSE -> GET loops)
       if (type === "router:routed" || type === "diagnostics:completed" || type === "llm:stream") {
+        return;
+      }
+      // operational:lifecycle mirrors work:event/approval:updated; only refresh views that consume WorkOrder lifecycle directly
+      if (type === "operational:lifecycle" && state.route !== "workorders" && state.route !== "overview") {
         return;
       }
       scheduleRefresh();
