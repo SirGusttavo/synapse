@@ -30,6 +30,12 @@ import type {
   RunReceiptRecord,
   WorkOrderRecord,
 } from "./stage6-types.js";
+import type {
+  AiExecutionAccountingRecord,
+  ModelRoutingDecision,
+  OrchestrationHandoffRecord,
+  OrchestrationRunRecord,
+} from "./stage7-types.js";
 import type { AuditEventRecord, TaskRecord } from "./types.js";
 import type { MemoryEntryRecord, ProjectRecord, WorkEventRecord } from "./work-types.js";
 
@@ -64,6 +70,10 @@ export interface SynapseEventMap {
   "handoff:verdict_recorded": ReviewVerdictRecord;
   "obsidian:synced": ObsidianExportResult;
   "operational:lifecycle": OperationalLifecycleEvent;
+  "ai:routed": ModelRoutingDecision;
+  "ai:executed": AiExecutionAccountingRecord;
+  "orchestration:updated": OrchestrationRunRecord;
+  "orchestration:handoff": OrchestrationHandoffRecord;
 }
 
 type EventListener<T> = (payload: T) => void;

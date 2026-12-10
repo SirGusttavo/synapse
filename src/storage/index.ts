@@ -24,6 +24,8 @@ export {
   MIGRATION_014_STAGE5_SEMANTIC_EMBEDDINGS,
   MIGRATION_015_STAGE5_COMPUTER_USE_STARTUP,
   MIGRATION_016_STAGE6_HANDOFF_LEDGER,
+  MIGRATION_017_STAGE6_4_WORKORDER_LINKS,
+  MIGRATION_018_STAGE7_AI_ORCHESTRATION,
   type Migration,
 } from "./migrations/index.js";
 export {
@@ -94,6 +96,10 @@ export {
   type ISessionRepository,
   SqliteSessionRepository,
 } from "./repositories/session-repository.js";
+export {
+  type AiAccountingFilter,
+  SqliteStage7Repository,
+} from "./repositories/stage7-repository.js";
 export { type ITaskRepository, SqliteTaskRepository } from "./repositories/task-repository.js";
 export {
   type AppendWorkEventResult,

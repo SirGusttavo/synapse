@@ -2,7 +2,12 @@ import type { WorkPlan } from "./work-types.js";
 
 // --- Local & Configured Provider Contracts ---
 
-export type ConfiguredProviderType = "gemini" | "ollama" | "openai-compatible";
+export type ConfiguredProviderType =
+  | "gemini"
+  | "openai"
+  | "anthropic"
+  | "ollama"
+  | "openai-compatible";
 
 export interface ProviderModelCapabilities {
   chat: boolean;
