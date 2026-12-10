@@ -1,6 +1,7 @@
 export * from "./config/index.js";
 export * from "./kernel/index.js";
 export * from "./modules/agent-gateway/index.js";
+export * from "./modules/ai-intelligence/index.js";
 export * from "./modules/audiovisual/index.js";
 export * from "./modules/audit/index.js";
 export * from "./modules/autonomy/index.js";
@@ -20,6 +21,7 @@ export * from "./modules/learning-intelligence/index.js";
 export * from "./modules/local-api/index.js";
 export * from "./modules/mcp-server/index.js";
 export * from "./modules/memory-store/index.js";
+export * from "./modules/multi-agent/index.js";
 export * from "./modules/obsidian-bridge/index.js";
 export * from "./modules/planner/index.js";
 export * from "./modules/project-registry/index.js";

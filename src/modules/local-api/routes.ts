@@ -21,6 +21,7 @@ import { isReservedInternalCredentialKey, redactText } from "../security/index.j
 import { handleStage4ApiRoute } from "./routes-stage4.js";
 import { handleStage5ApiRoute } from "./routes-stage5.js";
 import { handleStage6ApiRoute } from "./routes-stage6.js";
+import { handleStage7ApiRoute } from "./routes-stage7.js";
 import {
   authorizeApiMutation,
   type LocalApiAuthContext,
@@ -912,6 +913,11 @@ export async function handleApiRoute(
 
   // --- Stage 6 / 6.4 WorkOrders, Lifecycle Orchestration, Actors & Event Replay routes ---
   if (await handleStage6ApiRoute(req, res, url, runtime, sseBroker, auth)) {
+    return true;
+  }
+
+  // --- Stage 7 AI Intelligence, Provider Health, Model Catalog & Multi-Agent Orchestration routes ---
+  if (await handleStage7ApiRoute(req, res, url, runtime, auth)) {
     return true;
   }
 

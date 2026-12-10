@@ -119,6 +119,10 @@ export class SseBroker {
       eventBus.on("handoff:verdict_recorded", forward("handoff:verdict_recorded")),
       eventBus.on("obsidian:synced", forward("obsidian:synced")),
       eventBus.on("operational:lifecycle", forward("operational:lifecycle")),
+      eventBus.on("ai:routed", forward("ai:routed")),
+      eventBus.on("ai:executed", forward("ai:executed")),
+      eventBus.on("orchestration:updated", forward("orchestration:updated")),
+      eventBus.on("orchestration:handoff", forward("orchestration:handoff")),
     );
 
     this.heartbeatTimer = setInterval(() => {

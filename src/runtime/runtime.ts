@@ -12,15 +12,25 @@ import {
   AgentGateway,
   AgentLoop,
   type AgentLoopResult,
+  AnthropicProvider,
   ContextManager,
   GeminiProvider,
   type IAgentProvider,
+  OpenAIProvider,
+  ProviderCredentialResolver,
   ProviderManager,
+  ProviderRegistry,
   ProviderRouter,
   type RunAgentPromptOptions,
   ToolCallDispatcher,
   ToolSchemaConverter,
 } from "../modules/agent-gateway/index.js";
+import {
+  AiExecutionEngine,
+  AiResourceAccountingService,
+  ModelCatalog,
+  ModelRouter,
+} from "../modules/ai-intelligence/index.js";
 import {
   AudioEnvironmentInspector,
   AudiovisualPipeline,
@@ -64,6 +74,12 @@ import { AutonomousKnowledgeRadar } from "../modules/knowledge-radar/index.js";
 import { LearningIntelligenceEngine } from "../modules/learning-intelligence/index.js";
 import { SynapseMcpServer } from "../modules/mcp-server/index.js";
 import { MemoryStore } from "../modules/memory-store/index.js";
+import {
+  AgentRegistry,
+  ControlledSharedContextBuilder,
+  GovernedAgentRuntime,
+  MultiAgentOrchestrator,
+} from "../modules/multi-agent/index.js";
 import { ObsidianBridgeService } from "../modules/obsidian-bridge/index.js";
 import { LlmAssistedPlanStrategy, Planner } from "../modules/planner/index.js";
 import { ProjectRegistry } from "../modules/project-registry/index.js";
@@ -124,6 +140,7 @@ import {
   SqliteSchedulerRepository,
   SqliteSemanticRepository,
   SqliteSessionRepository,
+  SqliteStage7Repository,
   SqliteTaskRepository,
   SqliteWorkRepository,
   SynapseDatabase,
@@ -223,6 +240,18 @@ export class SynapseRuntime {
   public readonly handoffPackage: HandoffPackageService;
   public readonly obsidianBridge: ObsidianBridgeService;
   public readonly workOrderOrchestrator: WorkOrderOrchestrator;
+  // Stage 7: AI Intelligence, Provider Infrastructure & Multi-Agent Orchestration
+  public readonly stage7Repository: SqliteStage7Repository;
+  public readonly providerCredentialResolver: ProviderCredentialResolver;
+  public readonly providerRegistry: ProviderRegistry;
+  public readonly modelCatalog: ModelCatalog;
+  public readonly modelRouter: ModelRouter;
+  public readonly aiResourceAccounting: AiResourceAccountingService;
+  public readonly aiExecutionEngine: AiExecutionEngine;
+  public readonly agentRegistry: AgentRegistry;
+  public readonly sharedContextBuilder: ControlledSharedContextBuilder;
+  public readonly agentRuntime: GovernedAgentRuntime;
+  public readonly multiAgentOrchestrator: MultiAgentOrchestrator;
 
   private readonly database: SynapseDatabase;
   private readonly policyEngine: PolicyEngine;
@@ -285,6 +314,17 @@ export class SynapseRuntime {
     handoffPackage: HandoffPackageService;
     obsidianBridge: ObsidianBridgeService;
     workOrderOrchestrator: WorkOrderOrchestrator;
+    stage7Repository: SqliteStage7Repository;
+    providerCredentialResolver: ProviderCredentialResolver;
+    providerRegistry: ProviderRegistry;
+    modelCatalog: ModelCatalog;
+    modelRouter: ModelRouter;
+    aiResourceAccounting: AiResourceAccountingService;
+    aiExecutionEngine: AiExecutionEngine;
+    agentRegistry: AgentRegistry;
+    sharedContextBuilder: ControlledSharedContextBuilder;
+    agentRuntime: GovernedAgentRuntime;
+    multiAgentOrchestrator: MultiAgentOrchestrator;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -342,6 +382,17 @@ export class SynapseRuntime {
     this.handoffPackage = params.handoffPackage;
     this.obsidianBridge = params.obsidianBridge;
     this.workOrderOrchestrator = params.workOrderOrchestrator;
+    this.stage7Repository = params.stage7Repository;
+    this.providerCredentialResolver = params.providerCredentialResolver;
+    this.providerRegistry = params.providerRegistry;
+    this.modelCatalog = params.modelCatalog;
+    this.modelRouter = params.modelRouter;
+    this.aiResourceAccounting = params.aiResourceAccounting;
+    this.aiExecutionEngine = params.aiExecutionEngine;
+    this.agentRegistry = params.agentRegistry;
+    this.sharedContextBuilder = params.sharedContextBuilder;
+    this.agentRuntime = params.agentRuntime;
+    this.multiAgentOrchestrator = params.multiAgentOrchestrator;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -463,13 +514,50 @@ export class SynapseRuntime {
       maxToolResultChars: config.agent.maxToolResultChars,
     });
 
+    const credentialVault = new CredentialVault({
+      backend: options.credentialVaultBackend,
+      metadataRepository: credentialMetaRepository,
+    });
+    const providerCredentialResolver = new ProviderCredentialResolver({
+      credentialVault,
+    });
+
     const geminiApiKey = resolveGeminiApiKey(config.workspaceDir);
-    const defaultProvider = options.agentProvider ?? new GeminiProvider({ apiKey: geminiApiKey });
+    const defaultProvider =
+      options.agentProvider ??
+      new GeminiProvider({
+        apiKey: geminiApiKey,
+        resolveApiKey: () =>
+          providerCredentialResolver.resolveApiKey("gemini") ??
+          resolveGeminiApiKey(config.workspaceDir) ??
+          null,
+        hasApiKey: () =>
+          providerCredentialResolver.inspectCredential("gemini").configured ||
+          Boolean(resolveGeminiApiKey(config.workspaceDir)),
+      });
     const agentGateway = new AgentGateway({
       defaultProvider,
       requestTimeoutMs: config.agent.requestTimeoutMs,
       maxRetries: config.agent.maxRetries,
     });
+    if (!options.agentProvider) {
+      agentGateway.registerProvider(
+        new OpenAIProvider({
+          resolveApiKey: providerCredentialResolver.createKeyAccessor("openai"),
+          hasApiKey: providerCredentialResolver.createConfiguredChecker("openai"),
+          timeoutMs: config.agent.requestTimeoutMs,
+          fetchImpl: options.fetchImpl,
+        }),
+      );
+      agentGateway.registerProvider(
+        new AnthropicProvider({
+          resolveApiKey: providerCredentialResolver.createKeyAccessor("anthropic"),
+          hasApiKey: providerCredentialResolver.createConfiguredChecker("anthropic"),
+          timeoutMs: config.agent.requestTimeoutMs,
+          fetchImpl: options.fetchImpl,
+        }),
+      );
+    }
     const agentLoop = new AgentLoop({
       sessionRepository,
       contextManager,
@@ -532,11 +620,6 @@ export class SynapseRuntime {
     });
 
     // Stage 3: OS Credential Vault, Local Providers, Approval Center, Command Analyzer & Observability
-    const credentialVault = new CredentialVault({
-      backend: options.credentialVaultBackend,
-      metadataRepository: credentialMetaRepository,
-    });
-
     const providerManager = new ProviderManager({
       repository: providerConfigRepository,
       gateway: agentGateway,
@@ -1023,6 +1106,62 @@ export class SynapseRuntime {
       workspaceDir: config.workspaceDir,
     });
 
+    // Stage 7: AI Intelligence, Provider Infrastructure & Multi-Agent Orchestration
+    const stage7Repository = new SqliteStage7Repository(database);
+    const providerRegistry = new ProviderRegistry({
+      gateway: agentGateway,
+      providerManager,
+    });
+    const modelCatalog = new ModelCatalog({
+      repository: stage7Repository,
+    });
+    const modelRouter = new ModelRouter({
+      catalog: modelCatalog,
+      providerRegistry,
+      isPaidAllowed: () => resourceManager.getLimits().allowPaidProviders,
+      allowedProviders: () => resourceManager.getLimits().allowedProviders,
+      eventBus,
+    });
+    const aiResourceAccounting = new AiResourceAccountingService({
+      resourceManager,
+      repository: stage7Repository,
+      eventBus,
+    });
+    const aiExecutionEngine = new AiExecutionEngine({
+      gateway: agentGateway,
+      providerRegistry,
+      catalog: modelCatalog,
+      router: modelRouter,
+      accounting: aiResourceAccounting,
+      auditService,
+    });
+    const agentRegistry = new AgentRegistry({
+      actorRegistry,
+      repository: stage7Repository,
+    });
+    const sharedContextBuilder = new ControlledSharedContextBuilder(contextBridge);
+    const agentRuntime = new GovernedAgentRuntime({
+      agentRegistry,
+      actorRegistry,
+      aiExecutionEngine,
+      contextBuilder: sharedContextBuilder,
+      auditService,
+    });
+    const multiAgentOrchestrator = new MultiAgentOrchestrator({
+      agentRegistry,
+      agentRuntime,
+      actorRegistry,
+      handoffLedger,
+      projectRegistry,
+      workEngine,
+      approvalCenter,
+      workOrderOrchestrator,
+      autonomyGovernance,
+      repository: stage7Repository,
+      auditService,
+      eventBus,
+    });
+
     // Bridge key runtime lifecycle events into persistent Notification Center
     eventBus.on("work:event", (ev) => {
       if (ev.eventType === "WORK_COMPLETED") {
@@ -1112,6 +1251,17 @@ export class SynapseRuntime {
       handoffPackage,
       obsidianBridge,
       workOrderOrchestrator,
+      stage7Repository,
+      providerCredentialResolver,
+      providerRegistry,
+      modelCatalog,
+      modelRouter,
+      aiResourceAccounting,
+      aiExecutionEngine,
+      agentRegistry,
+      sharedContextBuilder,
+      agentRuntime,
+      multiAgentOrchestrator,
     });
   }
 
@@ -1261,6 +1411,7 @@ export class SynapseRuntime {
     }
     this.scheduler.abortAllRuns("Runtime disposing");
     this.providerRouter.cancelAllStreams("Runtime disposing");
+    this.aiExecutionEngine.cancelAll();
     try {
       await this.computerUseGateway.stopAllSessions("Runtime disposing");
     } catch {
@@ -1281,6 +1432,7 @@ export class SynapseRuntime {
     this.workOrderOrchestrator.dispose();
     this.scheduler.abortAllRuns("Runtime closing");
     this.providerRouter.cancelAllStreams("Runtime closing");
+    this.aiExecutionEngine.cancelAll();
     this.computerUseGateway.closeLiveDriversDetached();
     this.projectScopeFactory.clearScopes();
     this.eventBus.clear();
