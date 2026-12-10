@@ -537,4 +537,58 @@ export class OllamaProvider implements IAgentProvider {
     }
     return vectors;
   }
+
+  public async streamInteraction(
+    request: ProviderTurnRequest,
+    onChunk: (chunk: import("../../../kernel/stage7-types.js").ProviderStreamChunk) => void,
+  ): Promise<ProviderTurnResponse> {
+    if (request.tools.length > 0 || request.steps.length > 1) {
+      const response = await this.generateInteraction(request);
+      if (response.outputText.length > 0) {
+        onChunk({ type: "delta", textDelta: response.outputText });
+      }
+      for (const tc of response.toolCalls) {
+        onChunk({
+          type: "tool_call",
+          toolCall: { id: tc.callId, name: tc.apiFunctionName, arguments: tc.rawArguments },
+        });
+      }
+      onChunk({ type: "usage", usage: { ...response.usage } });
+      onChunk({
+        type: "done",
+        finishReason: response.toolCalls.length > 0 ? "tool_calls" : "stop",
+      });
+      return response;
+    }
+
+    const prompt = request.steps
+      .filter((s): s is Extract<typeof s, { type: "user_input" }> => s.type === "user_input")
+      .flatMap((s) => s.content.map((c) => c.text))
+      .join("\n");
+    const streamed = await this.streamChat({
+      model: request.model,
+      systemInstruction: request.systemInstruction,
+      prompt,
+      signal: request.signal,
+      onDelta: (delta) => onChunk({ type: "delta", textDelta: delta }),
+    });
+    const usage = {
+      inputTokens: streamed.inputTokens,
+      outputTokens: streamed.outputTokens,
+      thoughtTokens: 0,
+      totalTokens: streamed.inputTokens + streamed.outputTokens,
+    };
+    onChunk({ type: "usage", usage });
+    onChunk({ type: "done", finishReason: "stop" });
+    return {
+      interactionId: `ollama-stream-${crypto.randomUUID()}`,
+      status: "completed",
+      outputText: streamed.outputText,
+      toolCalls: [],
+      outputSteps: [
+        { type: "model_output", content: [{ type: "text", text: streamed.outputText }] },
+      ],
+      usage,
+    };
+  }
 }

@@ -19,6 +19,11 @@ export {
   SaveProviderConfigSchema,
 } from "./provider-manager.js";
 export {
+  inferProviderKind,
+  ProviderRegistry,
+  type ProviderRegistryOptions,
+} from "./provider-registry.js";
+export {
   ALL_MODEL_TASK_PROFILES,
   extractJsonFromLlmOutput,
   ProviderRouter,
@@ -27,6 +32,23 @@ export {
   type RouteInvocationInput,
   type RouteInvocationResult,
 } from "./provider-router.js";
+export {
+  ANTHROPIC_API_VERSION,
+  AnthropicProvider,
+  type AnthropicProviderOptions,
+  DEFAULT_ANTHROPIC_BASE_URL,
+} from "./providers/anthropic.provider.js";
+export {
+  type CredentialResolutionMetadata,
+  ProviderCredentialResolver,
+  type ProviderCredentialResolverOptions,
+} from "./providers/credential-resolver.js";
+export {
+  classifyHttpErrorCode,
+  createNormalizedProviderError,
+  normalizeProviderError,
+  parseRetryAfterMs,
+} from "./providers/error-normalizer.js";
 export {
   type GeminiInteractionsClient,
   GeminiProvider,
@@ -39,6 +61,11 @@ export {
   OllamaProvider,
   type OllamaProviderOptions,
 } from "./providers/ollama.provider.js";
+export {
+  DEFAULT_OPENAI_BASE_URL,
+  OpenAIProvider,
+  type OpenAIProviderOptions,
+} from "./providers/openai.provider.js";
 export {
   OpenAICompatibleProvider,
   type OpenAICompatibleProviderOptions,
@@ -63,6 +90,7 @@ export type {
   ProviderLocality,
   ProviderMetadata,
   ProviderStateProtocolStep,
+  ProviderStreamCallback,
   ProviderToolCallRequest,
   ProviderToolDeclaration,
   ProviderTurnRequest,

@@ -1,3 +1,10 @@
+import type { ProviderHealthReport } from "../../kernel/stage3-types.js";
+import type {
+  ModelCatalogEntry,
+  ProviderHealthSnapshot,
+  ProviderStreamChunk,
+} from "../../kernel/stage7-types.js";
+
 export interface TextContentBlock {
   type: "text";
   text: string;
@@ -137,10 +144,19 @@ export interface ProviderTurnResponse {
   usage: TokenUsage;
 }
 
+export type ProviderStreamCallback = (chunk: ProviderStreamChunk) => void;
+
 export interface IAgentProvider {
   readonly id: string;
   readonly displayName: string;
   readonly metadata: ProviderMetadata;
   isConfigured(): boolean;
   generateInteraction(request: ProviderTurnRequest): Promise<ProviderTurnResponse>;
+  streamInteraction?(
+    request: ProviderTurnRequest,
+    onChunk: ProviderStreamCallback,
+  ): Promise<ProviderTurnResponse>;
+  checkHealth?(signal?: AbortSignal): Promise<ProviderHealthSnapshot | ProviderHealthReport>;
+  listAvailableModels?(signal?: AbortSignal): Promise<ModelCatalogEntry[]>;
+  generateEmbeddings?(model: string, inputs: string[], signal?: AbortSignal): Promise<number[][]>;
 }

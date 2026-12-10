@@ -10,8 +10,12 @@ import type { IProviderConfigRepository } from "../../storage/index.js";
 import type { CredentialVault } from "../security/credential-vault.js";
 import { redactText } from "../security/redactor.js";
 import type { AgentGateway } from "./gateway.js";
+import { AnthropicProvider, DEFAULT_ANTHROPIC_BASE_URL } from "./providers/anthropic.provider.js";
+import { ProviderCredentialResolver } from "./providers/credential-resolver.js";
+import { GeminiProvider } from "./providers/gemini.provider.js";
 import { validateProviderBaseUrl } from "./providers/local-http.js";
 import { DEFAULT_OLLAMA_BASE_URL, OllamaProvider } from "./providers/ollama.provider.js";
+import { DEFAULT_OPENAI_BASE_URL, OpenAIProvider } from "./providers/openai.provider.js";
 import { OpenAICompatibleProvider } from "./providers/openai-compatible.provider.js";
 import type { IAgentProvider } from "./types.js";
 
@@ -23,7 +27,7 @@ export const SaveProviderConfigSchema = z
       .min(1)
       .max(64)
       .regex(/^[a-zA-Z0-9._-]+$/, "Provider ID must use alphanumeric, '.', '_' or '-'"),
-    type: z.enum(["gemini", "ollama", "openai-compatible"]),
+    type: z.enum(["gemini", "openai", "anthropic", "ollama", "openai-compatible"]),
     displayName: z.string().trim().min(1).max(120),
     baseUrl: z.string().trim().max(500).nullable().optional(),
     defaultModel: z.string().trim().max(120).nullable().optional(),
@@ -54,6 +58,7 @@ export class ProviderManager {
   private readonly repository: IProviderConfigRepository;
   private readonly gateway: AgentGateway;
   private readonly credentialVault?: CredentialVault;
+  private readonly credentialResolver: ProviderCredentialResolver;
   private readonly eventBus?: SynapseEventBus;
   private readonly fallbackDefaultModel: string;
 
@@ -61,6 +66,9 @@ export class ProviderManager {
     this.repository = options.repository;
     this.gateway = options.gateway;
     this.credentialVault = options.credentialVault;
+    this.credentialResolver = new ProviderCredentialResolver({
+      credentialVault: options.credentialVault,
+    });
     this.eventBus = options.eventBus;
     this.fallbackDefaultModel = options.defaultModel ?? "gemini-3.8-flash";
     this.hydrateSavedProviders();
@@ -103,6 +111,32 @@ export class ProviderManager {
             : undefined,
       });
     }
+    if (cfg.type === "openai") {
+      return new OpenAIProvider({
+        id: cfg.id,
+        displayName: cfg.displayName,
+        baseUrl: cfg.baseUrl ?? DEFAULT_OPENAI_BASE_URL,
+        timeoutMs: cfg.timeoutMs,
+        resolveApiKey: this.credentialResolver.createKeyAccessor("openai", cfg.credentialRef),
+        hasApiKey: this.credentialResolver.createConfiguredChecker("openai", cfg.credentialRef),
+      });
+    }
+    if (cfg.type === "anthropic") {
+      return new AnthropicProvider({
+        id: cfg.id,
+        displayName: cfg.displayName,
+        baseUrl: cfg.baseUrl ?? DEFAULT_ANTHROPIC_BASE_URL,
+        timeoutMs: cfg.timeoutMs,
+        resolveApiKey: this.credentialResolver.createKeyAccessor("anthropic", cfg.credentialRef),
+        hasApiKey: this.credentialResolver.createConfiguredChecker("anthropic", cfg.credentialRef),
+      });
+    }
+    if (cfg.type === "gemini" && cfg.credentialRef) {
+      return new GeminiProvider({
+        resolveApiKey: this.credentialResolver.createKeyAccessor("gemini", cfg.credentialRef),
+        hasApiKey: this.credentialResolver.createConfiguredChecker("gemini", cfg.credentialRef),
+      });
+    }
     return null;
   }
 
@@ -116,7 +150,12 @@ export class ProviderManager {
       if (!byId.has(live.id)) {
         byId.set(live.id, {
           id: live.id,
-          type: live.id === "gemini" ? "gemini" : "openai-compatible",
+          type:
+            live.id === "gemini" || live.id === "openai" || live.id === "anthropic"
+              ? live.id
+              : live.id === "ollama"
+                ? "ollama"
+                : "openai-compatible",
           displayName: live.displayName,
           baseUrl: null,
           defaultModel: live.id === "gemini" ? this.fallbackDefaultModel : null,
@@ -164,6 +203,14 @@ export class ProviderManager {
     let normalizedUrl: string | null = null;
     if (d.type === "ollama") {
       normalizedUrl = validateProviderBaseUrl(d.baseUrl ?? DEFAULT_OLLAMA_BASE_URL, d.allowRemote);
+    } else if (d.type === "openai") {
+      normalizedUrl = d.baseUrl
+        ? validateProviderBaseUrl(d.baseUrl, true)
+        : DEFAULT_OPENAI_BASE_URL;
+    } else if (d.type === "anthropic") {
+      normalizedUrl = d.baseUrl
+        ? validateProviderBaseUrl(d.baseUrl, true)
+        : DEFAULT_ANTHROPIC_BASE_URL;
     } else if (d.type === "openai-compatible") {
       if (!d.baseUrl) {
         throw new ValidationError("baseUrl is required for openai-compatible providers");

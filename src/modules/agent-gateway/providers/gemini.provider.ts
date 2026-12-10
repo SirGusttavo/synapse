@@ -1,17 +1,24 @@
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { AgentProviderError } from "../../../kernel/errors.js";
+import type { ProviderHealthSnapshot } from "../../../kernel/stage7-types.js";
 import { redactText } from "../../security/redactor.js";
 import type {
   AgentProtocolStep,
   IAgentProvider,
   ProviderInteractionStatus,
   ProviderMetadata,
+  ProviderStreamCallback,
   ProviderToolCallRequest,
   ProviderTurnRequest,
   ProviderTurnResponse,
   TextContentBlock,
   TokenUsage,
 } from "../types.js";
+import {
+  classifyHttpErrorCode,
+  normalizeProviderError,
+  parseRetryAfterMs,
+} from "./error-normalizer.js";
 
 export interface GeminiInteractionsClient {
   create(
@@ -37,6 +44,8 @@ export interface GeminiRawInteractionResponse {
 
 export interface GeminiProviderOptions {
   apiKey?: string;
+  resolveApiKey?: () => string | null;
+  hasApiKey?: () => boolean;
   client?: GeminiInteractionsClient;
 }
 
@@ -153,33 +162,86 @@ export class GeminiProvider implements IAgentProvider {
   });
 
   private readonly apiKey?: string;
+  private readonly resolveApiKeyFn?: () => string | null;
+  private readonly hasApiKeyFn?: () => boolean;
   private readonly injectedClient?: GeminiInteractionsClient;
   private sdkClient?: GeminiInteractionsClient;
+  private sdkClientKey?: string;
 
   constructor(options: GeminiProviderOptions = {}) {
     this.apiKey = options.apiKey?.trim() || undefined;
+    this.resolveApiKeyFn = options.resolveApiKey;
+    this.hasApiKeyFn = options.hasApiKey;
     this.injectedClient = options.client;
   }
 
+  private getApiKey(): string | undefined {
+    const resolved = this.resolveApiKeyFn?.()?.trim();
+    if (resolved) return resolved;
+    return this.apiKey;
+  }
+
   public isConfigured(): boolean {
-    return Boolean(this.injectedClient || this.apiKey);
+    if (this.injectedClient || this.apiKey) return true;
+    if (this.hasApiKeyFn) return this.hasApiKeyFn();
+    return Boolean(this.getApiKey());
   }
 
   private getInteractionsClient(): GeminiInteractionsClient {
     if (this.injectedClient) {
       return this.injectedClient;
     }
-    if (!this.apiKey) {
+    const effectiveKey = this.getApiKey();
+    if (!effectiveKey) {
       throw new AgentProviderError(
-        "GEMINI_API_KEY is not configured. Define GEMINI_API_KEY in your local .env or environment.",
-        { details: { provider: this.id, retryable: false } },
+        "GEMINI_API_KEY is not configured. Define GEMINI_API_KEY in CredentialVault, local .env, or environment.",
+        { details: { provider: this.id, normalizedCode: "AUTH_FAILED", retryable: false } },
       );
     }
-    if (!this.sdkClient) {
-      const genAi = new GoogleGenAI({ apiKey: this.apiKey });
+    if (!this.sdkClient || this.sdkClientKey !== effectiveKey) {
+      const genAi = new GoogleGenAI({ apiKey: effectiveKey });
       this.sdkClient = genAi.interactions as unknown as GeminiInteractionsClient;
+      this.sdkClientKey = effectiveKey;
     }
     return this.sdkClient;
+  }
+
+  public async checkHealth(): Promise<ProviderHealthSnapshot> {
+    const configured = this.isConfigured();
+    return {
+      providerId: this.id,
+      providerKind: "gemini",
+      state: configured ? "HEALTHY" : "UNCONFIGURED",
+      available: configured,
+      latencyMs: configured ? 0 : null,
+      modelsCount: configured ? 1 : 0,
+      consecutiveFailures: 0,
+      rateLimitedUntil: null,
+      lastError: configured ? null : "GEMINI_API_KEY not configured",
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  public async streamInteraction(
+    request: ProviderTurnRequest,
+    onChunk: ProviderStreamCallback,
+  ): Promise<ProviderTurnResponse> {
+    const response = await this.generateInteraction(request);
+    if (response.outputText.length > 0) {
+      onChunk({ type: "delta", textDelta: response.outputText });
+    }
+    for (const tc of response.toolCalls) {
+      onChunk({
+        type: "tool_call",
+        toolCall: { id: tc.callId, name: tc.apiFunctionName, arguments: tc.rawArguments },
+      });
+    }
+    onChunk({ type: "usage", usage: { ...response.usage } });
+    onChunk({
+      type: "done",
+      finishReason: response.toolCalls.length > 0 ? "tool_calls" : "stop",
+    });
+    return response;
   }
 
   public async generateInteraction(request: ProviderTurnRequest): Promise<ProviderTurnResponse> {
@@ -209,8 +271,26 @@ export class GeminiProvider implements IAgentProvider {
       });
     } catch (error) {
       const { message, retryable } = classifyProviderError(error);
+      const norm = normalizeProviderError(error, this.id, request.model);
+      const retryAfterHeader =
+        typeof error === "object" &&
+        error !== null &&
+        "headers" in error &&
+        typeof (error as { headers?: { get?: (k: string) => string | null } }).headers?.get ===
+          "function"
+          ? (error as { headers: { get: (k: string) => string | null } }).headers.get("retry-after")
+          : null;
+      const retryAfterMs = parseRetryAfterMs(retryAfterHeader) ?? norm.retryAfterMs;
+      const classified = classifyHttpErrorCode(norm.httpStatus, message);
       throw new AgentProviderError(`Gemini Interactions API request failed: ${message}`, {
-        details: { provider: this.id, model: request.model, retryable },
+        details: {
+          provider: this.id,
+          model: request.model,
+          httpStatus: norm.httpStatus,
+          normalizedCode: classified.code,
+          retryable: retryable || norm.retryable,
+          retryAfterMs,
+        },
         cause: error,
       });
     }

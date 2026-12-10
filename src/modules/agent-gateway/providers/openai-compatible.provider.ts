@@ -8,6 +8,7 @@ import type {
   ProviderToolCallRequest,
   ProviderTurnRequest,
   ProviderTurnResponse,
+  TokenUsage,
 } from "../types.js";
 import { fetchJsonWithTimeout, isLoopbackUrl, validateProviderBaseUrl } from "./local-http.js";
 
@@ -352,10 +353,15 @@ export class OpenAICompatibleProvider implements IAgentProvider {
       }
       messages.push({ role: "user", content: params.prompt });
 
-      const response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
+      const response = await fetch(this.endpoint("/v1/chat/completions"), {
         method: "POST",
         headers,
-        body: JSON.stringify({ model: params.model, messages, stream: true }),
+        body: JSON.stringify({
+          model: params.model,
+          messages,
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
         signal: controller.signal,
       });
 
@@ -433,7 +439,7 @@ export class OpenAICompatibleProvider implements IAgentProvider {
 
     const { data } = await fetchJsonWithTimeout<{
       data?: Array<{ embedding?: number[]; index?: number }>;
-    }>(`${this.baseUrl}/v1/embeddings`, {
+    }>(this.endpoint("/v1/embeddings"), {
       method: "POST",
       headers,
       body: { model, input: inputs },
@@ -454,5 +460,59 @@ export class OpenAICompatibleProvider implements IAgentProvider {
       );
     }
     return vectors;
+  }
+
+  public async streamInteraction(
+    request: ProviderTurnRequest,
+    onChunk: (chunk: import("../../../kernel/stage7-types.js").ProviderStreamChunk) => void,
+  ): Promise<ProviderTurnResponse> {
+    if (request.tools.length > 0 || request.steps.length > 1) {
+      const response = await this.generateInteraction(request);
+      if (response.outputText.length > 0) {
+        onChunk({ type: "delta", textDelta: response.outputText });
+      }
+      for (const tc of response.toolCalls) {
+        onChunk({
+          type: "tool_call",
+          toolCall: { id: tc.callId, name: tc.apiFunctionName, arguments: tc.rawArguments },
+        });
+      }
+      onChunk({ type: "usage", usage: { ...response.usage } });
+      onChunk({
+        type: "done",
+        finishReason: response.toolCalls.length > 0 ? "tool_calls" : "stop",
+      });
+      return response;
+    }
+
+    const prompt = request.steps
+      .filter((s): s is Extract<typeof s, { type: "user_input" }> => s.type === "user_input")
+      .flatMap((s) => s.content.map((c) => c.text))
+      .join("\n");
+    const streamed = await this.streamChat({
+      model: request.model,
+      systemInstruction: request.systemInstruction,
+      prompt,
+      signal: request.signal,
+      onDelta: (delta) => onChunk({ type: "delta", textDelta: delta }),
+    });
+    const usage: TokenUsage = {
+      inputTokens: streamed.inputTokens,
+      outputTokens: streamed.outputTokens,
+      thoughtTokens: 0,
+      totalTokens: streamed.inputTokens + streamed.outputTokens,
+    };
+    onChunk({ type: "usage", usage });
+    onChunk({ type: "done", finishReason: "stop" });
+    return {
+      interactionId: `oai-compat-stream-${crypto.randomUUID()}`,
+      status: "completed",
+      outputText: streamed.outputText,
+      toolCalls: [],
+      outputSteps: [
+        { type: "model_output", content: [{ type: "text", text: streamed.outputText }] },
+      ],
+      usage,
+    };
   }
 }
