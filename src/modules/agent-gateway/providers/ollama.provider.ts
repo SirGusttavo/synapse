@@ -5,6 +5,8 @@ import type {
   ProviderModelCapabilities,
   ProviderModelInfo,
 } from "../../../kernel/stage3-types.js";
+import type { ModelCatalogEntry } from "../../../kernel/stage7-types.js";
+import { redactText } from "../../security/redactor.js";
 import type {
   AgentProtocolStep,
   IAgentProvider,
@@ -13,6 +15,7 @@ import type {
   ProviderTurnRequest,
   ProviderTurnResponse,
 } from "../types.js";
+import { classifyHttpErrorCode, parseRetryAfterMs } from "./error-normalizer.js";
 import { fetchJsonWithTimeout, isLoopbackUrl, validateProviderBaseUrl } from "./local-http.js";
 
 export const DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
@@ -109,21 +112,28 @@ function mapStepsToOllamaMessages(
       }
       case "model_output": {
         const text = step.content.map((c) => c.text).join("\n");
-        messages.push({ role: "assistant", content: text });
+        const prev = messages[messages.length - 1];
+        if (prev && prev.role === "assistant" && !Array.isArray(prev.tool_calls)) {
+          prev.content = prev.content ? `${prev.content}\n${text}` : text;
+        } else {
+          messages.push({ role: "assistant", content: text });
+        }
         break;
       }
       case "function_call": {
-        messages.push({
-          role: "assistant",
-          content: "",
-          tool_calls: [{ function: { name: step.name, arguments: step.arguments } }],
-        });
+        const tc = { function: { name: step.name, arguments: step.arguments } };
+        const prev = messages[messages.length - 1];
+        if (prev && prev.role === "assistant") {
+          prev.tool_calls = [...(prev.tool_calls ?? []), tc];
+        } else {
+          messages.push({ role: "assistant", content: "", tool_calls: [tc] });
+        }
         break;
       }
       case "function_result": {
         messages.push({
           role: "tool",
-          content: JSON.stringify(step.result),
+          content: typeof step.result === "string" ? step.result : JSON.stringify(step.result),
         });
         break;
       }
@@ -316,6 +326,13 @@ export class OllamaProvider implements IAgentProvider {
     const toolCalls: ProviderToolCallRequest[] = [];
     const outputSteps: AgentProtocolStep[] = [];
 
+    if (outputText.length > 0) {
+      outputSteps.push({
+        type: "model_output",
+        content: [{ type: "text", text: outputText }],
+      });
+    }
+
     if (Array.isArray(data.message.tool_calls)) {
       for (const rawCall of data.message.tool_calls) {
         const fnName = rawCall.function?.name;
@@ -354,7 +371,7 @@ export class OllamaProvider implements IAgentProvider {
       }
     }
 
-    if (outputText.length > 0 || outputSteps.length === 0) {
+    if (outputSteps.length === 0) {
       outputSteps.push({
         type: "model_output",
         content: [{ type: "text", text: outputText }],
@@ -428,11 +445,21 @@ export class OllamaProvider implements IAgentProvider {
       });
 
       if (!response.ok || !response.body) {
-        const errBody = await response.text().catch(() => "");
-        throw new AgentProviderError(
-          `Ollama streaming error HTTP ${response.status}: ${errBody.slice(0, 240)}`,
-          { details: { providerId: this.id, status: response.status, model: params.model } },
-        );
+        const errBody = redactText(await response.text().catch(() => "")).slice(0, 240);
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        const msg = `Ollama streaming error HTTP ${response.status}: ${errBody}`;
+        const classified = classifyHttpErrorCode(response.status, msg);
+        throw new AgentProviderError(msg, {
+          details: {
+            providerId: this.id,
+            status: response.status,
+            httpStatus: response.status,
+            normalizedCode: classified.code,
+            retryable: classified.retryable,
+            retryAfterMs,
+            model: params.model,
+          },
+        });
       }
 
       const reader = response.body.getReader();
@@ -442,45 +469,67 @@ export class OllamaProvider implements IAgentProvider {
       let inputTokens = 0;
       let outputTokens = 0;
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nl = buffer.indexOf("\n");
-        while (nl >= 0) {
-          const line = buffer.slice(0, nl).trim();
-          buffer = buffer.slice(nl + 1);
-          if (line.length > 0) {
-            try {
-              const parsed = JSON.parse(line) as OllamaChatResponse;
-              const delta = parsed.message?.content ?? "";
-              if (delta.length > 0) {
-                outputText += delta;
-                params.onDelta?.(delta);
-              }
-              if (typeof parsed.prompt_eval_count === "number") {
-                inputTokens = parsed.prompt_eval_count;
-              }
-              if (typeof parsed.eval_count === "number") {
-                outputTokens = parsed.eval_count;
-              }
-            } catch {
-              // ignore partial/non-JSON heartbeat line
-            }
+      const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (line.length === 0) return;
+        try {
+          const parsed = JSON.parse(line) as OllamaChatResponse;
+          const delta = parsed.message?.content ?? "";
+          if (delta.length > 0) {
+            outputText += delta;
+            params.onDelta?.(delta);
           }
-          nl = buffer.indexOf("\n");
+          if (typeof parsed.prompt_eval_count === "number") {
+            inputTokens = parsed.prompt_eval_count;
+          }
+          if (typeof parsed.eval_count === "number") {
+            outputTokens = parsed.eval_count;
+          }
+        } catch {
+          // ignore partial/non-JSON heartbeat line
         }
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const rawLine of lines) {
+            processLine(rawLine);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim().length > 0) {
+          for (const rawLine of buffer.split("\n")) {
+            processLine(rawLine);
+          }
+        }
+      } finally {
+        reader.releaseLock();
       }
 
       return { outputText, inputTokens, outputTokens };
     } catch (error) {
       if (error instanceof AgentProviderError) throw error;
       const aborted = controller.signal.aborted;
+      const safeErr = redactText(error instanceof Error ? error.message : String(error));
       throw new AgentProviderError(
         aborted
           ? `Ollama stream cancelled or timed out for model '${params.model}'`
-          : `Ollama stream failed: ${error instanceof Error ? error.message : String(error)}`,
-        { details: { providerId: this.id, model: params.model, cancelled: aborted }, cause: error },
+          : `Ollama stream failed: ${safeErr}`,
+        {
+          details: {
+            providerId: this.id,
+            model: params.model,
+            cancelled: aborted,
+            normalizedCode: aborted ? "CANCELLED" : "NETWORK",
+            retryable: !aborted,
+          },
+          cause: error,
+        },
       );
     } finally {
       clearTimeout(timer);
@@ -511,7 +560,14 @@ export class OllamaProvider implements IAgentProvider {
       if (Array.isArray(data.embeddings) && data.embeddings.length === inputs.length) {
         return data.embeddings;
       }
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (
+        error instanceof AgentProviderError &&
+        (error.details?.timedOut === true || error.details?.aborted === true)
+      ) {
+        throw error;
+      }
       // Fallback to legacy single-prompt `/api/embeddings` for older Ollama servers
     }
 
@@ -590,5 +646,59 @@ export class OllamaProvider implements IAgentProvider {
       ],
       usage,
     };
+  }
+
+  public async listAvailableModels(signal?: AbortSignal): Promise<ModelCatalogEntry[]> {
+    const models = await this.listModels(signal);
+    const isLocal = this.metadata.locality === "local";
+    const now = new Date().toISOString();
+    return models.map((m) => {
+      const lower = m.id.toLowerCase();
+      const isEmbed = /embed|bge|nomic-embed|mxbai/.test(lower);
+      const isReasoning = /r1|reason|qwq|o1|o3|think/.test(lower);
+      return {
+        id: m.id,
+        providerId: this.id,
+        providerKind: "ollama" as const,
+        displayName: m.name,
+        family: m.family ?? "ollama",
+        qualityTier: isReasoning ? "HIGH" : "STANDARD",
+        speedTier: isLocal ? "FAST" : "BALANCED",
+        privacyClass: isLocal ? ("LOCAL_PRIVATE" as const) : ("CLOUD_STANDARD" as const),
+        isPaid: !isLocal,
+        capabilities: {
+          supportsToolCalling: m.capabilities.toolCalling,
+          supportsStreaming: !isEmbed,
+          supportsStructuredOutput: m.capabilities.structuredOutput,
+          supportsReasoning: isReasoning,
+          supportsVision: m.capabilities.multimodal,
+          supportsAudio: false,
+          supportsEmbeddings: isEmbed,
+          contextWindowTokens: m.capabilities.contextWindow ?? 8_192,
+          maxOutputTokens: null,
+        },
+        pricing: isLocal
+          ? {
+              currency: "USD" as const,
+              inputPerMillionUsd: 0,
+              outputPerMillionUsd: 0,
+              source: "local-ollama-runtime",
+              verifiedAt: now,
+              verified: true,
+            }
+          : {
+              currency: "USD" as const,
+              inputPerMillionUsd: null,
+              outputPerMillionUsd: null,
+              source: "remote-ollama-unverified",
+              verifiedAt: null,
+              verified: false,
+            },
+        enabled: true,
+        deprecated: false,
+        source: "LIVE_DISCOVERY" as const,
+        updatedAt: now,
+      };
+    });
   }
 }

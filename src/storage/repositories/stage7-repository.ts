@@ -230,7 +230,10 @@ export class SqliteStage7Repository {
       params.push(filter.sinceIso);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limit = Math.max(1, Math.min(500, filter.limit ?? 100));
+    const rawLimit = filter.limit ?? 100;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+      : 100;
     const rows = this.db.db
       .prepare(`SELECT * FROM ai_execution_accounting ${where} ORDER BY recorded_at DESC LIMIT ?`)
       .all(...params, limit) as Array<Record<string, unknown>>;
@@ -240,7 +243,42 @@ export class SqliteStage7Repository {
   public summarizeUsage(
     filter: { projectId?: string; workOrderId?: string; sinceIso?: string } = {},
   ): ProjectAiUsageSummary {
-    const records = this.listAccounting({ ...filter, limit: 500 });
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter.projectId) {
+      clauses.push("project_id = ?");
+      params.push(filter.projectId);
+    }
+    if (filter.workOrderId) {
+      clauses.push("work_order_id = ?");
+      params.push(filter.workOrderId);
+    }
+    if (filter.sinceIso) {
+      clauses.push("recorded_at >= ?");
+      params.push(filter.sinceIso);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+
+    const rows = this.db.db
+      .prepare(
+        `SELECT
+          provider_id,
+          COUNT(*) AS total_requests,
+          SUM(CASE WHEN status IN ('COMPLETED', 'FALLBACK_SUCCEEDED') THEN 1 ELSE 0 END) AS completed_requests,
+          SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_requests,
+          SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END) AS cancelled_requests,
+          SUM(COALESCE(input_tokens, 0)) AS total_input_tokens,
+          SUM(COALESCE(output_tokens, 0)) AS total_output_tokens,
+          SUM(COALESCE(total_tokens, 0)) AS total_tokens,
+          SUM(CASE WHEN total_tokens IS NULL THEN 1 ELSE 0 END) AS unknown_token_requests,
+          SUM(CASE WHEN cost_status != 'UNKNOWN' AND actual_cost_usd IS NOT NULL THEN actual_cost_usd ELSE 0 END) AS known_cost_usd,
+          SUM(CASE WHEN cost_status = 'UNKNOWN' OR actual_cost_usd IS NULL THEN 1 ELSE 0 END) AS unknown_cost_requests
+        FROM ai_execution_accounting
+        ${where}
+        GROUP BY provider_id`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
     const summary: ProjectAiUsageSummary = {
       projectId: filter.projectId ?? null,
       totalRequests: 0,
@@ -256,50 +294,37 @@ export class SqliteStage7Repository {
       byProvider: {},
     };
 
-    for (const r of records) {
-      summary.totalRequests += 1;
-      if (r.status === "COMPLETED" || r.status === "FALLBACK_SUCCEEDED") {
-        summary.completedRequests += 1;
-      } else if (r.status === "CANCELLED") {
-        summary.cancelledRequests += 1;
-      } else {
-        summary.failedRequests += 1;
-      }
+    for (const row of rows) {
+      const providerId = String(row.provider_id);
+      const reqCount = Number(row.total_requests ?? 0);
+      const completed = Number(row.completed_requests ?? 0);
+      const failed = Number(row.failed_requests ?? 0);
+      const cancelled = Number(row.cancelled_requests ?? 0);
+      const inTok = Number(row.total_input_tokens ?? 0);
+      const outTok = Number(row.total_output_tokens ?? 0);
+      const totTok = Number(row.total_tokens ?? 0);
+      const unkTok = Number(row.unknown_token_requests ?? 0);
+      const providerCost = Math.round(Number(row.known_cost_usd ?? 0) * 1_000_000) / 1_000_000;
+      const unkCost = Number(row.unknown_cost_requests ?? 0);
 
-      if (r.totalTokens === null) {
-        summary.unknownTokenRequests += 1;
-      } else {
-        summary.totalTokens += r.totalTokens;
-        summary.totalInputTokens += r.inputTokens ?? 0;
-        summary.totalOutputTokens += r.outputTokens ?? 0;
-      }
+      summary.totalRequests += reqCount;
+      summary.completedRequests += completed;
+      summary.failedRequests += failed;
+      summary.cancelledRequests += cancelled;
+      summary.totalInputTokens += inTok;
+      summary.totalOutputTokens += outTok;
+      summary.totalTokens += totTok;
+      summary.unknownTokenRequests += unkTok;
+      summary.knownCostUsd += providerCost;
+      summary.unknownCostRequests += unkCost;
 
-      if (r.costStatus === "UNKNOWN" || r.actualCostUsd === null) {
-        summary.unknownCostRequests += 1;
-      } else {
-        summary.knownCostUsd += r.actualCostUsd;
-      }
-
-      const bucket = summary.byProvider[r.providerId] ?? {
-        requests: 0,
-        failedRequests: 0,
-        tokens: 0,
-        knownCostUsd: 0,
-        unknownCostRequests: 0,
+      summary.byProvider[providerId] = {
+        requests: reqCount,
+        failedRequests: failed,
+        tokens: totTok,
+        knownCostUsd: providerCost,
+        unknownCostRequests: unkCost,
       };
-      bucket.requests += 1;
-      if (r.status === "FAILED") {
-        bucket.failedRequests += 1;
-      }
-      if (r.totalTokens !== null) {
-        bucket.tokens += r.totalTokens;
-      }
-      if (r.costStatus === "UNKNOWN" || r.actualCostUsd === null) {
-        bucket.unknownCostRequests += 1;
-      } else {
-        bucket.knownCostUsd += r.actualCostUsd;
-      }
-      summary.byProvider[r.providerId] = bucket;
     }
 
     summary.knownCostUsd = Math.round(summary.knownCostUsd * 1_000_000) / 1_000_000;
@@ -546,7 +571,7 @@ export class SqliteStage7Repository {
   public recordCheckpoint(
     checkpoint: OrchestrationCheckpointRecord,
   ): OrchestrationCheckpointRecord {
-    this.db.db
+    const res = this.db.db
       .prepare(
         `INSERT OR IGNORE INTO orchestration_checkpoints (
           id, run_id, task_key, state, idempotency_key,
@@ -564,6 +589,28 @@ export class SqliteStage7Repository {
         checkpoint.attemptNumber,
         checkpoint.createdAt,
       );
+    if (res.changes === 0) {
+      const existing = this.db.db
+        .prepare(
+          "SELECT * FROM orchestration_checkpoints WHERE run_id = ? AND task_key = ? AND idempotency_key = ?",
+        )
+        .get(checkpoint.runId, checkpoint.taskKey, checkpoint.idempotencyKey) as
+        | Record<string, unknown>
+        | undefined;
+      if (existing) {
+        return {
+          id: String(existing.id),
+          runId: String(existing.run_id),
+          taskKey: String(existing.task_key),
+          state: String(existing.state) as OrchestrationCheckpointState,
+          idempotencyKey: String(existing.idempotency_key),
+          outputDigest: existing.output_digest !== null ? String(existing.output_digest) : null,
+          outputSummary: existing.output_summary !== null ? String(existing.output_summary) : null,
+          attemptNumber: Number(existing.attempt_number ?? 1),
+          createdAt: String(existing.created_at),
+        };
+      }
+    }
     return checkpoint;
   }
 

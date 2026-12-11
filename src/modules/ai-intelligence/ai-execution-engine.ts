@@ -22,7 +22,7 @@ import type { AuditService } from "../audit/index.js";
 import { redactText } from "../security/redactor.js";
 import {
   type AiResourceAccountingService,
-  estimateTokensFromText,
+  estimateTokensFromCharCount,
 } from "./ai-resource-accounting.js";
 import type { ModelCatalog } from "./model-catalog.js";
 import type { ModelRouter } from "./model-selector.js";
@@ -132,13 +132,16 @@ export class AiExecutionEngine {
 
     const promptChars =
       request.systemInstruction.length +
-      steps.reduce((acc, s) => acc + JSON.stringify(s).length, 0);
-    const estimatedInputTokens = estimateTokensFromText("x".repeat(promptChars));
+      steps.reduce((acc, s) => acc + JSON.stringify(s).length, 0) +
+      (request.tools && request.tools.length > 0 ? JSON.stringify(request.tools).length : 0);
+    const estimatedInputTokens = estimateTokensFromCharCount(promptChars);
 
     const criteria: ModelSelectionCriteria = {
       profile: request.profile,
       mode: routingMode,
       complexity: request.complexity,
+      projectId: request.projectId,
+      workOrderId: request.workOrderId,
       preferredProviderId: request.preferredProviderId,
       preferredModelId: request.preferredModelId,
       manualProviderId: request.manualProviderId,
@@ -179,6 +182,7 @@ export class AiExecutionEngine {
     }
 
     const attemptedKeys = new Set<string>();
+    const failedProviderIds = new Set<string>();
     let currentProviderId = decision.providerId;
     let currentModelId = decision.modelId;
     let fallbackUsed = false;
@@ -190,19 +194,55 @@ export class AiExecutionEngine {
       attemptedKeys.add(`${currentProviderId}::${currentModelId}`);
       const modelEntry = this.catalog.getModel(currentProviderId, currentModelId);
       const isPaidOrCloud =
-        modelEntry?.isPaid ?? this.providerRegistry.isPaidProvider(currentProviderId);
+        modelEntry?.isPaid === true || this.providerRegistry.isPaidProvider(currentProviderId);
 
       // Enforce ResourceManager policy, daily token limit, budget, and RPM quota
-      this.accounting.assertExecutionAllowed({
-        providerId: currentProviderId,
-        model: modelEntry,
-        isPaidOrCloud,
-        estimatedInputTokens,
-        budget: request.budget,
-      });
+      let releaseSlot: (() => void) | null = null;
+      try {
+        this.accounting.assertExecutionAllowed({
+          providerId: currentProviderId,
+          model: modelEntry,
+          isPaidOrCloud,
+          estimatedInputTokens,
+          budget: request.budget,
+        });
 
-      const releaseSlot = this.accounting.acquireExecutionSlot(currentProviderId, request.budget);
+        releaseSlot = this.accounting.acquireExecutionSlot(
+          currentProviderId,
+          request.budget,
+          estimatedInputTokens + 500,
+        );
+      } catch (preFlightError) {
+        // If a provider-local RPM quota blocked this candidate, try next eligible fallback provider
+        const msg = preFlightError instanceof Error ? preFlightError.message : "";
+        if (msg.includes("per-minute request quota")) {
+          failedProviderIds.add(currentProviderId);
+          const nextCandidate = this.router.fallbackEngine.canFallback(
+            decision,
+            "RATE_LIMITED",
+            attemptedKeys,
+            failedProviderIds,
+          );
+          if (nextCandidate) {
+            currentProviderId = nextCandidate.providerId;
+            currentModelId = nextCandidate.modelId;
+            fallbackUsed = true;
+            continue;
+          }
+        }
+        throw preFlightError;
+      }
+
       const attemptStart = Date.now();
+      let emittedStreamChunk = false;
+      const wrappedOnChunk: ProviderStreamCallback | undefined = request.onChunk
+        ? (chunk) => {
+            if (chunk.type === "delta" || chunk.type === "tool_call") {
+              emittedStreamChunk = true;
+            }
+            request.onChunk?.(chunk);
+          }
+        : undefined;
 
       try {
         const turnRequest = {
@@ -213,8 +253,8 @@ export class AiExecutionEngine {
           signal: request.signal,
         };
 
-        const response = request.onChunk
-          ? await this.gateway.streamInteraction(turnRequest, request.onChunk, currentProviderId, {
+        const response = wrappedOnChunk
+          ? await this.gateway.streamInteraction(turnRequest, wrappedOnChunk, currentProviderId, {
               requestId,
               timeoutMs: request.timeoutMs,
             })
@@ -329,12 +369,21 @@ export class AiExecutionEngine {
           errorMessage: norm.message,
         });
 
-        if (!isCancelled) {
+        if (
+          norm.code === "RATE_LIMITED" ||
+          norm.code === "PROVIDER_UNAVAILABLE" ||
+          norm.code === "NETWORK"
+        ) {
+          failedProviderIds.add(currentProviderId);
+        }
+
+        // Never silently splice a second model onto a stream that already emitted partial chunks
+        if (!isCancelled && !emittedStreamChunk) {
           const nextCandidate = this.router.fallbackEngine.canFallback(
             decision,
             norm.code,
             attemptedKeys,
-            currentProviderId,
+            failedProviderIds,
           );
           if (nextCandidate) {
             currentProviderId = nextCandidate.providerId;
@@ -346,7 +395,7 @@ export class AiExecutionEngine {
 
         throw error;
       } finally {
-        releaseSlot();
+        releaseSlot?.();
       }
     }
   }

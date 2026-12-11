@@ -1,9 +1,14 @@
 import { AgentProviderError, ValidationError } from "../../../kernel/errors.js";
 import { redactText } from "../../security/redactor.js";
+import { classifyHttpErrorCode, parseRetryAfterMs } from "./error-normalizer.js";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
-export function validateProviderBaseUrl(rawUrl: string, allowRemote = false): string {
+export function validateProviderBaseUrl(
+  rawUrl: string,
+  allowRemote = false,
+  options?: { requireHttpsForRemote?: boolean },
+): string {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -25,6 +30,12 @@ export function validateProviderBaseUrl(rawUrl: string, allowRemote = false): st
   if (!isLocal && !allowRemote) {
     throw new ValidationError(
       `Remote provider endpoint '${parsed.origin}' requires explicit allowRemote authorization to prevent unintended data transmission`,
+      { details: { hostname: parsed.hostname } },
+    );
+  }
+  if (!isLocal && options?.requireHttpsForRemote && parsed.protocol !== "https:") {
+    throw new ValidationError(
+      `Remote credentialed provider endpoint '${parsed.origin}' must use https:// to prevent plaintext API key exposure`,
       { details: { hostname: parsed.hostname } },
     );
   }
@@ -91,18 +102,21 @@ export async function fetchJsonWithTimeout<T>(
     const latencyMs = Date.now() - startedAt;
 
     if (!response.ok) {
-      const errText = redactText((await response.text().catch(() => "")).slice(0, 500));
-      const retryable = response.status === 429 || response.status >= 500;
-      throw new AgentProviderError(
-        `Provider '${options.providerId}' HTTP ${response.status}: ${errText || response.statusText}`,
-        {
-          details: {
-            providerId: options.providerId,
-            statusCode: response.status,
-            retryable,
-          },
+      // Redact full error text BEFORE slicing so secrets crossing the slice boundary are never leaked
+      const errText = redactText(await response.text().catch(() => "")).slice(0, 500);
+      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+      const msg = `Provider '${options.providerId}' HTTP ${response.status}: ${errText || response.statusText}`;
+      const classified = classifyHttpErrorCode(response.status, msg);
+      throw new AgentProviderError(msg, {
+        details: {
+          providerId: options.providerId,
+          statusCode: response.status,
+          httpStatus: response.status,
+          normalizedCode: classified.code,
+          retryable: classified.retryable,
+          retryAfterMs,
         },
-      );
+      });
     }
 
     const data = (await response.json()) as T;

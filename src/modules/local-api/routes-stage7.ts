@@ -1,6 +1,6 @@
 import type http from "node:http";
 import { z } from "zod";
-import { ValidationError } from "../../kernel/errors.js";
+import { PolicyDeniedError, ValidationError } from "../../kernel/errors.js";
 import type {
   ModelTaskProfile,
   OrchestrationRunStatus,
@@ -8,6 +8,7 @@ import type {
   TaskComplexityLevel,
 } from "../../kernel/index.js";
 import type { SynapseRuntime } from "../../runtime/runtime.js";
+import { StartOrchestrationInputSchema } from "../multi-agent/index.js";
 import {
   authorizeApiMutation,
   type LocalApiAuthContext,
@@ -15,6 +16,17 @@ import {
   recordApiMutationAudit,
   sendJson,
 } from "./security.js";
+
+const VALID_ORCHESTRATION_STATUSES = new Set<string>([
+  "PLANNING",
+  "RUNNING",
+  "WAITING_APPROVAL",
+  "IN_REVIEW",
+  "COMPLETED",
+  "PARTIAL",
+  "FAILED",
+  "CANCELLED",
+]);
 
 const RoutePreviewBodySchema = z
   .object({
@@ -65,6 +77,14 @@ const CancelOrchestrationBodySchema = z
   })
   .strict();
 
+function decodePathParam(raw: string, name: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new ValidationError(`Invalid URL encoding for parameter '${name}'`);
+  }
+}
+
 export async function handleStage7ApiRoute(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -103,24 +123,27 @@ export async function handleStage7ApiRoute(
         details: { issues: parsed.error.issues },
       });
     }
-    const decision = runtime.modelRouter.route({
-      profile: parsed.data.profile as ModelTaskProfile,
-      mode: parsed.data.mode as RoutingMode,
-      complexity: parsed.data.complexity as TaskComplexityLevel | undefined,
-      preferredProviderId: parsed.data.preferredProviderId,
-      preferredModelId: parsed.data.preferredModelId,
-      manualProviderId: parsed.data.manualProviderId,
-      manualModelId: parsed.data.manualModelId,
-      requireToolCalling: parsed.data.requireToolCalling,
-      requireStreaming: parsed.data.requireStreaming,
-      requireStructuredOutput: parsed.data.requireStructuredOutput,
-      requireVision: parsed.data.requireVision,
-      privacyRequired: parsed.data.privacyRequired,
-      minContextTokens: parsed.data.minContextTokens,
-      maxLatencyMs: parsed.data.maxLatencyMs,
-      maxEstimatedCostUsd: parsed.data.maxEstimatedCostUsd,
-      estimatedInputTokens: parsed.data.estimatedInputTokens,
-    });
+    const decision = runtime.modelRouter.route(
+      {
+        profile: parsed.data.profile as ModelTaskProfile,
+        mode: parsed.data.mode as RoutingMode,
+        complexity: parsed.data.complexity as TaskComplexityLevel | undefined,
+        preferredProviderId: parsed.data.preferredProviderId,
+        preferredModelId: parsed.data.preferredModelId,
+        manualProviderId: parsed.data.manualProviderId,
+        manualModelId: parsed.data.manualModelId,
+        requireToolCalling: parsed.data.requireToolCalling,
+        requireStreaming: parsed.data.requireStreaming,
+        requireStructuredOutput: parsed.data.requireStructuredOutput,
+        requireVision: parsed.data.requireVision,
+        privacyRequired: parsed.data.privacyRequired,
+        minContextTokens: parsed.data.minContextTokens,
+        maxLatencyMs: parsed.data.maxLatencyMs,
+        maxEstimatedCostUsd: parsed.data.maxEstimatedCostUsd,
+        estimatedInputTokens: parsed.data.estimatedInputTokens,
+      },
+      { emitEvent: false },
+    );
     sendJson(res, 200, { decision });
     return true;
   }
@@ -151,29 +174,46 @@ export async function handleStage7ApiRoute(
   if (method === "GET" && pathname === "/api/ai/orchestrations") {
     const projectId = url.searchParams.get("projectId") ?? undefined;
     const workOrderId = url.searchParams.get("workOrderId") ?? undefined;
-    const status = (url.searchParams.get("status") ?? undefined) as
-      | OrchestrationRunStatus
-      | undefined;
+    const rawStatus = url.searchParams.get("status");
+    if (rawStatus !== null && !VALID_ORCHESTRATION_STATUSES.has(rawStatus)) {
+      throw new ValidationError(`Invalid orchestration status filter '${rawStatus}'`);
+    }
+    const status = (rawStatus ?? undefined) as OrchestrationRunStatus | undefined;
+    const limitParam = url.searchParams.get("limit");
+    const limit = limitParam ? Math.max(1, Math.min(200, Number(limitParam) || 50)) : undefined;
     sendJson(res, 200, {
-      runs: runtime.multiAgentOrchestrator.listRuns({ projectId, workOrderId, status }),
+      runs: runtime.multiAgentOrchestrator.listRuns({ projectId, workOrderId, status, limit }),
     });
     return true;
   }
 
   if (method === "POST" && pathname === "/api/ai/orchestrations") {
-    const body = (await readJsonBody(req)) as Record<string, unknown>;
+    const raw = await readJsonBody(req);
+    const parsed = StartOrchestrationInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new ValidationError("Invalid orchestration request", {
+        details: { issues: parsed.error.issues },
+      });
+    }
+    const data = parsed.data;
+    const requiresHumanHighRisk =
+      data.autonomyLevel === "AUTONOMOUS" ||
+      Boolean(data.customNodes?.some((n) => n.hasSideEffects));
+
     const policySpec = {
       operation: "api.ai.orchestrations.start",
       category: "system" as const,
+      requiresHumanHighRisk,
       input: {
-        projectId: typeof body.projectId === "string" ? body.projectId : null,
-        strategy: typeof body.strategy === "string" ? body.strategy : "AUTO",
+        projectId: data.projectId,
+        strategy: data.strategy ?? "AUTO",
+        autonomyLevel: data.autonomyLevel,
       },
     };
     authorizeApiMutation(runtime, auth, policySpec);
-    const run = await runtime.multiAgentOrchestrator.startAndRun(
-      body as Parameters<typeof runtime.multiAgentOrchestrator.startAndRun>[0],
-    );
+    const run = await runtime.multiAgentOrchestrator.startAndRun(data, {
+      initiatedBy: auth.actorId,
+    });
     recordApiMutationAudit(runtime, auth, {
       ...policySpec,
       input: {
@@ -193,8 +233,9 @@ export async function handleStage7ApiRoute(
 
   const runMatch = /^\/api\/ai\/orchestrations\/([^/]+)(?:\/(cancel|recover))?$/.exec(pathname);
   if (runMatch) {
-    const runId = decodeURIComponent(runMatch[1] as string);
+    const runId = decodePathParam(runMatch[1] as string, "runId");
     const subAction = runMatch[2];
+    const requestedProjectId = url.searchParams.get("projectId") ?? undefined;
 
     if (method === "GET" && !subAction) {
       const run = runtime.multiAgentOrchestrator.getRun(runId);
@@ -203,6 +244,11 @@ export async function handleStage7ApiRoute(
           error: { code: "NOT_FOUND", message: `Orchestration run '${runId}' not found` },
         });
         return true;
+      }
+      if (requestedProjectId && run.projectId !== requestedProjectId) {
+        throw new PolicyDeniedError(
+          `Orchestration run '${runId}' does not belong to project '${requestedProjectId}'`,
+        );
       }
       sendJson(res, 200, {
         run,
@@ -219,26 +265,40 @@ export async function handleStage7ApiRoute(
           details: { issues: parsed.error.issues },
         });
       }
+      const existing = runtime.multiAgentOrchestrator.getRun(runId);
+      if (existing && requestedProjectId && existing.projectId !== requestedProjectId) {
+        throw new PolicyDeniedError(
+          `Orchestration run '${runId}' does not belong to project '${requestedProjectId}'`,
+        );
+      }
       const policySpec = {
         operation: "api.ai.orchestrations.cancel",
         category: "system" as const,
         input: { runId, reason: parsed.data.reason ?? null },
       };
       authorizeApiMutation(runtime, auth, policySpec);
-      const run = runtime.multiAgentOrchestrator.cancelRun(runId, parsed.data.reason);
+      const run = runtime.multiAgentOrchestrator.cancelRun(runId, parsed.data.reason, auth.actorId);
       recordApiMutationAudit(runtime, auth, policySpec);
       sendJson(res, 200, { run });
       return true;
     }
 
     if (method === "POST" && subAction === "recover") {
+      const existing = runtime.multiAgentOrchestrator.getRun(runId);
+      if (existing && requestedProjectId && existing.projectId !== requestedProjectId) {
+        throw new PolicyDeniedError(
+          `Orchestration run '${runId}' does not belong to project '${requestedProjectId}'`,
+        );
+      }
       const policySpec = {
         operation: "api.ai.orchestrations.recover",
         category: "system" as const,
         input: { runId },
       };
       authorizeApiMutation(runtime, auth, policySpec);
-      const run = await runtime.multiAgentOrchestrator.recoverRun(runId);
+      const run = await runtime.multiAgentOrchestrator.recoverRun(runId, {
+        initiatedBy: auth.actorId,
+      });
       recordApiMutationAudit(runtime, auth, {
         ...policySpec,
         input: { runId: run.id, status: run.status },

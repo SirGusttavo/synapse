@@ -88,7 +88,7 @@ export class GovernedAgentRuntime {
       );
     }
 
-    // 1. Server-side actor verification (revocation/expiry/anti-HUMAN-impersonation)
+    // 1. Server-side actor verification (revocation/expiry/anti-HUMAN-impersonation + live scope re-verification)
     const principal = this.actorRegistry.resolveVerifiedPrincipal(agent.actorId);
     if (principal.actorKind === "HUMAN") {
       throw new PolicyDeniedError(
@@ -96,11 +96,21 @@ export class GovernedAgentRuntime {
         { details: { agentId: agent.id, actorId: principal.actorId } },
       );
     }
+    const liveScopeSet = new Set<string>(principal.scopes);
+    for (const requiredScope of agent.allowedScopes) {
+      if (!liveScopeSet.has(requiredScope)) {
+        throw new PolicyDeniedError(
+          `Agent '${agent.id}' requires scope '${requiredScope}' which is no longer held by principal '${principal.actorId}'`,
+          { details: { agentId: agent.id, actorId: principal.actorId, scope: requiredScope } },
+        );
+      }
+    }
 
     // 2. Build bounded, redacted, injection-scanned shared context
     const ctx = await this.contextBuilder.buildForAgent({
       runId: input.runId,
       projectId: input.projectId,
+      workOrderId: input.workOrderId,
       workId: input.workId,
       agent,
       node: input.node,
@@ -164,7 +174,7 @@ export class GovernedAgentRuntime {
       modelId: execution.modelId,
       routingMode: execution.routingDecision.mode,
       untrusted: true,
-      validated: !outputScan.detected || outputScan.severity !== "HIGH",
+      validated: !outputScan.detected,
       injectionWarnings: outputScan.patterns,
       costStatus: execution.accounting.costStatus,
       totalTokens: execution.accounting.totalTokens,

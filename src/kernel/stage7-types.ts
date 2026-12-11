@@ -149,6 +149,8 @@ export type TaskComplexityLevel = "LOW" | "MEDIUM" | "HIGH";
 export interface ModelSelectionCriteria {
   profile: ModelTaskProfile;
   mode: RoutingMode;
+  projectId?: string;
+  workOrderId?: string;
   preferredProviderId?: string;
   preferredModelId?: string;
   manualProviderId?: string;
@@ -177,6 +179,8 @@ export interface RoutingCandidateEvaluation {
 
 export interface ModelRoutingDecision {
   decisionId: string;
+  projectId?: string | null;
+  workOrderId?: string | null;
   selected: boolean;
   providerId: string | null;
   modelId: string | null;
@@ -387,6 +391,8 @@ export interface OrchestrationTaskNode {
 export interface OrchestrationHandoffRecord {
   id: string;
   runId: string;
+  projectId?: string | null;
+  workOrderId?: string | null;
   fromAgentId: string;
   toAgentId: string;
   fromTaskKey: string;

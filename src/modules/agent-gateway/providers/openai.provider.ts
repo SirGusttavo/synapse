@@ -57,7 +57,12 @@ interface OpenAIChatCompletionResponse {
   error?: { message?: string; type?: string; code?: string };
 }
 
-function serializeOpenAIMessages(
+/**
+ * Serializes SYNAPSE protocol steps into valid OpenAI Chat Completions messages,
+ * coalescing consecutive assistant `model_output` and `function_call` steps into
+ * a single `assistant` message so multi-tool and text+tool turns satisfy wire rules.
+ */
+export function serializeOpenAIMessages(
   systemInstruction: string,
   steps: readonly AgentProtocolStep[],
 ): Array<Record<string, unknown>> {
@@ -72,22 +77,33 @@ function serializeOpenAIMessages(
       messages.push({ role: "user", content: text });
     } else if (step.type === "model_output") {
       const text = step.content.map((b) => b.text).join("\n");
-      messages.push({ role: "assistant", content: text });
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === "assistant" && !Array.isArray(prev.tool_calls)) {
+        prev.content = prev.content ? `${String(prev.content)}\n${text}` : text;
+      } else {
+        messages.push({ role: "assistant", content: text });
+      }
     } else if (step.type === "function_call") {
-      messages.push({
-        role: "assistant",
-        content: null,
-        tool_calls: [
-          {
-            id: step.id,
-            type: "function",
-            function: {
-              name: step.name,
-              arguments: JSON.stringify(step.arguments),
-            },
-          },
-        ],
-      });
+      const tc = {
+        id: step.id,
+        type: "function",
+        function: {
+          name: step.name,
+          arguments: JSON.stringify(step.arguments),
+        },
+      };
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === "assistant") {
+        const list = Array.isArray(prev.tool_calls) ? (prev.tool_calls as unknown[]) : [];
+        list.push(tc);
+        prev.tool_calls = list;
+      } else {
+        messages.push({
+          role: "assistant",
+          content: null,
+          tool_calls: [tc],
+        });
+      }
     } else if (step.type === "function_result") {
       messages.push({
         role: "tool",
@@ -99,16 +115,28 @@ function serializeOpenAIMessages(
   return messages;
 }
 
-function safeParseToolArgs(raw: string | undefined): Record<string, unknown> {
+function parseToolArgsOrThrow(
+  raw: string | undefined,
+  providerId: string,
+  model: string,
+  toolName: string,
+): Record<string, unknown> {
   if (!raw?.trim()) return {};
   try {
     const parsed: unknown = JSON.parse(raw);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
   } catch {
-    return {};
+    // Fall through to structured error
   }
+  throw createNormalizedProviderError({
+    code: "INVALID_REQUEST",
+    message: `OpenAI returned malformed JSON arguments for tool '${toolName}'`,
+    providerId,
+    model,
+    retryable: false,
+  });
 }
 
 /**
@@ -175,6 +203,11 @@ export class OpenAIProvider implements IAgentProvider {
     return `${this.baseUrl}${clean}`;
   }
 
+  private composeSignal(signal?: AbortSignal): AbortSignal {
+    const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+    return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  }
+
   private buildHeaders(apiKey: string): Record<string, string> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -209,18 +242,18 @@ export class OpenAIProvider implements IAgentProvider {
     } catch {
       // Ignore body read failure
     }
-    let detail = bodyText.slice(0, 400);
+    let rawDetail = bodyText;
     try {
       const parsed = JSON.parse(bodyText) as { error?: { message?: string } };
       if (parsed.error?.message) {
-        detail = parsed.error.message;
+        rawDetail = parsed.error.message;
       }
     } catch {
       // Non-JSON error body
     }
-    const message = redactText(
-      `OpenAI API HTTP ${res.status}: ${detail || res.statusText || "request failed"}`,
-    );
+    // Redact full error text BEFORE slicing so secrets spanning the boundary are never leaked
+    const safeDetail = redactText(rawDetail).slice(0, 400);
+    const message = `OpenAI API HTTP ${res.status}: ${safeDetail || res.statusText || "request failed"}`;
     const classified = classifyHttpErrorCode(res.status, message);
     throw createNormalizedProviderError({
       code: classified.code,
@@ -287,35 +320,47 @@ export class OpenAIProvider implements IAgentProvider {
 
   public async listAvailableModels(signal?: AbortSignal): Promise<ModelCatalogEntry[]> {
     const apiKey = this.requireApiKey();
-    const res = await this.fetchFn(this.endpoint("/v1/models"), {
-      method: "GET",
-      headers: this.buildHeaders(apiKey),
-      signal: signal ?? AbortSignal.timeout(this.timeoutMs),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(this.endpoint("/v1/models"), {
+        method: "GET",
+        headers: this.buildHeaders(apiKey),
+        signal: this.composeSignal(signal),
+      });
+    } catch (error) {
+      throw createNormalizedProviderError(normalizeProviderError(error, this.id), error);
+    }
     if (!res.ok) {
       await this.handleErrorResponse(res);
     }
-    const payload = (await res.json()) as { data?: Array<{ id?: string }> };
+    let payload: { data?: Array<{ id?: string }> };
+    try {
+      payload = (await res.json()) as { data?: Array<{ id?: string }> };
+    } catch (error) {
+      throw createNormalizedProviderError(normalizeProviderError(error, this.id), error);
+    }
     const now = new Date().toISOString();
     return (payload.data ?? [])
       .filter((item): item is { id: string } => typeof item.id === "string" && item.id.length > 0)
       .map((item) => {
         const isEmbedding = /embedding/i.test(item.id);
+        const isMiniOrNano = /mini|nano|3\.5/i.test(item.id);
+        const isFrontier = !isMiniOrNano && /^(gpt-4o|gpt-4\.1|gpt-5|o1|o3|o4)/i.test(item.id);
         return {
           id: item.id,
           providerId: this.id,
           providerKind: "openai" as const,
           displayName: item.id,
           family: item.id.split("-")[0] ?? "openai",
-          qualityTier: /gpt-4o|o1|o3|gpt-5/i.test(item.id) ? "FRONTIER" : "STANDARD",
-          speedTier: /mini|nano|3\.5/i.test(item.id) ? "FAST" : "BALANCED",
+          qualityTier: isFrontier ? "FRONTIER" : isMiniOrNano ? "STANDARD" : "HIGH",
+          speedTier: isMiniOrNano ? "FAST" : "BALANCED",
           privacyClass: "CLOUD_STANDARD" as const,
           isPaid: true,
           capabilities: {
             supportsToolCalling: !isEmbedding,
             supportsStreaming: !isEmbedding,
             supportsStructuredOutput: !isEmbedding,
-            supportsReasoning: /^o[134]/i.test(item.id),
+            supportsReasoning: /^(o[134]|gpt-4\.1|gpt-5)/i.test(item.id) && !isMiniOrNano,
             supportsVision: /gpt-4o|gpt-4\.1|gpt-5/i.test(item.id),
             supportsAudio: /audio/i.test(item.id),
             supportsEmbeddings: isEmbedding,
@@ -362,7 +407,7 @@ export class OpenAIProvider implements IAgentProvider {
         method: "POST",
         headers: this.buildHeaders(apiKey),
         body: JSON.stringify(body),
-        signal: request.signal ?? AbortSignal.timeout(this.timeoutMs),
+        signal: this.composeSignal(request.signal),
       });
     } catch (error) {
       throw createNormalizedProviderError(
@@ -375,7 +420,16 @@ export class OpenAIProvider implements IAgentProvider {
       await this.handleErrorResponse(res, request.model);
     }
 
-    const data = (await res.json()) as OpenAIChatCompletionResponse;
+    let data: OpenAIChatCompletionResponse;
+    try {
+      data = (await res.json()) as OpenAIChatCompletionResponse;
+    } catch (error) {
+      throw createNormalizedProviderError(
+        normalizeProviderError(error, this.id, request.model),
+        error,
+      );
+    }
+
     const choice = data.choices?.[0];
     const outputText = choice?.message?.content ?? "";
     const toolCalls: ProviderToolCallRequest[] = [];
@@ -392,7 +446,7 @@ export class OpenAIProvider implements IAgentProvider {
       const name = tc.function?.name;
       if (!name) continue;
       const callId = tc.id || crypto.randomUUID();
-      const args = safeParseToolArgs(tc.function?.arguments);
+      const args = parseToolArgsOrThrow(tc.function?.arguments, this.id, request.model, name);
       toolCalls.push({ callId, apiFunctionName: name, rawArguments: args });
       outputSteps.push({ type: "function_call", id: callId, name, arguments: args });
     }
@@ -444,7 +498,7 @@ export class OpenAIProvider implements IAgentProvider {
         method: "POST",
         headers: this.buildHeaders(apiKey),
         body: JSON.stringify(body),
-        signal: request.signal ?? AbortSignal.timeout(this.timeoutMs),
+        signal: this.composeSignal(request.signal),
       });
     } catch (error) {
       throw createNormalizedProviderError(
@@ -471,8 +525,63 @@ export class OpenAIProvider implements IAgentProvider {
     let buffer = "";
     let interactionId: string = crypto.randomUUID();
     let outputText = "";
+    let finishReason: string | undefined;
     const toolBuilders = new Map<number, { id: string; name: string; argsRaw: string }>();
     const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0 };
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === "[DONE]") return;
+      try {
+        const event = JSON.parse(dataStr) as {
+          id?: string;
+          choices?: Array<{
+            finish_reason?: string | null;
+            delta?: {
+              content?: string | null;
+              tool_calls?: Array<{
+                index?: number;
+                id?: string;
+                function?: { name?: string; arguments?: string };
+              }>;
+            };
+          }>;
+          usage?: OpenAIChatCompletionResponse["usage"];
+        };
+        if (event.id) interactionId = event.id;
+        const choice = event.choices?.[0];
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
+        const delta = choice?.delta;
+        if (delta?.content) {
+          outputText += delta.content;
+          onChunk({ type: "delta", textDelta: delta.content });
+        }
+        for (const tcDelta of delta?.tool_calls ?? []) {
+          const idx = tcDelta.index ?? 0;
+          const current = toolBuilders.get(idx) ?? {
+            id: tcDelta.id || crypto.randomUUID(),
+            name: "",
+            argsRaw: "",
+          };
+          if (tcDelta.id) current.id = tcDelta.id;
+          if (tcDelta.function?.name) current.name += tcDelta.function.name;
+          if (tcDelta.function?.arguments) current.argsRaw += tcDelta.function.arguments;
+          toolBuilders.set(idx, current);
+        }
+        if (event.usage) {
+          usage.inputTokens = event.usage.prompt_tokens ?? usage.inputTokens;
+          usage.outputTokens = event.usage.completion_tokens ?? usage.outputTokens;
+          usage.thoughtTokens =
+            event.usage.completion_tokens_details?.reasoning_tokens ?? usage.thoughtTokens;
+          usage.totalTokens = event.usage.total_tokens ?? usage.inputTokens + usage.outputTokens;
+          onChunk({ type: "usage", usage: { ...usage } });
+        }
+      } catch {
+        // Skip malformed SSE frame
+      }
+    };
 
     try {
       while (true) {
@@ -481,59 +590,22 @@ export class OpenAIProvider implements IAgentProvider {
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
-
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith("data:")) continue;
-          const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === "[DONE]") continue;
-          try {
-            const event = JSON.parse(dataStr) as {
-              id?: string;
-              choices?: Array<{
-                delta?: {
-                  content?: string | null;
-                  tool_calls?: Array<{
-                    index?: number;
-                    id?: string;
-                    function?: { name?: string; arguments?: string };
-                  }>;
-                };
-              }>;
-              usage?: OpenAIChatCompletionResponse["usage"];
-            };
-            if (event.id) interactionId = event.id;
-            const delta = event.choices?.[0]?.delta;
-            if (delta?.content) {
-              outputText += delta.content;
-              onChunk({ type: "delta", textDelta: delta.content });
-            }
-            for (const tcDelta of delta?.tool_calls ?? []) {
-              const idx = tcDelta.index ?? 0;
-              const current = toolBuilders.get(idx) ?? {
-                id: tcDelta.id || crypto.randomUUID(),
-                name: "",
-                argsRaw: "",
-              };
-              if (tcDelta.id) current.id = tcDelta.id;
-              if (tcDelta.function?.name) current.name += tcDelta.function.name;
-              if (tcDelta.function?.arguments) current.argsRaw += tcDelta.function.arguments;
-              toolBuilders.set(idx, current);
-            }
-            if (event.usage) {
-              usage.inputTokens = event.usage.prompt_tokens ?? usage.inputTokens;
-              usage.outputTokens = event.usage.completion_tokens ?? usage.outputTokens;
-              usage.thoughtTokens =
-                event.usage.completion_tokens_details?.reasoning_tokens ?? usage.thoughtTokens;
-              usage.totalTokens =
-                event.usage.total_tokens ?? usage.inputTokens + usage.outputTokens;
-              onChunk({ type: "usage", usage: { ...usage } });
-            }
-          } catch {
-            // Skip malformed SSE frame
-          }
+          processLine(rawLine);
         }
       }
+      // Flush trailing UTF-8 bytes and final SSE line lacking a trailing newline
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        for (const rawLine of buffer.split("\n")) {
+          processLine(rawLine);
+        }
+      }
+    } catch (error) {
+      throw createNormalizedProviderError(
+        normalizeProviderError(error, this.id, request.model),
+        error,
+      );
     } finally {
       reader.releaseLock();
     }
@@ -545,7 +617,7 @@ export class OpenAIProvider implements IAgentProvider {
     }
     for (const [, builder] of [...toolBuilders.entries()].sort((a, b) => a[0] - b[0])) {
       if (!builder.name) continue;
-      const args = safeParseToolArgs(builder.argsRaw);
+      const args = parseToolArgsOrThrow(builder.argsRaw, this.id, request.model, builder.name);
       toolCalls.push({ callId: builder.id, apiFunctionName: builder.name, rawArguments: args });
       outputSteps.push({
         type: "function_call",
@@ -559,7 +631,10 @@ export class OpenAIProvider implements IAgentProvider {
       });
     }
 
-    onChunk({ type: "done", finishReason: toolCalls.length > 0 ? "tool_calls" : "stop" });
+    onChunk({
+      type: "done",
+      finishReason: finishReason ?? (toolCalls.length > 0 ? "tool_calls" : "stop"),
+    });
 
     return {
       interactionId,
@@ -577,18 +652,26 @@ export class OpenAIProvider implements IAgentProvider {
     signal?: AbortSignal,
   ): Promise<number[][]> {
     const apiKey = this.requireApiKey(model);
-    const res = await this.fetchFn(this.endpoint("/v1/embeddings"), {
-      method: "POST",
-      headers: this.buildHeaders(apiKey),
-      body: JSON.stringify({ model, input: inputs }),
-      signal: signal ?? AbortSignal.timeout(this.timeoutMs),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(this.endpoint("/v1/embeddings"), {
+        method: "POST",
+        headers: this.buildHeaders(apiKey),
+        body: JSON.stringify({ model, input: inputs }),
+        signal: this.composeSignal(signal),
+      });
+    } catch (error) {
+      throw createNormalizedProviderError(normalizeProviderError(error, this.id, model), error);
+    }
     if (!res.ok) {
       await this.handleErrorResponse(res, model);
     }
-    const payload = (await res.json()) as {
-      data?: Array<{ index?: number; embedding?: number[] }>;
-    };
+    let payload: { data?: Array<{ index?: number; embedding?: number[] }> };
+    try {
+      payload = (await res.json()) as { data?: Array<{ index?: number; embedding?: number[] }> };
+    } catch (error) {
+      throw createNormalizedProviderError(normalizeProviderError(error, this.id, model), error);
+    }
     return (payload.data ?? [])
       .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
       .map((item) => item.embedding ?? []);

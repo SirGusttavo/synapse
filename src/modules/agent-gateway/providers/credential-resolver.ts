@@ -13,6 +13,8 @@ const DEFAULT_PROVIDER_VAULT_KEYS: Readonly<Partial<Record<ProviderKind, string>
   anthropic: "provider.anthropic.api_key",
 };
 
+const SAFE_CREDENTIAL_KEY_PATTERN = /^[a-zA-Z0-9._:-]{1,96}$/;
+
 export interface ProviderCredentialResolverOptions {
   credentialVault?: CredentialVault;
   /** Optional explicit static/env map (e.g. from process.env or .env loader). Never logged or serialized. */
@@ -30,10 +32,12 @@ export interface CredentialResolutionMetadata {
  * Resolves provider API keys securely without ever exposing raw secrets in logs,
  * error details, config records, or API responses.
  *
- * Resolution priority:
- * 1. Explicit `credentialRef` in OS CredentialVault
- * 2. Standard provider key in OS CredentialVault (e.g. `provider.openai.api_key`)
- * 3. Optional environment fallback (e.g. `OPENAI_API_KEY`) when enabled
+ * Security invariants:
+ * - When an explicit `credentialRef` is supplied, ONLY that vault entry is consulted
+ *   (never silently falling back across accounts to default vault keys or process.env).
+ * - Checks `vault.getStatus().available` and SQLite metadata `vault.hasCredential(key)`
+ *   before touching the OS credential backend (preventing false-positive configuration
+ *   and avoiding OS subprocess overhead on unconfigured keys).
  */
 export class ProviderCredentialResolver {
   private readonly vault?: CredentialVault;
@@ -46,24 +50,44 @@ export class ProviderCredentialResolver {
     this.allowEnvFallback = options.allowEnvFallback ?? true;
   }
 
-  public resolveApiKey(providerKind: ProviderKind, credentialRef?: string | null): string | null {
-    if (this.vault) {
-      if (credentialRef?.trim() && this.vault.hasCredential(credentialRef.trim())) {
-        const direct = this.vault.resolveSecret(credentialRef.trim());
-        if (direct?.trim()) {
-          return direct.trim();
-        }
+  private safeHasVaultCredential(key: string): boolean {
+    if (!this.vault || !SAFE_CREDENTIAL_KEY_PATTERN.test(key)) {
+      return false;
+    }
+    try {
+      if (!this.vault.getStatus().available) {
+        return false;
       }
-      const defaultKey = DEFAULT_PROVIDER_VAULT_KEYS[providerKind];
-      if (
-        defaultKey &&
-        defaultKey !== credentialRef?.trim() &&
-        this.vault.hasCredential(defaultKey)
-      ) {
-        const fallbackVault = this.vault.resolveSecret(defaultKey);
-        if (fallbackVault?.trim()) {
-          return fallbackVault.trim();
-        }
+      return this.vault.hasCredential(key);
+    } catch {
+      return false;
+    }
+  }
+
+  private safeResolveVaultSecret(key: string): string | null {
+    if (!this.safeHasVaultCredential(key) || !this.vault) {
+      return null;
+    }
+    try {
+      const secret = this.vault.resolveSecret(key);
+      return secret?.trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  public resolveApiKey(providerKind: ProviderKind, credentialRef?: string | null): string | null {
+    const explicitRef = credentialRef?.trim();
+    if (explicitRef) {
+      // Explicit credentialRef pins this provider strictly to that vault key (no cross-account fallback)
+      return this.safeResolveVaultSecret(explicitRef);
+    }
+
+    const defaultKey = DEFAULT_PROVIDER_VAULT_KEYS[providerKind];
+    if (defaultKey) {
+      const fromVault = this.safeResolveVaultSecret(defaultKey);
+      if (fromVault) {
+        return fromVault;
       }
     }
 
@@ -87,14 +111,17 @@ export class ProviderCredentialResolver {
     providerKind: ProviderKind,
     credentialRef?: string | null,
   ): CredentialResolutionMetadata {
-    if (this.vault) {
-      if (credentialRef?.trim() && this.vault.hasCredential(credentialRef.trim())) {
-        return { configured: true, source: "vault", credentialRef: credentialRef.trim() };
+    const explicitRef = credentialRef?.trim();
+    if (explicitRef) {
+      if (this.safeHasVaultCredential(explicitRef)) {
+        return { configured: true, source: "vault", credentialRef: explicitRef };
       }
-      const defaultKey = DEFAULT_PROVIDER_VAULT_KEYS[providerKind];
-      if (defaultKey && this.vault.hasCredential(defaultKey)) {
-        return { configured: true, source: "vault", credentialRef: defaultKey };
-      }
+      return { configured: false, source: "none", credentialRef: explicitRef };
+    }
+
+    const defaultKey = DEFAULT_PROVIDER_VAULT_KEYS[providerKind];
+    if (defaultKey && this.safeHasVaultCredential(defaultKey)) {
+      return { configured: true, source: "vault", credentialRef: defaultKey };
     }
 
     if (this.allowEnvFallback) {
@@ -106,7 +133,7 @@ export class ProviderCredentialResolver {
       }
     }
 
-    return { configured: false, source: "none", credentialRef: credentialRef?.trim() || null };
+    return { configured: false, source: "none", credentialRef: null };
   }
 
   public createKeyAccessor(

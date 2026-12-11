@@ -22,6 +22,11 @@ export function estimateTokensFromText(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
+export function estimateTokensFromCharCount(chars: number): number {
+  if (!Number.isFinite(chars) || chars <= 0) return 0;
+  return Math.max(1, Math.ceil(chars / 4));
+}
+
 export interface AiResourceAccountingOptions {
   resourceManager: ResourceManager;
   repository?: SqliteStage7Repository;
@@ -76,6 +81,7 @@ export class AiResourceAccountingService {
   private readonly defaultMaxRpmPerProvider: number;
 
   private activeAiCalls = 0;
+  private reservedInFlightTokens = 0;
   private readonly providerRequestTimestamps = new Map<string, number[]>();
   private readonly inMemoryHistory: AiExecutionAccountingRecord[] = [];
 
@@ -118,7 +124,7 @@ export class AiResourceAccountingService {
       throw error;
     }
 
-    // 2. Daily token limit / auto-pause check
+    // 2. Daily token limit / auto-pause check (including atomic in-flight token reservations)
     const snapshot = this.resourceManager.getSnapshot();
     if (snapshot.autoPaused) {
       throw new ResourceLimitError(
@@ -132,14 +138,17 @@ export class AiResourceAccountingService {
 
     if (
       snapshot.limits.autoPauseOnLimit &&
-      snapshot.tokensUsedToday + input.estimatedInputTokens > snapshot.limits.maxDailyTokens
+      snapshot.tokensUsedToday + this.reservedInFlightTokens + estimatedTotal >
+        snapshot.limits.maxDailyTokens
     ) {
       throw new ResourceLimitError(
-        `Estimated request tokens (${input.estimatedInputTokens}) would exceed daily token limit (${snapshot.tokensUsedToday}/${snapshot.limits.maxDailyTokens})`,
+        `Estimated request tokens (${estimatedTotal}) plus in-flight reservations (${this.reservedInFlightTokens}) would exceed daily token limit (${snapshot.tokensUsedToday}/${snapshot.limits.maxDailyTokens})`,
         {
           details: {
             providerId: input.providerId,
             todayTokensUsed: snapshot.tokensUsedToday,
+            reservedInFlightTokens: this.reservedInFlightTokens,
+            estimatedTotal,
             maxDailyTokens: snapshot.limits.maxDailyTokens,
           },
         },
@@ -162,28 +171,49 @@ export class AiResourceAccountingService {
       );
     }
 
-    // 4. Verified cost estimate & USD budget enforcement
+    // 4. Verified cost estimate & fail-closed USD budget enforcement
     const costEst = input.model
-      ? estimateCostForModel(input.model, input.estimatedInputTokens, expectedOut)
+      ? estimateCostForModel(
+          input.model,
+          input.estimatedInputTokens,
+          expectedOut,
+          !input.isPaidOrCloud,
+        )
       : {
           estimatedCostUsd: input.isPaidOrCloud ? null : 0,
           costStatus: (input.isPaidOrCloud ? "UNKNOWN" : "FREE_LOCAL") as CostClassification,
         };
 
-    if (
-      input.budget?.maxCostUsdPerExecution !== undefined &&
-      costEst.estimatedCostUsd !== null &&
-      costEst.estimatedCostUsd > input.budget.maxCostUsdPerExecution
-    ) {
-      throw new ResourceLimitError(
-        `Estimated execution cost ($${costEst.estimatedCostUsd}) exceeds per-execution budget ($${input.budget.maxCostUsdPerExecution})`,
-        {
-          details: {
-            estimatedCostUsd: costEst.estimatedCostUsd,
-            maxCostUsdPerExecution: input.budget.maxCostUsdPerExecution,
+    if (input.budget?.maxCostUsdPerExecution !== undefined) {
+      if (
+        costEst.estimatedCostUsd !== null &&
+        costEst.estimatedCostUsd > input.budget.maxCostUsdPerExecution
+      ) {
+        throw new ResourceLimitError(
+          `Estimated execution cost ($${costEst.estimatedCostUsd}) exceeds per-execution budget ($${input.budget.maxCostUsdPerExecution})`,
+          {
+            details: {
+              estimatedCostUsd: costEst.estimatedCostUsd,
+              maxCostUsdPerExecution: input.budget.maxCostUsdPerExecution,
+            },
           },
-        },
-      );
+        );
+      }
+      if (
+        input.isPaidOrCloud &&
+        (costEst.estimatedCostUsd === null || costEst.costStatus === "UNKNOWN")
+      ) {
+        throw new ResourceLimitError(
+          `Cannot enforce per-execution USD budget ($${input.budget.maxCostUsdPerExecution}) on paid/cloud provider '${input.providerId}' because model pricing is UNKNOWN`,
+          {
+            details: {
+              providerId: input.providerId,
+              costStatus: costEst.costStatus,
+              maxCostUsdPerExecution: input.budget.maxCostUsdPerExecution,
+            },
+          },
+        );
+      }
     }
 
     // 5. Provider RPM quota check
@@ -199,13 +229,14 @@ export class AiResourceAccountingService {
     return costEst;
   }
 
-  public acquireExecutionSlot(providerId: string, budget?: ExecutionBudgetConfig): () => void {
+  public acquireExecutionSlot(
+    providerId: string,
+    budget?: ExecutionBudgetConfig,
+    reservedTokens = 0,
+  ): () => void {
     const maxConcurrent = Math.min(
       budget?.maxConcurrentAiCalls ?? this.defaultMaxConcurrentAiCalls,
-      Math.max(
-        this.defaultMaxConcurrentAiCalls,
-        this.resourceManager.getLimits().maxConcurrentJobs * 2,
-      ),
+      Math.max(1, this.resourceManager.getLimits().maxConcurrentJobs * 2),
     );
     if (this.activeAiCalls >= maxConcurrent) {
       throw new ResourceLimitError(`Maximum concurrent AI calls (${maxConcurrent}) reached`, {
@@ -213,7 +244,9 @@ export class AiResourceAccountingService {
       });
     }
 
+    const safeReserved = Math.max(0, Math.round(reservedTokens));
     this.activeAiCalls += 1;
+    this.reservedInFlightTokens += safeReserved;
     const now = Date.now();
     const list = this.providerRequestTimestamps.get(providerId) ?? [];
     list.push(now);
@@ -224,6 +257,7 @@ export class AiResourceAccountingService {
       if (!released) {
         released = true;
         this.activeAiCalls = Math.max(0, this.activeAiCalls - 1);
+        this.reservedInFlightTokens = Math.max(0, this.reservedInFlightTokens - safeReserved);
       }
     };
   }
@@ -239,7 +273,7 @@ export class AiResourceAccountingService {
     const totalTokens = hasReportedTokens && input.usage ? input.usage.totalTokens : null;
 
     const est = input.modelEntry
-      ? estimateCostForModel(input.modelEntry, input.estimatedInputTokens, 0)
+      ? estimateCostForModel(input.modelEntry, input.estimatedInputTokens, 0, !input.isPaidOrCloud)
       : {
           estimatedCostUsd: input.isPaidOrCloud ? null : 0,
           costStatus: (input.isPaidOrCloud ? "UNKNOWN" : "FREE_LOCAL") as CostClassification,
@@ -256,7 +290,7 @@ export class AiResourceAccountingService {
       inputTokens !== null &&
       outputTokens !== null
     ) {
-      const actual = estimateCostForModel(input.modelEntry, inputTokens, outputTokens);
+      const actual = estimateCostForModel(input.modelEntry, inputTokens, outputTokens, false);
       actualCostUsd = actual.estimatedCostUsd;
       costStatus = actual.costStatus;
     } else {
@@ -317,13 +351,20 @@ export class AiResourceAccountingService {
     if (this.repository) {
       return this.repository.listAccounting(filter);
     }
-    return this.inMemoryHistory.filter((r) => {
+    const filtered = this.inMemoryHistory.filter((r) => {
       if (filter.projectId && r.projectId !== filter.projectId) return false;
       if (filter.workOrderId && r.workOrderId !== filter.workOrderId) return false;
+      if (filter.workId && r.workId !== filter.workId) return false;
       if (filter.providerId && r.providerId !== filter.providerId) return false;
       if (filter.agentId && r.agentId !== filter.agentId) return false;
+      if (filter.sinceIso && r.recordedAt < filter.sinceIso) return false;
       return true;
     });
+    const limit =
+      filter.limit !== undefined && Number.isFinite(filter.limit)
+        ? Math.max(1, Math.min(500, Math.trunc(filter.limit)))
+        : 200;
+    return filtered.slice(-limit).reverse();
   }
 
   public summarizeUsage(filter?: {

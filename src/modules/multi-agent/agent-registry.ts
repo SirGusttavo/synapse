@@ -11,10 +11,19 @@ import type {
   RoutingMode,
 } from "../../kernel/index.js";
 import type { SqliteStage7Repository } from "../../storage/index.js";
+import type { AuditService } from "../audit/index.js";
 import type { ActorRegistry } from "../handoff-ledger/index.js";
 
 const FORBIDDEN_AGENT_SCOPES = new Set<string>(["approve:high_risk", "admin:actors"]);
 const FORBIDDEN_AGENT_CAPABILITIES = new Set<string>(["approval.decide.high_risk"]);
+const BUILTIN_AGENT_IDS = new Set<string>([
+  "agent-coordinator",
+  "agent-architect",
+  "agent-developer",
+  "agent-researcher",
+  "agent-analyst",
+  "agent-reviewer",
+]);
 
 export const UpsertAgentProfileSchema = z
   .object({
@@ -335,6 +344,7 @@ const BUILTIN_AGENT_TEMPLATES: readonly BuiltInAgentTemplate[] = [
 export interface AgentRegistryOptions {
   actorRegistry: ActorRegistry;
   repository?: SqliteStage7Repository;
+  auditService?: AuditService;
   seedBuiltInTemplates?: boolean;
 }
 
@@ -345,14 +355,24 @@ export interface AgentRegistryOptions {
 export class AgentRegistry {
   private readonly actorRegistry: ActorRegistry;
   private readonly repository?: SqliteStage7Repository;
+  private readonly auditService?: AuditService;
   private readonly profiles = new Map<string, AgentProfileRecord>();
 
   constructor(options: AgentRegistryOptions) {
     this.actorRegistry = options.actorRegistry;
     this.repository = options.repository;
+    this.auditService = options.auditService;
 
     if (this.repository) {
       for (const existing of this.repository.listAgentProfiles()) {
+        // Defense-in-depth: never hydrate a tampered persisted agent carrying forbidden scopes/capabilities
+        const hasForbiddenScope = existing.allowedScopes.some((s) => FORBIDDEN_AGENT_SCOPES.has(s));
+        const hasForbiddenCap = existing.capabilities.some((c) =>
+          FORBIDDEN_AGENT_CAPABILITIES.has(c),
+        );
+        if (hasForbiddenScope || hasForbiddenCap) {
+          continue;
+        }
         this.profiles.set(existing.id, existing);
       }
     }
@@ -393,7 +413,7 @@ export class AgentRegistry {
     return seeded;
   }
 
-  public registerAgent(input: UpsertAgentProfileInput): AgentProfileRecord {
+  public registerAgent(input: UpsertAgentProfileInput, registeredBy?: string): AgentProfileRecord {
     const parsed = UpsertAgentProfileSchema.safeParse(input);
     if (!parsed.success) {
       throw new ValidationError("Invalid agent profile configuration", {
@@ -402,6 +422,19 @@ export class AgentRegistry {
     }
 
     const data = parsed.data;
+
+    // Built-in agent templates cannot be overwritten without explicit server-verified HUMAN authority
+    if (BUILTIN_AGENT_IDS.has(data.id)) {
+      if (!registeredBy) {
+        throw new PolicyDeniedError(
+          `Modifying built-in agent profile '${data.id}' requires an authenticated HUMAN principal`,
+          { details: { agentId: data.id } },
+        );
+      }
+      this.actorRegistry.assertHumanPrincipal(registeredBy);
+    } else if (registeredBy) {
+      this.actorRegistry.assertHumanPrincipal(registeredBy);
+    }
 
     // Security invariant: agents may never declare HUMAN-only scopes or capabilities
     for (const scope of data.allowedScopes) {
@@ -451,6 +484,20 @@ export class AgentRegistry {
 
     this.profiles.set(record.id, record);
     this.repository?.upsertAgentProfile(record);
+    this.auditService?.record({
+      taskId: `agent-reg-${record.id.slice(0, 12)}`,
+      actor: registeredBy ?? "system",
+      operation: "agent.register",
+      category: "system",
+      workingDirectory: ".",
+      policyLevel: "AUTO",
+      policyDecision: "AUTO",
+      approvalStatus: "not_required",
+      status: "COMPLETED",
+      exitCode: 0,
+      durationMs: 0,
+      input: { agentId: record.id, role: record.role, actorId: record.actorId },
+    });
     return record;
   }
 
@@ -459,7 +506,7 @@ export class AgentRegistry {
   }
 
   public getByRole(role: AgentRole): AgentProfileRecord | null {
-    return this.listAgents({ role, status: "ACTIVE" })[0] ?? this.listAgents({ role })[0] ?? null;
+    return this.listAgents({ role, status: "ACTIVE" })[0] ?? null;
   }
 
   public listAgents(filter?: {
@@ -476,10 +523,25 @@ export class AgentRegistry {
     return items.sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  public setAgentStatus(id: string, status: AgentProfileStatus): AgentProfileRecord {
+  public setAgentStatus(
+    id: string,
+    status: AgentProfileStatus,
+    actorId?: string,
+  ): AgentProfileRecord {
     const existing = this.profiles.get(id);
     if (!existing) {
       throw new ValidationError(`Agent '${id}' not found`);
+    }
+    if (BUILTIN_AGENT_IDS.has(id)) {
+      if (!actorId) {
+        throw new PolicyDeniedError(
+          `Changing status of built-in agent '${id}' requires an authenticated HUMAN principal`,
+          { details: { agentId: id, status } },
+        );
+      }
+      this.actorRegistry.assertHumanPrincipal(actorId);
+    } else if (actorId) {
+      this.actorRegistry.assertHumanPrincipal(actorId);
     }
     const updated: AgentProfileRecord = {
       ...existing,
@@ -488,6 +550,20 @@ export class AgentRegistry {
     };
     this.profiles.set(id, updated);
     this.repository?.upsertAgentProfile(updated);
+    this.auditService?.record({
+      taskId: `agent-st-${id.slice(0, 12)}`,
+      actor: actorId ?? "system",
+      operation: "agent.status.update",
+      category: "system",
+      workingDirectory: ".",
+      policyLevel: "AUTO",
+      policyDecision: "AUTO",
+      approvalStatus: "not_required",
+      status: "COMPLETED",
+      exitCode: 0,
+      durationMs: 0,
+      input: { agentId: id, fromStatus: existing.status, toStatus: status },
+    });
     return updated;
   }
 

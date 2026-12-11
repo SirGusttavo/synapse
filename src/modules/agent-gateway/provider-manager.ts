@@ -13,7 +13,7 @@ import type { AgentGateway } from "./gateway.js";
 import { AnthropicProvider, DEFAULT_ANTHROPIC_BASE_URL } from "./providers/anthropic.provider.js";
 import { ProviderCredentialResolver } from "./providers/credential-resolver.js";
 import { GeminiProvider } from "./providers/gemini.provider.js";
-import { validateProviderBaseUrl } from "./providers/local-http.js";
+import { isLoopbackUrl, validateProviderBaseUrl } from "./providers/local-http.js";
 import { DEFAULT_OLLAMA_BASE_URL, OllamaProvider } from "./providers/ollama.provider.js";
 import { DEFAULT_OPENAI_BASE_URL, OpenAIProvider } from "./providers/openai.provider.js";
 import { OpenAICompatibleProvider } from "./providers/openai-compatible.provider.js";
@@ -34,7 +34,13 @@ export const SaveProviderConfigSchema = z
     timeoutMs: z.number().int().min(1_000).max(300_000).optional().default(30_000),
     enabled: z.boolean().optional().default(true),
     isDefault: z.boolean().optional().default(false),
-    credentialRef: z.string().trim().max(96).nullable().optional(),
+    credentialRef: z
+      .string()
+      .trim()
+      .max(96)
+      .regex(/^[a-zA-Z0-9._:-]+$/, "credentialRef must use alphanumeric, '.', '_', ':' or '-'")
+      .nullable()
+      .optional(),
     allowRemote: z.boolean().optional().default(false),
   })
   .strict();
@@ -57,7 +63,6 @@ export interface ProviderManagerOptions {
 export class ProviderManager {
   private readonly repository: IProviderConfigRepository;
   private readonly gateway: AgentGateway;
-  private readonly credentialVault?: CredentialVault;
   private readonly credentialResolver: ProviderCredentialResolver;
   private readonly eventBus?: SynapseEventBus;
   private readonly fallbackDefaultModel: string;
@@ -65,7 +70,6 @@ export class ProviderManager {
   constructor(options: ProviderManagerOptions) {
     this.repository = options.repository;
     this.gateway = options.gateway;
-    this.credentialVault = options.credentialVault;
     this.credentialResolver = new ProviderCredentialResolver({
       credentialVault: options.credentialVault,
     });
@@ -105,10 +109,9 @@ export class ProviderManager {
         baseUrl: cfg.baseUrl,
         timeoutMs: cfg.timeoutMs,
         allowRemote,
-        resolveApiKey:
-          cfg.credentialRef && this.credentialVault
-            ? () => this.credentialVault?.resolveSecret(cfg.credentialRef as string) ?? null
-            : undefined,
+        resolveApiKey: cfg.credentialRef
+          ? this.credentialResolver.createKeyAccessor("openai-compatible", cfg.credentialRef)
+          : undefined,
       });
     }
     if (cfg.type === "openai") {
@@ -131,8 +134,10 @@ export class ProviderManager {
         hasApiKey: this.credentialResolver.createConfiguredChecker("anthropic", cfg.credentialRef),
       });
     }
-    if (cfg.type === "gemini" && cfg.credentialRef) {
+    if (cfg.type === "gemini") {
       return new GeminiProvider({
+        id: cfg.id,
+        displayName: cfg.displayName,
         resolveApiKey: this.credentialResolver.createKeyAccessor("gemini", cfg.credentialRef),
         hasApiKey: this.credentialResolver.createConfiguredChecker("gemini", cfg.credentialRef),
       });
@@ -204,18 +209,28 @@ export class ProviderManager {
     if (d.type === "ollama") {
       normalizedUrl = validateProviderBaseUrl(d.baseUrl ?? DEFAULT_OLLAMA_BASE_URL, d.allowRemote);
     } else if (d.type === "openai") {
-      normalizedUrl = d.baseUrl
-        ? validateProviderBaseUrl(d.baseUrl, true)
-        : DEFAULT_OPENAI_BASE_URL;
+      if (!d.baseUrl || d.baseUrl.replace(/\/+$/, "") === DEFAULT_OPENAI_BASE_URL) {
+        normalizedUrl = DEFAULT_OPENAI_BASE_URL;
+      } else {
+        normalizedUrl = validateProviderBaseUrl(d.baseUrl, d.allowRemote, {
+          requireHttpsForRemote: true,
+        });
+      }
     } else if (d.type === "anthropic") {
-      normalizedUrl = d.baseUrl
-        ? validateProviderBaseUrl(d.baseUrl, true)
-        : DEFAULT_ANTHROPIC_BASE_URL;
+      if (!d.baseUrl || d.baseUrl.replace(/\/+$/, "") === DEFAULT_ANTHROPIC_BASE_URL) {
+        normalizedUrl = DEFAULT_ANTHROPIC_BASE_URL;
+      } else {
+        normalizedUrl = validateProviderBaseUrl(d.baseUrl, d.allowRemote, {
+          requireHttpsForRemote: true,
+        });
+      }
     } else if (d.type === "openai-compatible") {
       if (!d.baseUrl) {
         throw new ValidationError("baseUrl is required for openai-compatible providers");
       }
-      normalizedUrl = validateProviderBaseUrl(d.baseUrl, d.allowRemote);
+      normalizedUrl = validateProviderBaseUrl(d.baseUrl, d.allowRemote, {
+        requireHttpsForRemote: Boolean(d.credentialRef),
+      });
     }
 
     const existing = this.repository.findById(d.id);
@@ -225,11 +240,13 @@ export class ProviderManager {
       type: d.type,
       displayName: redactText(d.displayName),
       baseUrl: normalizedUrl,
-      defaultModel: d.defaultModel ?? existing?.defaultModel ?? null,
+      defaultModel:
+        d.defaultModel !== undefined ? d.defaultModel : (existing?.defaultModel ?? null),
       timeoutMs: d.timeoutMs,
       enabled: d.enabled,
       isDefault: d.isDefault,
-      credentialRef: d.credentialRef ?? existing?.credentialRef ?? null,
+      credentialRef:
+        d.credentialRef !== undefined ? d.credentialRef : (existing?.credentialRef ?? null),
       metadata: {
         ...(existing?.metadata ?? {}),
         allowRemote: d.allowRemote,
@@ -316,11 +333,14 @@ export class ProviderManager {
   }
 
   public removeProvider(id: string): boolean {
-    if (id === "gemini") {
-      throw new ValidationError("Built-in 'gemini' provider cannot be deleted; disable it instead");
+    if (id === "gemini" || id === "openai" || id === "anthropic") {
+      throw new ValidationError(`Built-in '${id}' provider cannot be deleted; disable it instead`);
     }
-    this.gateway.unregisterProvider(id);
-    return this.repository.delete(id);
+    const deleted = this.repository.delete(id);
+    if (deleted) {
+      this.gateway.unregisterProvider(id);
+    }
+    return deleted;
   }
 
   public async testProvider(
@@ -333,13 +353,43 @@ export class ProviderManager {
       throw new AgentProviderError(`Provider '${id}' not found`, { details: { providerId: id } });
     }
 
+    const isRemoteLocalAdapter =
+      (cfg.type === "ollama" || cfg.type === "openai-compatible") &&
+      Boolean(cfg.baseUrl) &&
+      !isLoopbackUrl(cfg.baseUrl as string);
+    const isCloudType = cfg.type === "gemini" || cfg.type === "openai" || cfg.type === "anthropic";
+
     let report: ProviderHealthReport;
-    if (cfg.type === "ollama") {
+    if ((isCloudType || isRemoteLocalAdapter) && !this.gateway.isPaidAllowed()) {
+      const live = this.gateway.listProviders().find((p) => p.id === id);
+      const configured = live?.isConfigured() ?? false;
+      report = {
+        providerId: id,
+        available: false,
+        checkedAt: new Date().toISOString(),
+        latencyMs: null,
+        modelsCount: null,
+        error: configured
+          ? "Outbound probe blocked because allowPaidProviders is false"
+          : "Provider is not configured (no remote API call executed while allowPaidProviders is false)",
+      };
+    } else if (cfg.type === "ollama") {
       const adapter = this.buildAdapter(cfg) as OllamaProvider;
       report = await adapter.checkHealth(signal);
     } else if (cfg.type === "openai-compatible" && cfg.baseUrl) {
       const adapter = this.buildAdapter(cfg) as OpenAICompatibleProvider;
       report = await adapter.checkHealth(signal);
+    } else if (cfg.type === "openai" || cfg.type === "anthropic") {
+      const adapter = this.buildAdapter(cfg) as OpenAIProvider | AnthropicProvider;
+      const snap = await adapter.checkHealth(signal);
+      report = {
+        providerId: id,
+        available: snap.available,
+        checkedAt: snap.checkedAt,
+        latencyMs: snap.latencyMs,
+        modelsCount: snap.modelsCount,
+        error: snap.lastError,
+      };
     } else {
       // Built-in Gemini or mock provider: report configuration status WITHOUT making any paid API call
       const live = this.gateway.listProviders().find((p) => p.id === id);
@@ -374,6 +424,14 @@ export class ProviderManager {
       throw new AgentProviderError(`Provider '${id}' not found`, { details: { providerId: id } });
     }
 
+    const isRemoteLocalAdapter =
+      (cfg.type === "ollama" || cfg.type === "openai-compatible") &&
+      Boolean(cfg.baseUrl) &&
+      !isLoopbackUrl(cfg.baseUrl as string);
+    if (isRemoteLocalAdapter && !this.gateway.isPaidAllowed()) {
+      return [];
+    }
+
     if (cfg.type === "ollama") {
       const adapter = this.buildAdapter(cfg) as OllamaProvider;
       return adapter.listModels(signal);
@@ -381,6 +439,33 @@ export class ProviderManager {
     if (cfg.type === "openai-compatible" && cfg.baseUrl) {
       const adapter = this.buildAdapter(cfg) as OpenAICompatibleProvider;
       return adapter.listModels(signal);
+    }
+
+    if (cfg.type === "openai" || cfg.type === "anthropic") {
+      if (!this.gateway.isPaidAllowed()) {
+        return [];
+      }
+      const adapter = this.buildAdapter(cfg) as OpenAIProvider | AnthropicProvider;
+      if (!adapter.isConfigured()) {
+        return [];
+      }
+      const discovered = await adapter.listAvailableModels(signal);
+      return discovered.map((m) => ({
+        id: m.id,
+        name: m.displayName,
+        family: m.family,
+        parameterSize: null,
+        sizeBytes: null,
+        capabilities: {
+          chat: !m.capabilities.supportsEmbeddings,
+          streaming: m.capabilities.supportsStreaming,
+          toolCalling: m.capabilities.supportsToolCalling,
+          structuredOutput: m.capabilities.supportsStructuredOutput,
+          contextWindow: m.capabilities.contextWindowTokens,
+          multimodal: m.capabilities.supportsVision || m.capabilities.supportsAudio,
+          verified: true,
+        },
+      }));
     }
 
     // For Gemini, return configured default model metadata honestly without making paid network calls

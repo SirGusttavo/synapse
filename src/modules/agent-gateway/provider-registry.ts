@@ -78,6 +78,14 @@ export class ProviderRegistry {
     return this.gateway.unregisterProvider(providerId);
   }
 
+  public invalidateHealth(providerId?: string): void {
+    if (providerId) {
+      this.healthByProvider.delete(providerId);
+    } else {
+      this.healthByProvider.clear();
+    }
+  }
+
   public get(providerId: string): IAgentProvider | null {
     return this.gateway.hasProvider(providerId) ? this.gateway.getProvider(providerId) : null;
   }
@@ -113,6 +121,16 @@ export class ProviderRegistry {
     retryAfterMs?: number;
     errorCode?: string;
   }): ProviderHealthSnapshot {
+    if (
+      !outcome.ok &&
+      (outcome.errorCode === "CANCELLED" ||
+        outcome.errorCode === "POLICY_DENIED" ||
+        outcome.errorCode === "INVALID_REQUEST" ||
+        outcome.errorCode === "CONTEXT_LENGTH")
+    ) {
+      return this.getHealth(outcome.providerId);
+    }
+
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     const kind = this.getProviderKind(outcome.providerId);
@@ -145,6 +163,7 @@ export class ProviderRegistry {
       rateLimitedUntil = new Date(now + cooldown).toISOString();
     } else if (outcome.errorCode === "AUTH_FAILED") {
       state = "UNCONFIGURED";
+      rateLimitedUntil = new Date(now + this.failureCooldownMs).toISOString();
     } else if (consecutiveFailures >= 3) {
       rateLimitedUntil = new Date(now + this.failureCooldownMs).toISOString();
     }
@@ -170,25 +189,51 @@ export class ProviderRegistry {
     const live = this.get(providerId);
     const kind = this.getProviderKind(providerId);
     const existing = this.healthByProvider.get(providerId);
+    const configured = Boolean(live?.isConfigured());
 
     if (existing) {
       // Automatically lift expired rate-limit / cooldown windows
       if (existing.rateLimitedUntil && Date.parse(existing.rateLimitedUntil) <= now) {
         const recovered: ProviderHealthSnapshot = {
           ...existing,
-          state: live?.isConfigured() ? "HEALTHY" : "UNCONFIGURED",
-          available: Boolean(live?.isConfigured()),
+          state: configured ? "HEALTHY" : "UNCONFIGURED",
+          available: configured,
           rateLimitedUntil: null,
           consecutiveFailures: 0,
+          lastError: configured ? null : "Provider credentials not configured",
           checkedAt: new Date(now).toISOString(),
         };
         this.healthByProvider.set(providerId, recovered);
         return recovered;
       }
+      // Recover immediately if credentials were added after initial UNCONFIGURED snapshot
+      if (existing.state === "UNCONFIGURED" && !existing.rateLimitedUntil && configured) {
+        const recovered: ProviderHealthSnapshot = {
+          ...existing,
+          state: "HEALTHY",
+          available: true,
+          consecutiveFailures: 0,
+          lastError: null,
+          checkedAt: new Date(now).toISOString(),
+        };
+        this.healthByProvider.set(providerId, recovered);
+        return recovered;
+      }
+      // Reflect removed credentials immediately
+      if (existing.state === "HEALTHY" && live && !configured) {
+        const unconfigured: ProviderHealthSnapshot = {
+          ...existing,
+          state: "UNCONFIGURED",
+          available: false,
+          lastError: "Provider credentials not configured",
+          checkedAt: new Date(now).toISOString(),
+        };
+        this.healthByProvider.set(providerId, unconfigured);
+        return unconfigured;
+      }
       return existing;
     }
 
-    const configured = Boolean(live?.isConfigured());
     return {
       providerId,
       providerKind: kind,
@@ -251,16 +296,24 @@ export class ProviderRegistry {
 
     // Never make outbound network probes for paid cloud providers when allowPaidProviders=false
     if (this.isPaidProvider(providerId) && !this.gateway.isPaidAllowed()) {
+      const existing = this.healthByProvider.get(providerId);
+      if (
+        existing?.state === "RATE_LIMITED" &&
+        existing.rateLimitedUntil &&
+        Date.parse(existing.rateLimitedUntil) > Date.now()
+      ) {
+        return existing;
+      }
       const snap: ProviderHealthSnapshot = {
         providerId,
         providerKind: kind,
-        state: "HEALTHY",
-        available: true,
-        latencyMs: 0,
+        state: "UNAVAILABLE",
+        available: false,
+        latencyMs: null,
         modelsCount: null,
-        consecutiveFailures: 0,
-        rateLimitedUntil: null,
-        lastError: null,
+        consecutiveFailures: existing?.consecutiveFailures ?? 0,
+        rateLimitedUntil: existing?.rateLimitedUntil ?? null,
+        lastError: "Paid/cloud probe blocked because allowPaidProviders is false",
         checkedAt: nowIso,
       };
       this.healthByProvider.set(providerId, snap);

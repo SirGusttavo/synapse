@@ -288,8 +288,8 @@ export class ProviderRouter {
   }
 
   private isPaidProvider(cfg: ProviderConfigRecord, live: IAgentProvider | undefined): boolean {
-    if (cfg.type === "gemini") return true;
-    if (live && live.metadata.costClass !== "free" && live.metadata.locality === "cloud") {
+    if (cfg.type === "gemini" || cfg.type === "openai" || cfg.type === "anthropic") return true;
+    if (live && (live.metadata.locality !== "local" || live.metadata.costClass !== "free")) {
       return true;
     }
     if (cfg.metadata.costClass === "paid" || cfg.metadata.costClass === "metered") return true;
@@ -571,6 +571,13 @@ export class ProviderRouter {
     }
 
     const live = this.gateway.getProvider(decision.providerId);
+    const liveIsPaid = live.metadata.locality !== "local" || live.metadata.costClass !== "free";
+    if (liveIsPaid && !this.isPaidAllowed()) {
+      throw new RouterError(
+        `Provider '${decision.providerId}' is blocked because allowPaidProviders is false`,
+        { details: { providerId: decision.providerId, allowPaidProviders: false } },
+      );
+    }
     const streamId = crypto.randomUUID();
     const internalAbort = new AbortController();
     this.activeStreams.set(streamId, internalAbort);
@@ -811,16 +818,21 @@ export class ProviderRouter {
       throw new RouterError(decision.reason, { details: { decision } });
     }
     const live = this.gateway.getProvider(decision.providerId);
+    const liveIsPaid = live.metadata.locality !== "local" || live.metadata.costClass !== "free";
+    if (liveIsPaid && !this.isPaidAllowed()) {
+      throw new RouterError(
+        `Provider '${decision.providerId}' is blocked because allowPaidProviders is false`,
+        { details: { providerId: decision.providerId, allowPaidProviders: false } },
+      );
+    }
     const startedMs = Date.now();
     try {
       let vectors: number[][];
-      if (live instanceof OllamaProvider) {
-        vectors = await live.generateEmbeddings(decision.model, inputs, opts?.signal);
-      } else if (live instanceof OpenAICompatibleProvider) {
+      if (typeof live.generateEmbeddings === "function") {
         vectors = await live.generateEmbeddings(decision.model, inputs, opts?.signal);
       } else {
         throw new RouterError(
-          `Provider '${decision.providerId}' does not support local embeddings endpoint`,
+          `Provider '${decision.providerId}' does not support embeddings endpoint`,
         );
       }
 

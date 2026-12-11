@@ -259,6 +259,7 @@ export class AgentGateway {
         const attemptStart = Date.now();
         const timeoutController = new AbortController();
         let timedOut = false;
+        let emittedChunk = false;
         const timer = setTimeout(() => {
           timedOut = true;
           timeoutController.abort();
@@ -267,22 +268,41 @@ export class AgentGateway {
         const onOuterAbort = () => timeoutController.abort();
         outerController.signal.addEventListener("abort", onOuterAbort, { once: true });
 
+        const trackedChunkCallback: ProviderStreamCallback | undefined = onChunk
+          ? (chunk) => {
+              if (chunk.type === "delta" || chunk.type === "tool_call") {
+                emittedChunk = true;
+              }
+              onChunk(chunk);
+            }
+          : undefined;
+
         try {
           const turnReq: ProviderTurnRequest = {
             ...request,
             signal: timeoutController.signal,
           };
           const response =
-            onChunk && typeof provider.streamInteraction === "function"
-              ? await provider.streamInteraction(turnReq, onChunk)
+            trackedChunkCallback && typeof provider.streamInteraction === "function"
+              ? await provider.streamInteraction(turnReq, trackedChunkCallback)
               : await (async () => {
                   const res = await provider.generateInteraction(turnReq);
-                  if (onChunk) {
+                  if (trackedChunkCallback) {
                     if (res.outputText.length > 0) {
-                      onChunk({ type: "delta", textDelta: res.outputText });
+                      trackedChunkCallback({ type: "delta", textDelta: res.outputText });
                     }
-                    onChunk({ type: "usage", usage: { ...res.usage } });
-                    onChunk({
+                    for (const tc of res.toolCalls) {
+                      trackedChunkCallback({
+                        type: "tool_call",
+                        toolCall: {
+                          id: tc.callId,
+                          name: tc.apiFunctionName,
+                          arguments: tc.rawArguments,
+                        },
+                      });
+                    }
+                    trackedChunkCallback({ type: "usage", usage: { ...res.usage } });
+                    trackedChunkCallback({
                       type: "done",
                       finishReason: res.toolCalls.length > 0 ? "tool_calls" : "stop",
                     });
@@ -298,47 +318,69 @@ export class AgentGateway {
           });
           return response;
         } catch (error) {
-          const wrappedError = timedOut
-            ? new AgentProviderError(`Agent interaction exceeded timeout of ${timeoutMs}ms`, {
+          const cancelledByCaller = outerController.signal.aborted;
+          const wrappedError = cancelledByCaller
+            ? new AgentProviderError("Agent interaction cancelled by abort signal", {
                 details: {
                   provider: provider.id,
                   model: request.model,
-                  normalizedCode: "TIMEOUT",
-                  timedOut: true,
-                  retryable: this.retryOnTimeout,
+                  normalizedCode: "CANCELLED",
+                  cancelled: true,
+                  retryable: false,
                 },
                 cause: error,
               })
-            : error;
+            : timedOut
+              ? new AgentProviderError(`Agent interaction exceeded timeout of ${timeoutMs}ms`, {
+                  details: {
+                    provider: provider.id,
+                    model: request.model,
+                    normalizedCode: "TIMEOUT",
+                    timedOut: true,
+                    retryable: this.retryOnTimeout,
+                  },
+                  cause: error,
+                })
+              : error;
 
           const norm = normalizeProviderError(wrappedError, provider.id, request.model);
           const retryAfterMs = extractRetryAfterMs(wrappedError) ?? norm.retryAfterMs;
 
-          this.onProviderOutcome?.({
-            providerId: provider.id,
-            model: request.model,
-            ok: false,
-            latencyMs: Date.now() - attemptStart,
-            retryAfterMs,
-            errorCode: norm.code,
-          });
-
-          if (
+          const canRetry =
             attempt < this.maxRetries &&
-            !outerController.signal.aborted &&
-            isRetryableError(wrappedError)
-          ) {
+            !cancelledByCaller &&
+            !emittedChunk &&
+            (isRetryableError(wrappedError) || norm.retryable) &&
+            !(timedOut && !this.retryOnTimeout);
+
+          if (canRetry) {
             attempt += 1;
             const delayMs = this.computeRetryDelayMs(attempt, retryAfterMs);
             await sleepWithSignal(delayMs, outerController.signal);
             continue;
           }
 
+          // Emit provider health outcome once per logical request, skipping non-health errors
+          if (
+            norm.code !== "CANCELLED" &&
+            norm.code !== "POLICY_DENIED" &&
+            norm.code !== "INVALID_REQUEST" &&
+            norm.code !== "CONTEXT_LENGTH"
+          ) {
+            this.onProviderOutcome?.({
+              providerId: provider.id,
+              model: request.model,
+              ok: false,
+              latencyMs: Date.now() - attemptStart,
+              retryAfterMs,
+              errorCode: norm.code,
+            });
+          }
+
           if (wrappedError instanceof AgentProviderError) {
             throw wrappedError;
           }
-          const msg = wrappedError instanceof Error ? wrappedError.message : String(wrappedError);
-          throw new AgentProviderError(msg, {
+          throw new AgentProviderError(norm.message, {
             details: {
               provider: provider.id,
               model: request.model,

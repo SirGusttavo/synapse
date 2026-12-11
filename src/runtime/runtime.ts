@@ -1138,6 +1138,12 @@ export class SynapseRuntime {
     const agentRegistry = new AgentRegistry({
       actorRegistry,
       repository: stage7Repository,
+      auditService,
+    });
+    // Invalidate provider & model health caches immediately whenever provider configuration or credentials change
+    eventBus.on("provider:updated", (cfg) => {
+      providerRegistry.invalidateHealth(cfg.id);
+      modelCatalog.health.reset(cfg.id);
     });
     const sharedContextBuilder = new ControlledSharedContextBuilder(contextBridge);
     const agentRuntime = new GovernedAgentRuntime({

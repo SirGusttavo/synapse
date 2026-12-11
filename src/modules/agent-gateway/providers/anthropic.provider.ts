@@ -54,41 +54,47 @@ interface AnthropicMessageResponse {
   error?: { type?: string; message?: string };
 }
 
-function serializeAnthropicMessages(
+/**
+ * Serializes SYNAPSE protocol steps into valid Anthropic Messages API payloads,
+ * strictly coalescing consecutive same-role turns (`model_output` + `function_call` ->
+ * one `assistant` content array; `user_input` + `function_result` -> one `user` content array)
+ * so multi-tool and text+tool turns satisfy Anthropic's alternating-role wire requirement.
+ */
+export function serializeAnthropicMessages(
   steps: readonly AgentProtocolStep[],
-): Array<{ role: "user" | "assistant"; content: unknown }> {
-  const messages: Array<{ role: "user" | "assistant"; content: unknown }> = [];
+): Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> {
+  const messages: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> =
+    [];
+
+  const pushBlock = (role: "user" | "assistant", block: Record<string, unknown>) => {
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(block);
+    } else {
+      messages.push({ role, content: [block] });
+    }
+  };
 
   for (const step of steps) {
     if (step.type === "user_input") {
       const text = step.content.map((b) => b.text).join("\n");
-      messages.push({ role: "user", content: text });
+      pushBlock("user", { type: "text", text });
     } else if (step.type === "model_output") {
       const text = step.content.map((b) => b.text).join("\n");
-      messages.push({ role: "assistant", content: text });
+      pushBlock("assistant", { type: "text", text });
     } else if (step.type === "function_call") {
-      messages.push({
-        role: "assistant",
-        content: [
-          {
-            type: "tool_use",
-            id: step.id,
-            name: step.name,
-            input: step.arguments,
-          },
-        ],
+      pushBlock("assistant", {
+        type: "tool_use",
+        id: step.id,
+        name: step.name,
+        input: step.arguments,
       });
     } else if (step.type === "function_result") {
-      messages.push({
-        role: "user",
-        content: [
-          {
-            type: "tool_result",
-            tool_use_id: step.call_id,
-            content: typeof step.result === "string" ? step.result : JSON.stringify(step.result),
-            is_error: step.is_error ?? false,
-          },
-        ],
+      pushBlock("user", {
+        type: "tool_result",
+        tool_use_id: step.call_id,
+        content: typeof step.result === "string" ? step.result : JSON.stringify(step.result),
+        is_error: step.is_error ?? false,
       });
     }
   }
@@ -159,6 +165,11 @@ export class AnthropicProvider implements IAgentProvider {
     return `${this.baseUrl}${clean}`;
   }
 
+  private composeSignal(signal?: AbortSignal): AbortSignal {
+    const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+    return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  }
+
   private buildHeaders(apiKey: string): Record<string, string> {
     return {
       "Content-Type": "application/json",
@@ -190,18 +201,18 @@ export class AnthropicProvider implements IAgentProvider {
     } catch {
       // Ignore body failure
     }
-    let detail = bodyText.slice(0, 400);
+    let rawDetail = bodyText;
     try {
       const parsed = JSON.parse(bodyText) as { error?: { message?: string } };
       if (parsed.error?.message) {
-        detail = parsed.error.message;
+        rawDetail = parsed.error.message;
       }
     } catch {
       // Plain text error body
     }
-    const message = redactText(
-      `Anthropic API HTTP ${res.status}: ${detail || res.statusText || "request failed"}`,
-    );
+    // Redact BEFORE slicing so secrets crossing the 400-char boundary are never leaked
+    const safeDetail = redactText(rawDetail).slice(0, 400);
+    const message = `Anthropic API HTTP ${res.status}: ${safeDetail || res.statusText || "request failed"}`;
     const classified = classifyHttpErrorCode(res.status, message);
     throw createNormalizedProviderError({
       code: classified.code,
@@ -268,17 +279,25 @@ export class AnthropicProvider implements IAgentProvider {
 
   public async listAvailableModels(signal?: AbortSignal): Promise<ModelCatalogEntry[]> {
     const apiKey = this.requireApiKey();
-    const res = await this.fetchFn(this.endpoint("/v1/models"), {
-      method: "GET",
-      headers: this.buildHeaders(apiKey),
-      signal: signal ?? AbortSignal.timeout(this.timeoutMs),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(this.endpoint("/v1/models"), {
+        method: "GET",
+        headers: this.buildHeaders(apiKey),
+        signal: this.composeSignal(signal),
+      });
+    } catch (error) {
+      throw createNormalizedProviderError(normalizeProviderError(error, this.id), error);
+    }
     if (!res.ok) {
       await this.handleErrorResponse(res);
     }
-    const payload = (await res.json()) as {
-      data?: Array<{ id?: string; display_name?: string }>;
-    };
+    let payload: { data?: Array<{ id?: string; display_name?: string }> };
+    try {
+      payload = (await res.json()) as { data?: Array<{ id?: string; display_name?: string }> };
+    } catch (error) {
+      throw createNormalizedProviderError(normalizeProviderError(error, this.id), error);
+    }
     const now = new Date().toISOString();
     return (payload.data ?? [])
       .filter((item): item is { id: string; display_name?: string } => typeof item.id === "string")
@@ -328,10 +347,12 @@ export class AnthropicProvider implements IAgentProvider {
     const body: Record<string, unknown> = {
       model: request.model,
       max_tokens: maxTokens,
-      system: request.systemInstruction,
       messages: serializeAnthropicMessages(request.steps),
       stream: false,
     };
+    if (request.systemInstruction.trim().length > 0) {
+      body.system = request.systemInstruction;
+    }
     if (request.tools.length > 0) {
       body.tools = request.tools.map((tool) => ({
         name: tool.name,
@@ -346,7 +367,7 @@ export class AnthropicProvider implements IAgentProvider {
         method: "POST",
         headers: this.buildHeaders(apiKey),
         body: JSON.stringify(body),
-        signal: request.signal ?? AbortSignal.timeout(this.timeoutMs),
+        signal: this.composeSignal(request.signal),
       });
     } catch (error) {
       throw createNormalizedProviderError(
@@ -359,7 +380,16 @@ export class AnthropicProvider implements IAgentProvider {
       await this.handleErrorResponse(res, request.model);
     }
 
-    const data = (await res.json()) as AnthropicMessageResponse;
+    let data: AnthropicMessageResponse;
+    try {
+      data = (await res.json()) as AnthropicMessageResponse;
+    } catch (error) {
+      throw createNormalizedProviderError(
+        normalizeProviderError(error, this.id, request.model),
+        error,
+      );
+    }
+
     const textParts: string[] = [];
     const toolCalls: ProviderToolCallRequest[] = [];
     const outputSteps: AgentProtocolStep[] = [];
@@ -408,10 +438,12 @@ export class AnthropicProvider implements IAgentProvider {
     const body: Record<string, unknown> = {
       model: request.model,
       max_tokens: maxTokens,
-      system: request.systemInstruction,
       messages: serializeAnthropicMessages(request.steps),
       stream: true,
     };
+    if (request.systemInstruction.trim().length > 0) {
+      body.system = request.systemInstruction;
+    }
     if (request.tools.length > 0) {
       body.tools = request.tools.map((tool) => ({
         name: tool.name,
@@ -426,7 +458,7 @@ export class AnthropicProvider implements IAgentProvider {
         method: "POST",
         headers: this.buildHeaders(apiKey),
         body: JSON.stringify(body),
-        signal: request.signal ?? AbortSignal.timeout(this.timeoutMs),
+        signal: this.composeSignal(request.signal),
       });
     } catch (error) {
       throw createNormalizedProviderError(
@@ -453,8 +485,85 @@ export class AnthropicProvider implements IAgentProvider {
     let buffer = "";
     let interactionId: string = crypto.randomUUID();
     let outputText = "";
+    let stopReason: string | undefined;
     const toolBuilders = new Map<number, { id: string; name: string; argsRaw: string }>();
     const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0 };
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr) return;
+
+      let event: {
+        type?: string;
+        index?: number;
+        error?: { type?: string; message?: string };
+        message?: { id?: string; usage?: { input_tokens?: number } };
+        content_block?: { type?: string; id?: string; name?: string };
+        delta?: { type?: string; text?: string; partial_json?: string; stop_reason?: string };
+        usage?: { output_tokens?: number };
+      };
+      try {
+        event = JSON.parse(dataStr);
+      } catch {
+        return;
+      }
+
+      // Anthropic delivers mid-stream overloaded/rate-limit errors as HTTP 200 SSE `error` frames
+      if (event.type === "error") {
+        const errType = event.error?.type ?? "api_error";
+        const errMsg = redactText(event.error?.message ?? "Anthropic stream error").slice(0, 400);
+        const isRateLimit = /rate_limit/i.test(errType);
+        const isOverloaded = /overloaded|api_error/i.test(errType);
+        throw createNormalizedProviderError({
+          code: isRateLimit
+            ? "RATE_LIMITED"
+            : isOverloaded
+              ? "PROVIDER_UNAVAILABLE"
+              : "INVALID_REQUEST",
+          message: `Anthropic stream error (${errType}): ${errMsg}`,
+          providerId: this.id,
+          model: request.model,
+          retryable: isRateLimit || isOverloaded,
+        });
+      }
+
+      if (event.type === "message_start" && event.message) {
+        if (event.message.id) interactionId = event.message.id;
+        if (event.message.usage?.input_tokens !== undefined) {
+          usage.inputTokens = event.message.usage.input_tokens;
+        }
+      } else if (event.type === "content_block_start" && event.content_block?.type === "tool_use") {
+        toolBuilders.set(event.index ?? 0, {
+          id: event.content_block.id || crypto.randomUUID(),
+          name: event.content_block.name ?? "",
+          argsRaw: "",
+        });
+      } else if (event.type === "content_block_delta" && event.delta) {
+        if (event.delta.type === "text_delta" && event.delta.text) {
+          outputText += event.delta.text;
+          onChunk({ type: "delta", textDelta: event.delta.text });
+        } else if (
+          event.delta.type === "input_json_delta" &&
+          event.delta.partial_json !== undefined
+        ) {
+          const builder = toolBuilders.get(event.index ?? 0);
+          if (builder) {
+            builder.argsRaw += event.delta.partial_json;
+          }
+        }
+      } else if (event.type === "message_delta") {
+        if (event.delta?.stop_reason) {
+          stopReason = event.delta.stop_reason;
+        }
+        if (event.usage?.output_tokens !== undefined) {
+          usage.outputTokens = event.usage.output_tokens;
+          usage.totalTokens = usage.inputTokens + usage.outputTokens;
+          onChunk({ type: "usage", usage: { ...usage } });
+        }
+      }
+    };
 
     try {
       while (true) {
@@ -463,62 +572,27 @@ export class AnthropicProvider implements IAgentProvider {
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
-
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith("data:")) continue;
-          const dataStr = line.slice(5).trim();
-          if (!dataStr) continue;
-          try {
-            const event = JSON.parse(dataStr) as {
-              type?: string;
-              index?: number;
-              message?: { id?: string; usage?: { input_tokens?: number } };
-              content_block?: { type?: string; id?: string; name?: string };
-              delta?: { type?: string; text?: string; partial_json?: string };
-              usage?: { output_tokens?: number };
-            };
-
-            if (event.type === "message_start" && event.message) {
-              if (event.message.id) interactionId = event.message.id;
-              if (event.message.usage?.input_tokens !== undefined) {
-                usage.inputTokens = event.message.usage.input_tokens;
-              }
-            } else if (
-              event.type === "content_block_start" &&
-              event.content_block?.type === "tool_use"
-            ) {
-              toolBuilders.set(event.index ?? 0, {
-                id: event.content_block.id || crypto.randomUUID(),
-                name: event.content_block.name ?? "",
-                argsRaw: "",
-              });
-            } else if (event.type === "content_block_delta" && event.delta) {
-              if (event.delta.type === "text_delta" && event.delta.text) {
-                outputText += event.delta.text;
-                onChunk({ type: "delta", textDelta: event.delta.text });
-              } else if (
-                event.delta.type === "input_json_delta" &&
-                event.delta.partial_json !== undefined
-              ) {
-                const builder = toolBuilders.get(event.index ?? 0);
-                if (builder) {
-                  builder.argsRaw += event.delta.partial_json;
-                }
-              }
-            } else if (event.type === "message_delta" && event.usage?.output_tokens !== undefined) {
-              usage.outputTokens = event.usage.output_tokens;
-              usage.totalTokens = usage.inputTokens + usage.outputTokens;
-              onChunk({ type: "usage", usage: { ...usage } });
-            }
-          } catch {
-            // Skip non-JSON SSE lines
-          }
+          processLine(rawLine);
         }
       }
+      // Flush trailing multi-byte UTF-8 and final SSE frame without trailing newline
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        for (const rawLine of buffer.split("\n")) {
+          processLine(rawLine);
+        }
+      }
+    } catch (error) {
+      throw createNormalizedProviderError(
+        normalizeProviderError(error, this.id, request.model),
+        error,
+      );
     } finally {
       reader.releaseLock();
     }
+
+    usage.totalTokens = usage.inputTokens + usage.outputTokens;
 
     const toolCalls: ProviderToolCallRequest[] = [];
     const outputSteps: AgentProtocolStep[] = [];
@@ -528,13 +602,29 @@ export class AnthropicProvider implements IAgentProvider {
     for (const [, builder] of [...toolBuilders.entries()].sort((a, b) => a[0] - b[0])) {
       if (!builder.name) continue;
       let args: Record<string, unknown> = {};
-      try {
-        const parsed: unknown = builder.argsRaw ? JSON.parse(builder.argsRaw) : {};
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          args = parsed as Record<string, unknown>;
+      if (builder.argsRaw.trim().length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(builder.argsRaw);
+        } catch {
+          throw createNormalizedProviderError({
+            code: "INVALID_REQUEST",
+            message: `Anthropic returned malformed JSON arguments for tool '${builder.name}'`,
+            providerId: this.id,
+            model: request.model,
+            retryable: false,
+          });
         }
-      } catch {
-        args = {};
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          throw createNormalizedProviderError({
+            code: "INVALID_REQUEST",
+            message: `Anthropic returned non-object JSON arguments for tool '${builder.name}'`,
+            providerId: this.id,
+            model: request.model,
+            retryable: false,
+          });
+        }
+        args = parsed as Record<string, unknown>;
       }
       toolCalls.push({ callId: builder.id, apiFunctionName: builder.name, rawArguments: args });
       outputSteps.push({
@@ -549,7 +639,10 @@ export class AnthropicProvider implements IAgentProvider {
       });
     }
 
-    onChunk({ type: "done", finishReason: toolCalls.length > 0 ? "tool_use" : "end_turn" });
+    onChunk({
+      type: "done",
+      finishReason: stopReason ?? (toolCalls.length > 0 ? "tool_use" : "end_turn"),
+    });
 
     return {
       interactionId,

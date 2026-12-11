@@ -30,43 +30,61 @@ export function parseRetryAfterMs(headerValue: string | null | undefined): numbe
   return undefined;
 }
 
+/**
+ * Prioritizes authoritative HTTP status buckets (401/403, 429, 5xx including 504/529, 408, 400/422)
+ * BEFORE free-text regex matching so e.g. HTTP 504 Gateway Timeout is classified as retryable
+ * PROVIDER_UNAVAILABLE instead of non-retryable TIMEOUT.
+ */
 export function classifyHttpErrorCode(
   httpStatus: number | undefined,
   message: string,
 ): { code: NormalizedProviderErrorCode; retryable: boolean } {
   const lower = message.toLowerCase();
 
-  if (
-    httpStatus === 401 ||
-    httpStatus === 403 ||
-    /invalid api key|unauthorized|forbidden/.test(lower)
-  ) {
+  // 1. Authoritative HTTP status classification first
+  if (httpStatus === 401 || httpStatus === 403) {
     return { code: "AUTH_FAILED", retryable: false };
   }
-  if (
-    httpStatus === 429 ||
-    /rate.?limit|too many requests|quota exceeded|resource_exhausted/.test(lower)
-  ) {
+  if (httpStatus === 429) {
     return { code: "RATE_LIMITED", retryable: true };
   }
-  if (httpStatus === 408 || /timed?\s*out|timeout|deadline exceeded/.test(lower)) {
+  if (httpStatus !== undefined && httpStatus >= 500) {
+    return { code: "PROVIDER_UNAVAILABLE", retryable: true };
+  }
+  if (httpStatus === 408) {
     return { code: "TIMEOUT", retryable: false };
+  }
+  if (httpStatus === 400 || httpStatus === 422) {
+    if (
+      /context.?length|maximum context|too many tokens|prompt is too long|token limit/.test(lower)
+    ) {
+      return { code: "CONTEXT_LENGTH", retryable: false };
+    }
+    return { code: "INVALID_REQUEST", retryable: false };
+  }
+
+  // 2. Fallback message heuristics when no HTTP status code is present
+  if (/invalid api key|unauthorized|forbidden/.test(lower)) {
+    return { code: "AUTH_FAILED", retryable: false };
+  }
+  if (/rate.?limit|too many requests|quota exceeded|resource_exhausted/.test(lower)) {
+    return { code: "RATE_LIMITED", retryable: true };
   }
   if (/abort|cancel/.test(lower)) {
     return { code: "CANCELLED", retryable: false };
+  }
+  if (/timed?\s*out|timeout|deadline exceeded/.test(lower)) {
+    return { code: "TIMEOUT", retryable: false };
   }
   if (
     /context.?length|maximum context|too many tokens|prompt is too long|token limit/.test(lower)
   ) {
     return { code: "CONTEXT_LENGTH", retryable: false };
   }
-  if (httpStatus === 400 || httpStatus === 422 || /invalid request|bad request/.test(lower)) {
+  if (/invalid request|bad request/.test(lower)) {
     return { code: "INVALID_REQUEST", retryable: false };
   }
-  if (
-    (httpStatus !== undefined && httpStatus >= 500) ||
-    /overloaded|service unavailable|bad gateway|internal server error/.test(lower)
-  ) {
+  if (/overloaded|service unavailable|bad gateway|internal server error/.test(lower)) {
     return { code: "PROVIDER_UNAVAILABLE", retryable: true };
   }
   if (
@@ -104,7 +122,9 @@ export function normalizeProviderError(
         ? details.httpStatus
         : typeof details.status === "number"
           ? details.status
-          : undefined;
+          : typeof details.statusCode === "number"
+            ? details.statusCode
+            : undefined;
     const retryAfterMs =
       typeof details.retryAfterMs === "number" ? details.retryAfterMs : undefined;
     const sanitized = redactText(error.message);
@@ -116,6 +136,28 @@ export function normalizeProviderError(
         model: model ?? (typeof details.model === "string" ? details.model : undefined),
         httpStatus,
         retryable: details.retryable === true,
+        retryAfterMs,
+      };
+    }
+    if (details.timedOut === true) {
+      return {
+        code: "TIMEOUT",
+        message: sanitized,
+        providerId,
+        model: model ?? (typeof details.model === "string" ? details.model : undefined),
+        httpStatus,
+        retryable: details.retryable === true,
+        retryAfterMs,
+      };
+    }
+    if (details.aborted === true || details.cancelled === true) {
+      return {
+        code: "CANCELLED",
+        message: sanitized,
+        providerId,
+        model: model ?? (typeof details.model === "string" ? details.model : undefined),
+        httpStatus,
+        retryable: false,
         retryAfterMs,
       };
     }
@@ -136,8 +178,14 @@ export function normalizeProviderError(
   const statusFromProp =
     typeof error === "object" && error !== null && "status" in error
       ? Number((error as { status: unknown }).status)
-      : undefined;
-  const statusMatch = /\b(400|401|403|404|408|422|429|500|502|503|504|529)\b/.exec(sanitized);
+      : typeof error === "object" && error !== null && "statusCode" in error
+        ? Number((error as { statusCode: unknown }).statusCode)
+        : undefined;
+  // Anchor HTTP status extraction to explicit HTTP/status contexts so arbitrary numbers (e.g. "limit 500") are not misclassified
+  const statusMatch =
+    /\b(?:http|status(?:\s*code)?)\s*[:=]?\s*(400|401|403|404|408|422|429|500|502|503|504|529)\b/i.exec(
+      sanitized,
+    );
   const httpStatus =
     statusFromProp !== undefined && Number.isFinite(statusFromProp)
       ? statusFromProp

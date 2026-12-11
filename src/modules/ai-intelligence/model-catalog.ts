@@ -385,6 +385,15 @@ export class ModelHealthTracker {
     retryAfterMs?: number,
   ): ModelHealthRecord {
     const prev = this.get(providerId, modelId);
+    if (
+      errorCode === "CANCELLED" ||
+      errorCode === "POLICY_DENIED" ||
+      errorCode === "INVALID_REQUEST" ||
+      errorCode === "CONTEXT_LENGTH"
+    ) {
+      return prev;
+    }
+
     const consecutiveFailures = prev.consecutiveFailures + 1;
     const now = Date.now();
     let status: ModelHealthRecord["status"] = "DEGRADED";
@@ -395,6 +404,7 @@ export class ModelHealthTracker {
       cooldownUntil = new Date(now + Math.max(1_000, retryAfterMs ?? 15_000)).toISOString();
     } else if (errorCode === "AUTH_FAILED") {
       status = "UNAVAILABLE";
+      cooldownUntil = new Date(now + this.cooldownMs).toISOString();
     } else if (consecutiveFailures >= 3) {
       status = "COOLDOWN";
       cooldownUntil = new Date(now + this.cooldownMs).toISOString();
@@ -415,6 +425,23 @@ export class ModelHealthTracker {
     };
     this.health.set(this.key(providerId, modelId), next);
     return next;
+  }
+
+  public reset(providerId?: string, modelId?: string): void {
+    if (providerId && modelId) {
+      this.health.delete(this.key(providerId, modelId));
+      return;
+    }
+    if (providerId) {
+      const prefix = `${providerId}::`;
+      for (const k of this.health.keys()) {
+        if (k.startsWith(prefix)) {
+          this.health.delete(k);
+        }
+      }
+      return;
+    }
+    this.health.clear();
   }
 
   public listAll(): ModelHealthRecord[] {
@@ -502,7 +529,7 @@ export class ModelCatalog {
 
   /**
    * Discovers models from live providers via ProviderRegistry without overwriting
-   * explicit USER_OVERRIDE catalog entries or verified pricing.
+   * explicit USER_OVERRIDE catalog entries, curated CATALOG_DEFAULT metadata, or verified pricing.
    */
   public async syncFromProviderRegistry(
     providerRegistry: ProviderRegistry,
@@ -519,12 +546,32 @@ export class ModelCatalog {
         const merged: ModelCatalogEntry = existing
           ? {
               ...model,
+              qualityTier:
+                existing.source === "CATALOG_DEFAULT" ? existing.qualityTier : model.qualityTier,
+              speedTier:
+                existing.source === "CATALOG_DEFAULT" ? existing.speedTier : model.speedTier,
+              enabled: existing.enabled,
+              deprecated: existing.deprecated,
               pricing: existing.pricing.verified ? existing.pricing : model.pricing,
               capabilities: {
                 ...model.capabilities,
+                supportsReasoning:
+                  existing.source === "CATALOG_DEFAULT"
+                    ? existing.capabilities.supportsReasoning
+                    : model.capabilities.supportsReasoning,
+                supportsVision:
+                  existing.source === "CATALOG_DEFAULT"
+                    ? existing.capabilities.supportsVision
+                    : model.capabilities.supportsVision,
+                supportsAudio:
+                  existing.source === "CATALOG_DEFAULT"
+                    ? existing.capabilities.supportsAudio
+                    : model.capabilities.supportsAudio,
                 contextWindowTokens:
                   model.capabilities.contextWindowTokens ??
                   existing.capabilities.contextWindowTokens,
+                maxOutputTokens:
+                  model.capabilities.maxOutputTokens ?? existing.capabilities.maxOutputTokens,
               },
             }
           : model;

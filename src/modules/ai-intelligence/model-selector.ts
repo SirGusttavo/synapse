@@ -31,8 +31,13 @@ export function estimateCostForModel(
   model: ModelCatalogEntry,
   inputTokens: number,
   outputTokens: number,
+  isTrulyLocalOverride?: boolean,
 ): { estimatedCostUsd: number | null; costStatus: CostClassification } {
-  if (!model.isPaid && model.privacyClass === "LOCAL_PRIVATE") {
+  const isTrulyLocal =
+    isTrulyLocalOverride !== undefined
+      ? isTrulyLocalOverride
+      : !model.isPaid && model.privacyClass === "LOCAL_PRIVATE";
+  if (isTrulyLocal) {
     return { estimatedCostUsd: 0, costStatus: "FREE_LOCAL" };
   }
   if (
@@ -64,6 +69,7 @@ interface ScoredCandidate {
   score: number;
   estimatedCostUsd: number | null;
   costStatus: CostClassification;
+  providerIsPaid: boolean;
   reason: string;
 }
 
@@ -153,10 +159,12 @@ export class ModelSelector {
         continue;
       }
 
-      if (
-        (criteria.mode === "PRIVACY_FIRST" || criteria.privacyRequired) &&
-        model.privacyClass !== "LOCAL_PRIVATE"
-      ) {
+      const isTrulyLocal =
+        model.privacyClass === "LOCAL_PRIVATE" &&
+        liveProvider.metadata.locality === "local" &&
+        !providerIsPaid;
+
+      if ((criteria.mode === "PRIVACY_FIRST" || criteria.privacyRequired) && !isTrulyLocal) {
         blockedByPolicy = true;
         evaluations.push({
           providerId: model.providerId,
@@ -214,20 +222,30 @@ export class ModelSelector {
         model,
         inputTokens,
         outputTokens,
+        isTrulyLocal,
       );
-      if (
-        criteria.maxEstimatedCostUsd !== undefined &&
-        estimatedCostUsd !== null &&
-        estimatedCostUsd > criteria.maxEstimatedCostUsd
-      ) {
-        evaluations.push({
-          providerId: model.providerId,
-          modelId: model.id,
-          eligible: false,
-          score: -1,
-          reason: `estimated_cost_exceeds_budget(${estimatedCostUsd}>${criteria.maxEstimatedCostUsd})`,
-        });
-        continue;
+      if (criteria.maxEstimatedCostUsd !== undefined) {
+        if (estimatedCostUsd !== null && estimatedCostUsd > criteria.maxEstimatedCostUsd) {
+          evaluations.push({
+            providerId: model.providerId,
+            modelId: model.id,
+            eligible: false,
+            score: -1,
+            reason: `estimated_cost_exceeds_budget(${estimatedCostUsd}>${criteria.maxEstimatedCostUsd})`,
+          });
+          continue;
+        }
+        // Fail-closed: an explicit USD budget must not be bypassed by a paid/cloud model with UNKNOWN pricing
+        if (providerIsPaid && (estimatedCostUsd === null || costStatus === "UNKNOWN")) {
+          evaluations.push({
+            providerId: model.providerId,
+            modelId: model.id,
+            eligible: false,
+            score: -1,
+            reason: "unknown_cost_blocked_by_usd_budget",
+          });
+          continue;
+        }
       }
 
       const { score, reason } = this.scoreModel(
@@ -236,8 +254,9 @@ export class ModelSelector {
         modelHealth,
         estimatedCostUsd,
         costStatus,
+        isTrulyLocal,
       );
-      eligible.push({ model, score, estimatedCostUsd, costStatus, reason });
+      eligible.push({ model, score, estimatedCostUsd, costStatus, providerIsPaid, reason });
       evaluations.push({
         providerId: model.providerId,
         modelId: model.id,
@@ -281,12 +300,16 @@ export class ModelSelector {
     if (criteria.requireVision && !caps.supportsVision) {
       return "missing_vision";
     }
+    const requiredContext = Math.max(
+      criteria.minContextTokens ?? 0,
+      criteria.estimatedInputTokens ?? 0,
+    );
     if (
-      criteria.minContextTokens !== undefined &&
+      requiredContext > 0 &&
       caps.contextWindowTokens !== null &&
-      caps.contextWindowTokens < criteria.minContextTokens
+      caps.contextWindowTokens < requiredContext
     ) {
-      return `context_window_too_small(${caps.contextWindowTokens}<${criteria.minContextTokens})`;
+      return `context_window_too_small(${caps.contextWindowTokens}<${requiredContext})`;
     }
     if (
       criteria.maxLatencyMs !== undefined &&
@@ -304,10 +327,10 @@ export class ModelSelector {
     health: ModelHealthRecord,
     estimatedCostUsd: number | null,
     costStatus: CostClassification,
+    isLocal: boolean,
   ): { score: number; reason: string } {
     const q = QUALITY_RANK[model.qualityTier];
     const s = SPEED_RANK[model.speedTier];
-    const isLocal = model.privacyClass === "LOCAL_PRIVATE" && !model.isPaid;
     const healthPenalty = health.status === "DEGRADED" ? -25 : 0;
     const latencyBonus =
       health.averageLatencyMs !== null
@@ -361,10 +384,11 @@ export class ModelSelector {
         if (costStatus === "FREE_LOCAL") {
           costScore = 400;
         } else if (costStatus === "KNOWN" && estimatedCostUsd !== null) {
-          costScore = Math.max(50, Math.round(300 - estimatedCostUsd * 10_000));
+          // Strictly monotonic hyperbolic decay across all positive USD costs
+          costScore = Math.round((300 / (1 + estimatedCostUsd * 100)) * 100) / 100;
         } else {
-          // Unknown cloud cost scored conservatively below known cheap models
-          costScore = 20;
+          // Unknown cloud pricing strictly ranks below all verified-cost candidates
+          costScore = -100;
         }
         return {
           score: costScore + q * 15 + s * 10 + healthPenalty,
@@ -427,7 +451,7 @@ export class ModelFallbackEngine {
     decision: ModelRoutingDecision,
     errorCode: NormalizedProviderErrorCode,
     attemptedKeys: ReadonlySet<string>,
-    failedProviderId?: string,
+    failedProviderIds?: string | ReadonlySet<string>,
   ): { providerId: string; modelId: string } | null {
     if (decision.mode === "MANUAL") {
       return null;
@@ -435,16 +459,21 @@ export class ModelFallbackEngine {
     if (!ModelFallbackEngine.FALLBACK_ELIGIBLE_ERRORS.has(errorCode)) {
       return null;
     }
-    const skipSameProvider =
-      failedProviderId !== undefined &&
-      (errorCode === "RATE_LIMITED" ||
-        errorCode === "PROVIDER_UNAVAILABLE" ||
-        errorCode === "NETWORK");
+    const skipProviders =
+      failedProviderIds === undefined
+        ? null
+        : typeof failedProviderIds === "string"
+          ? errorCode === "RATE_LIMITED" ||
+            errorCode === "PROVIDER_UNAVAILABLE" ||
+            errorCode === "NETWORK"
+            ? new Set([failedProviderIds])
+            : null
+          : failedProviderIds;
 
     for (const candidate of decision.fallbackChain) {
       const k = `${candidate.providerId}::${candidate.modelId}`;
       if (attemptedKeys.has(k)) continue;
-      if (skipSameProvider && candidate.providerId === failedProviderId) continue;
+      if (skipProviders?.has(candidate.providerId)) continue;
       return candidate;
     }
     return null;
@@ -473,13 +502,18 @@ export class ModelRouter {
     this.fallbackEngine = new ModelFallbackEngine();
   }
 
-  public route(criteria: ModelSelectionCriteria): ModelRoutingDecision {
+  public route(
+    criteria: ModelSelectionCriteria,
+    opts?: { emitEvent?: boolean },
+  ): ModelRoutingDecision {
     const decidedAt = new Date().toISOString();
     const { eligible, evaluations, blockedByPolicy } = this.selector.evaluateCandidates(criteria);
 
     if (eligible.length === 0) {
       const decision: ModelRoutingDecision = {
         decisionId: crypto.randomUUID(),
+        projectId: criteria.projectId ?? null,
+        workOrderId: criteria.workOrderId ?? null,
         selected: false,
         providerId: null,
         modelId: null,
@@ -500,7 +534,9 @@ export class ModelRouter {
         deterministicFallback: true,
         decidedAt,
       };
-      this.eventBus?.emit("ai:routed", decision);
+      if (opts?.emitEvent !== false) {
+        this.eventBus?.emit("ai:routed", decision);
+      }
       return decision;
     }
 
@@ -519,6 +555,8 @@ export class ModelRouter {
 
     const decision: ModelRoutingDecision = {
       decisionId: crypto.randomUUID(),
+      projectId: criteria.projectId ?? null,
+      workOrderId: criteria.workOrderId ?? null,
       selected: true,
       providerId: winner.model.providerId,
       modelId: winner.model.id,
@@ -526,7 +564,7 @@ export class ModelRouter {
       mode: criteria.mode,
       profile: criteria.profile,
       locality,
-      isPaid: winner.model.isPaid,
+      isPaid: winner.providerIsPaid,
       estimatedInputTokens: criteria.estimatedInputTokens ?? 0,
       estimatedCostUsd: winner.estimatedCostUsd,
       costStatus: winner.costStatus,
@@ -538,7 +576,9 @@ export class ModelRouter {
       decidedAt,
     };
 
-    this.eventBus?.emit("ai:routed", decision);
+    if (opts?.emitEvent !== false) {
+      this.eventBus?.emit("ai:routed", decision);
+    }
     return decision;
   }
 }

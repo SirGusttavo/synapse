@@ -1,6 +1,12 @@
 import crypto from "node:crypto";
 import { z } from "zod";
-import { PolicyDeniedError, ValidationError } from "../../kernel/errors.js";
+import {
+  ApprovalDeniedError,
+  IdentityError,
+  PolicyDeniedError,
+  ResourceLimitError,
+  ValidationError,
+} from "../../kernel/errors.js";
 import type {
   AgentRole,
   ExecutionBudgetConfig,
@@ -267,7 +273,10 @@ export class MultiAgentOrchestrator {
 
   private readonly inMemoryRuns = new Map<string, OrchestrationRunRecord>();
   private readonly inMemoryCheckpoints = new Map<string, OrchestrationCheckpointRecord[]>();
-  private readonly activeRunControllers = new Map<string, AbortController>();
+  private readonly activeRunControllers = new Map<
+    string,
+    { controller: AbortController; cancelled: boolean }
+  >();
 
   constructor(options: MultiAgentOrchestratorOptions) {
     this.agentRegistry = options.agentRegistry;
@@ -302,25 +311,45 @@ export class MultiAgentOrchestrator {
     if (filter?.projectId) runs = runs.filter((r) => r.projectId === filter.projectId);
     if (filter?.workOrderId) runs = runs.filter((r) => r.workOrderId === filter.workOrderId);
     if (filter?.status) runs = runs.filter((r) => r.status === filter.status);
-    return runs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const sorted = runs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return filter?.limit !== undefined ? sorted.slice(0, Math.max(1, filter.limit)) : sorted;
   }
 
   public listCheckpoints(runId: string): OrchestrationCheckpointRecord[] {
     return this.repository?.listCheckpoints(runId) ?? this.inMemoryCheckpoints.get(runId) ?? [];
   }
 
-  public cancelRun(runId: string, reason = "Cancelled by operator"): OrchestrationRunRecord {
+  public cancelRun(
+    runId: string,
+    reason = "Cancelled by operator",
+    actorId?: string,
+  ): OrchestrationRunRecord {
     const run = this.getRun(runId);
     if (!run) {
       throw new ValidationError(`Orchestration run '${runId}' not found`);
     }
-
-    const controller = this.activeRunControllers.get(runId);
-    if (controller) {
-      controller.abort(new Error(reason));
+    if (run.status === "COMPLETED" || run.status === "FAILED" || run.status === "CANCELLED") {
+      throw new ValidationError(
+        `Orchestration run '${runId}' is already in terminal state '${run.status}'`,
+      );
     }
 
+    const active = this.activeRunControllers.get(runId);
+    if (active) {
+      active.cancelled = true;
+      active.controller.abort(new Error(reason));
+    }
+
+    return this.finalizeCancelledRun(run, reason, actorId);
+  }
+
+  private finalizeCancelledRun(
+    run: OrchestrationRunRecord,
+    reason: string,
+    actorId?: string,
+  ): OrchestrationRunRecord {
     const now = new Date().toISOString();
+    const safeReason = redactText(reason);
     for (const node of run.nodes) {
       if (
         node.status === "PENDING" ||
@@ -329,7 +358,7 @@ export class MultiAgentOrchestrator {
         node.status === "WAITING_APPROVAL"
       ) {
         node.status = "CANCELLED";
-        node.error = redactText(reason);
+        node.error = safeReason;
         node.completedAt = now;
         this.saveCheckpoint({
           id: crypto.randomUUID(),
@@ -338,7 +367,7 @@ export class MultiAgentOrchestrator {
           state: "CANCELLED",
           idempotencyKey: `${run.id}:${node.key}:cancelled:${node.attemptCount}`,
           outputDigest: null,
-          outputSummary: redactText(reason),
+          outputSummary: safeReason,
           attemptNumber: Math.max(1, node.attemptCount),
           createdAt: now,
         });
@@ -351,7 +380,7 @@ export class MultiAgentOrchestrator {
     this.persistRun(run);
     this.auditService?.record({
       taskId: `orch-${run.id.slice(0, 12)}`,
-      actor: "human-owner",
+      actor: actorId ?? "operator-local",
       operation: "orchestration.cancel",
       category: "system",
       workingDirectory: ".",
@@ -361,7 +390,7 @@ export class MultiAgentOrchestrator {
       status: "CANCELLED",
       exitCode: 0,
       durationMs: 0,
-      input: { runId: run.id, workOrderId: run.workOrderId, reason: redactText(reason) },
+      input: { runId: run.id, workOrderId: run.workOrderId, reason: safeReason },
     });
     return run;
   }
@@ -371,6 +400,7 @@ export class MultiAgentOrchestrator {
     opts?: {
       signal?: AbortSignal;
       budget?: ExecutionBudgetConfig;
+      initiatedBy?: string;
     },
   ): Promise<OrchestrationRunRecord> {
     const parsed = StartOrchestrationInputSchema.safeParse(rawInput);
@@ -404,26 +434,42 @@ export class MultiAgentOrchestrator {
     const classification = classifyObjective(input.objective);
     const strategy = input.strategy ?? classification.recommendedStrategy;
 
-    // Respect existing AutonomyGovernance for OBSERVE mode on mutating intents
-    if (
-      this.autonomyGovernance &&
-      input.autonomyLevel === "OBSERVE" &&
-      classification.hasMutatingIntent
-    ) {
-      this.autonomyGovernance.evaluate("OBSERVE", "EXECUTE_WORKSPACE_MUTATION");
-    }
-
     // 4. Build and validate DAG nodes (cycles, maxAgents, maxHandoffDepth)
     const nodes = input.customNodes
       ? this.buildCustomNodes(input.customNodes)
       : this.decomposeObjective(input.objective, strategy, classification.hasMutatingIntent);
 
-    // Autonomy guardrail: in OBSERVE/ASSIST/SUPERVISED, any node with side effects MUST require human approval
+    // Server-side mutating-intent classification across ALL strategies and customNodes
     for (const node of nodes) {
-      if (node.hasSideEffects && input.autonomyLevel !== "AUTONOMOUS") {
-        node.requiresHumanApproval = true;
+      if (node.assignedRole !== "REVIEWER" && MUTATING_OBJECTIVE_PATTERN.test(node.objective)) {
+        node.hasSideEffects = true;
       }
-      // Even in AUTONOMOUS, mutating workspace side effects remain governed by ApprovalCenter
+    }
+    if (classification.hasMutatingIntent && !nodes.some((n) => n.hasSideEffects)) {
+      const targetNode =
+        nodes.find((n) => n.assignedRole === "DEVELOPER") ??
+        nodes.find((n) => n.assignedRole === "ANALYST") ??
+        nodes.find((n) => n.assignedRole !== "REVIEWER");
+      if (targetNode) {
+        targetNode.hasSideEffects = true;
+      }
+    }
+
+    // Enforce OBSERVE autonomy policy (fail-closed — throws PolicyDeniedError)
+    const hasMutatingWork = classification.hasMutatingIntent || nodes.some((n) => n.hasSideEffects);
+    if (input.autonomyLevel === "OBSERVE" && hasMutatingWork) {
+      if (this.autonomyGovernance) {
+        this.autonomyGovernance.assertAllowed("OBSERVE", "EXECUTE_WORKSPACE_MUTATION");
+      } else {
+        throw new PolicyDeniedError(
+          "Mutating orchestration objectives are prohibited in OBSERVE autonomy mode",
+          { details: { autonomyLevel: "OBSERVE", projectId: project.id } },
+        );
+      }
+    }
+
+    // Autonomy guardrail: any node with side effects MUST require human approval in ApprovalCenter
+    for (const node of nodes) {
       if (node.hasSideEffects) {
         node.requiresHumanApproval = true;
       }
@@ -441,6 +487,16 @@ export class MultiAgentOrchestrator {
       if (existingOrder.projectId !== project.id) {
         throw new PolicyDeniedError(
           `WorkOrder '${workOrderId}' belongs to another project ('${existingOrder.projectId}') and cannot be used in project '${project.id}'`,
+        );
+      }
+      if (
+        existingOrder.status === "CLOSED" ||
+        existingOrder.status === "CANCELLED" ||
+        existingOrder.status === "APPROVED" ||
+        existingOrder.status === "ESCALATED_TO_HUMAN"
+      ) {
+        throw new ValidationError(
+          `WorkOrder '${workOrderId}' is in non-executable status '${existingOrder.status}'`,
         );
       }
     } else {
@@ -519,6 +575,7 @@ export class MultiAgentOrchestrator {
       continueOnPartialFailure: input.continueOnPartialFailure,
       budget: opts?.budget ?? input.budget,
       signal: opts?.signal,
+      initiatedBy: opts?.initiatedBy,
     });
   }
 
@@ -531,17 +588,20 @@ export class MultiAgentOrchestrator {
     opts?: {
       preferredProviderId?: string;
       preferredModelId?: string;
+      manualProviderId?: string;
+      manualModelId?: string;
       maxConcurrentAgents?: number;
       continueOnPartialFailure?: boolean;
       budget?: ExecutionBudgetConfig;
       signal?: AbortSignal;
+      initiatedBy?: string;
     },
   ): Promise<OrchestrationRunRecord> {
     const run = this.getRun(runId);
     if (!run) {
       throw new ValidationError(`Orchestration run '${runId}' not found`);
     }
-    if (run.status === "COMPLETED" || run.status === "CANCELLED") {
+    if (run.status === "COMPLETED" || run.status === "CANCELLED" || run.status === "IN_REVIEW") {
       return run;
     }
 
@@ -550,22 +610,24 @@ export class MultiAgentOrchestrator {
       checkpoints.filter((cp) => cp.state === "COMPLETED").map((cp) => cp.taskKey),
     );
 
-    // Reconcile node statuses against authoritative checkpoints
+    // Reconcile node statuses against authoritative checkpoints & ApprovalCenter
     for (const node of run.nodes) {
-      if (completedKeys.has(node.key)) {
+      if (
+        completedKeys.has(node.key) &&
+        typeof node.resultArtifact === "string" &&
+        node.resultArtifact.trim().length > 0
+      ) {
         node.status = "COMPLETED";
         continue;
       }
-      if (node.status === "RUNNING" || node.status === "FAILED" || node.status === "SKIPPED") {
-        node.status = "PENDING";
-        node.error = null;
-      }
-      if (node.status === "WAITING_APPROVAL" && node.approvalId) {
+      if (node.approvalId) {
         const approval = this.approvalCenter.getById(node.approvalId);
         if (approval?.status === "DENIED") {
           node.status = "FAILED";
           node.error = `Human approval denied (${approval.decisionNote ?? "denied"})`;
-        } else if (approval?.status === "APPROVED") {
+          continue;
+        }
+        if (node.status === "WAITING_APPROVAL" && approval?.status === "APPROVED") {
           // Consume verified single-use human approval before allowing execution
           this.approvalCenter.revalidateAndConsume({
             approvalId: node.approvalId,
@@ -579,7 +641,12 @@ export class MultiAgentOrchestrator {
           node.requiresHumanApproval = false;
           node.status = "PENDING";
           node.error = null;
+          continue;
         }
+      }
+      if (node.status === "RUNNING" || node.status === "FAILED" || node.status === "SKIPPED") {
+        node.status = "PENDING";
+        node.error = null;
       }
     }
 
@@ -589,10 +656,13 @@ export class MultiAgentOrchestrator {
     return this.executeRunInternal(run, {
       preferredProviderId: opts?.preferredProviderId,
       preferredModelId: opts?.preferredModelId,
+      manualProviderId: opts?.manualProviderId,
+      manualModelId: opts?.manualModelId,
       maxConcurrentAgents: opts?.maxConcurrentAgents ?? 3,
       continueOnPartialFailure: opts?.continueOnPartialFailure ?? false,
       budget: opts?.budget,
       signal: opts?.signal,
+      initiatedBy: opts?.initiatedBy,
     });
   }
 
@@ -607,6 +677,7 @@ export class MultiAgentOrchestrator {
       continueOnPartialFailure: boolean;
       budget?: ExecutionBudgetConfig;
       signal?: AbortSignal;
+      initiatedBy?: string;
     },
   ): Promise<OrchestrationRunRecord> {
     if (this.activeRunControllers.has(run.id)) {
@@ -616,7 +687,8 @@ export class MultiAgentOrchestrator {
     }
 
     const controller = new AbortController();
-    this.activeRunControllers.set(run.id, controller);
+    const activeEntry = { controller, cancelled: false };
+    this.activeRunControllers.set(run.id, activeEntry);
     const onExternalAbort = () => controller.abort(opts.signal?.reason);
     if (opts.signal) {
       if (opts.signal.aborted) {
@@ -653,8 +725,16 @@ export class MultiAgentOrchestrator {
 
     try {
       while (true) {
+        if (activeEntry.cancelled) {
+          return this.getRun(run.id) ?? run;
+        }
         if (controller.signal.aborted) {
-          return this.cancelRun(run.id, "Orchestration aborted by cancellation signal");
+          activeEntry.cancelled = true;
+          return this.finalizeCancelledRun(
+            run,
+            "Orchestration aborted by cancellation signal",
+            opts.initiatedBy,
+          );
         }
 
         const completedKeys = new Set(
@@ -754,6 +834,10 @@ export class MultiAgentOrchestrator {
           ),
         );
 
+        if (activeEntry.cancelled) {
+          return this.getRun(run.id) ?? run;
+        }
+
         for (const result of batchResults) {
           if (!result.ok) {
             totalFailures += 1;
@@ -781,14 +865,29 @@ export class MultiAgentOrchestrator {
         }
       }
 
+      if (activeEntry.cancelled) {
+        return this.getRun(run.id) ?? run;
+      }
       if (controller.signal.aborted) {
-        return this.cancelRun(run.id, "Orchestration aborted by cancellation signal");
+        activeEntry.cancelled = true;
+        return this.finalizeCancelledRun(
+          run,
+          "Orchestration aborted by cancellation signal",
+          opts.initiatedBy,
+        );
       }
 
       // Recompute aggregate token/cost telemetry honestly
       this.recomputeAggregateTelemetry(run);
 
       const waitingApproval = run.nodes.some((n) => n.status === "WAITING_APPROVAL");
+      if (waitingApproval) {
+        run.status = "WAITING_APPROVAL";
+        run.updatedAt = new Date().toISOString();
+        this.persistRun(run);
+        return run;
+      }
+
       const anyFailed = run.nodes.some((n) => n.status === "FAILED");
       const anyCompleted = run.nodes.some((n) => n.status === "COMPLETED");
       const allCompleted = run.nodes.every((n) => n.status === "COMPLETED");
@@ -796,13 +895,22 @@ export class MultiAgentOrchestrator {
       // Record RunReceipt & Independent ReviewVerdict on the WorkOrder
       await this.finalizeWorkOrderGovernance(run, coordActorId, allCompleted);
 
-      const lastCompleted = [...run.nodes].reverse().find((n) => n.status === "COMPLETED");
-      run.finalSummary = lastCompleted?.resultArtifact ?? lastCompleted?.resultSummary ?? null;
+      // Prefer consolidated/non-reviewer deliverable for finalSummary rather than raw VERDICT text
+      const consolidationNode = run.nodes.find(
+        (n) =>
+          n.status === "COMPLETED" &&
+          (n.key === "coordinator-consolidation" || n.key === "consensus-synthesis"),
+      );
+      const lastDeliverable =
+        consolidationNode ??
+        [...run.nodes]
+          .reverse()
+          .find((n) => n.status === "COMPLETED" && n.assignedRole !== "REVIEWER") ??
+        [...run.nodes].reverse().find((n) => n.status === "COMPLETED");
+      run.finalSummary = lastDeliverable?.resultArtifact ?? lastDeliverable?.resultSummary ?? null;
 
       const finishedAt = new Date().toISOString();
-      if (waitingApproval) {
-        run.status = "WAITING_APPROVAL";
-      } else if (allCompleted && run.reviewApproved) {
+      if (allCompleted && run.reviewApproved) {
         run.status = "COMPLETED";
         run.completedAt = finishedAt;
       } else if (allCompleted && !run.reviewApproved) {
@@ -818,6 +926,16 @@ export class MultiAgentOrchestrator {
       run.updatedAt = finishedAt;
       this.persistRun(run);
       return run;
+    } catch (error) {
+      if (!activeEntry.cancelled) {
+        const failedAt = new Date().toISOString();
+        run.status = "FAILED";
+        run.updatedAt = failedAt;
+        run.completedAt = failedAt;
+        run.finalSummary = redactText(error instanceof Error ? error.message : String(error));
+        this.persistRun(run);
+      }
+      throw error;
     } finally {
       this.activeRunControllers.delete(run.id);
       opts.signal?.removeEventListener("abort", onExternalAbort);
@@ -837,11 +955,15 @@ export class MultiAgentOrchestrator {
       signal: AbortSignal;
     },
   ): Promise<{ ok: boolean }> {
-    // Idempotency check: never re-run a task that already recorded a COMPLETED checkpoint
+    // Idempotency check: skip ONLY when both COMPLETED checkpoint AND persisted artifact exist
     const existingCompleted = this.listCheckpoints(run.id).find(
       (cp) => cp.taskKey === node.key && cp.state === "COMPLETED",
     );
-    if (existingCompleted) {
+    if (
+      existingCompleted &&
+      typeof node.resultArtifact === "string" &&
+      node.resultArtifact.trim().length > 0
+    ) {
       node.status = "COMPLETED";
       node.checkpointId = existingCompleted.id;
       return { ok: true };
@@ -928,11 +1050,23 @@ export class MultiAgentOrchestrator {
         node.resultArtifact = result.outputText;
         node.provenance = result.provenance;
         node.completedAt = completedAt;
+        // Persist node artifact immediately so parallel crashes never leave orphan checkpoints without artifacts
+        if (!this.activeRunControllers.get(run.id)?.cancelled) {
+          run.updatedAt = completedAt;
+          this.persistRun(run);
+        }
         return { ok: true };
       } catch (error) {
         lastError = redactText(error instanceof Error ? error.message : String(error));
-        // Policy / auth / cancellation errors are never retried
-        if (error instanceof PolicyDeniedError || opts.signal.aborted) {
+        // Non-retryable governance, identity, approval, validation, resource, or cancellation errors
+        if (
+          error instanceof PolicyDeniedError ||
+          error instanceof IdentityError ||
+          error instanceof ApprovalDeniedError ||
+          error instanceof ValidationError ||
+          error instanceof ResourceLimitError ||
+          opts.signal.aborted
+        ) {
           break;
         }
       }
@@ -980,23 +1114,39 @@ export class MultiAgentOrchestrator {
       submitForReview: allCompleted && errors.length === 0,
     });
 
-    // Submit independent ReviewVerdict from distinct REVIEWER_AGENT if a Reviewer node ran
+    // Submit independent ReviewVerdict ONLY when a verified REVIEWER_AGENT actually reviewed upstream deliverables
     const reviewerNode = [...run.nodes]
       .reverse()
       .find((n) => n.assignedRole === "REVIEWER" && n.status === "COMPLETED");
 
-    if (reviewerNode && allCompleted && errors.length === 0) {
+    const hasReviewedDeliverable =
+      reviewerNode !== undefined &&
+      reviewerNode.dependsOn.length > 0 &&
+      reviewerNode.dependsOn.some((depKey) => {
+        const dep = run.nodes.find((n) => n.key === depKey);
+        return dep !== undefined && dep.status === "COMPLETED" && dep.assignedRole !== "REVIEWER";
+      });
+
+    if (reviewerNode && hasReviewedDeliverable && allCompleted && errors.length === 0) {
       const reviewerAgent = this.agentRegistry.getAgent(reviewerNode.assignedAgentId);
       const reviewerActorId = reviewerAgent?.actorId ?? "synapse-agent-reviewer";
+      const reviewerPrincipal = this.actorRegistry.resolveVerifiedPrincipal(reviewerActorId);
+      if (reviewerPrincipal.actorKind !== "REVIEWER_AGENT" || reviewerActorId === coordActorId) {
+        run.reviewApproved = false;
+        return;
+      }
+
       const reviewText = reviewerNode.resultArtifact ?? "";
       const injectionCheck = scanForPromptInjection(reviewText);
-      const requestsChanges =
-        /\bVERDICT\s*:\s*CHANGES_REQUESTED\b/i.test(reviewText) ||
-        (injectionCheck.detected && injectionCheck.severity === "HIGH");
+      // Fail-closed review parsing: requires explicit VERDICT: APPROVED, no contradictory verdict, and zero injections
+      const explicitlyApproved =
+        /^\s*VERDICT\s*:\s*APPROVED\b/im.test(reviewText) &&
+        !/\bVERDICT\s*:\s*(CHANGES_REQUESTED|REJECTED)\b/i.test(reviewText) &&
+        !injectionCheck.detected;
 
       // Respect Stage 6 invariant: non-HUMAN reviewer cannot approve HIGH/CRITICAL orders
       const requiresHumanApproval = order.riskLevel === "HIGH" || order.riskLevel === "CRITICAL";
-      if (!requestsChanges && requiresHumanApproval) {
+      if (explicitlyApproved && requiresHumanApproval) {
         this.handoffLedger.transitionWorkOrder({
           orderId: run.workOrderId,
           toStatus: "ESCALATED_TO_HUMAN",
@@ -1008,7 +1158,7 @@ export class MultiAgentOrchestrator {
         return;
       }
 
-      const outcome = requestsChanges ? "CHANGES_REQUESTED" : "APPROVED";
+      const outcome = explicitlyApproved ? "APPROVED" : "CHANGES_REQUESTED";
 
       const result = this.handoffLedger.recordReviewVerdict({
         orderId: run.workOrderId,
@@ -1023,14 +1173,14 @@ export class MultiAgentOrchestrator {
         justification:
           outcome === "APPROVED"
             ? "Independent Reviewer verified orchestration outputs and acceptance criteria."
-            : "Independent Reviewer requested changes before closure.",
+            : "Independent Reviewer did not issue an explicit clean VERDICT: APPROVED.",
         requiresReexecution: outcome !== "APPROVED",
       });
 
       run.reviewVerdictId = result.verdict.verdictId;
       run.reviewApproved = outcome === "APPROVED";
     } else if (allCompleted && errors.length === 0) {
-      // No dedicated Reviewer node ran: leave reviewApproved=false so independent review is still required
+      // No dedicated Reviewer node reviewed an upstream deliverable: keep reviewApproved=false
       run.reviewApproved = false;
     }
   }
@@ -1096,20 +1246,21 @@ export class MultiAgentOrchestrator {
             objective: `Structure findings, risks, and prioritized actions for: ${objective}`,
             role: "ANALYST",
             dependsOn: ["architect-assessment"],
-          }),
-          makeNode({
-            key: "independent-review",
-            title: "Independent Review",
-            objective: `Critically review the findings and proposal for: ${objective}`,
-            role: "REVIEWER",
-            dependsOn: ["analyst-plan"],
+            hasSideEffects: hasMutatingIntent,
           }),
           makeNode({
             key: "coordinator-consolidation",
             title: "Final Consolidated Deliverable",
-            objective: `Consolidate verified outputs and review feedback into final deliverable for: ${objective}`,
+            objective: `Consolidate architecture assessment and prioritized plan into final deliverable for: ${objective}`,
             role: "COORDINATOR",
-            dependsOn: ["independent-review"],
+            dependsOn: ["architect-assessment", "analyst-plan"],
+          }),
+          makeNode({
+            key: "independent-review",
+            title: "Independent Review",
+            objective: `Critically review the consolidated deliverable for risks, evidence, and governance compliance for: ${objective}`,
+            role: "REVIEWER",
+            dependsOn: ["coordinator-consolidation"],
           }),
         ];
 
@@ -1135,20 +1286,21 @@ export class MultiAgentOrchestrator {
             objective: `Identify risks, gaps, and impact criteria for: ${objective}`,
             role: "ANALYST",
             parallelGroup: "discovery",
-          }),
-          makeNode({
-            key: "independent-review",
-            title: "Independent Review",
-            objective: `Audit all parallel tracks for consistency and security risks for: ${objective}`,
-            role: "REVIEWER",
-            dependsOn: ["architect-track", "research-track", "analyst-track"],
+            hasSideEffects: hasMutatingIntent,
           }),
           makeNode({
             key: "coordinator-consolidation",
             title: "Consolidated Synthesis",
-            objective: `Consolidate parallel tracks and independent review into final deliverable for: ${objective}`,
+            objective: `Consolidate all parallel specialist tracks into a single coherent deliverable for: ${objective}`,
             role: "COORDINATOR",
-            dependsOn: ["independent-review"],
+            dependsOn: ["architect-track", "research-track", "analyst-track"],
+          }),
+          makeNode({
+            key: "independent-review",
+            title: "Independent Review",
+            objective: `Audit the consolidated synthesis and parallel evidence for consistency and security risks for: ${objective}`,
+            role: "REVIEWER",
+            dependsOn: ["coordinator-consolidation"],
           }),
         ];
 
@@ -1201,6 +1353,7 @@ export class MultiAgentOrchestrator {
             objective: `Reconcile agreements and disagreements across all independent evaluations using explicit criteria for: ${objective}`,
             role: "COORDINATOR",
             dependsOn: ["consensus-architect", "consensus-researcher", "consensus-analyst"],
+            hasSideEffects: hasMutatingIntent,
           }),
           makeNode({
             key: "independent-review",
@@ -1212,8 +1365,7 @@ export class MultiAgentOrchestrator {
         ];
 
       default:
-        // HIERARCHICAL — implements Section 11 full operational scenario:
-        // Coordinator -> (Architect || Researcher) -> Analyst -> Reviewer -> Coordinator consolidation
+        // HIERARCHICAL — (Architect || Researcher) -> Analyst -> Coordinator consolidation -> Independent Reviewer
         return [
           makeNode({
             key: "architect-structure",
@@ -1238,18 +1390,18 @@ export class MultiAgentOrchestrator {
             hasSideEffects: hasMutatingIntent,
           }),
           makeNode({
-            key: "independent-review",
-            title: "Independent Critical Review",
-            objective: `Critically evaluate the evolution proposal for risks, missing evidence, and governance compliance for: ${objective}`,
-            role: "REVIEWER",
-            dependsOn: ["analyst-findings"],
-          }),
-          makeNode({
             key: "coordinator-consolidation",
             title: "Coordinator Final Consolidation",
-            objective: `Consolidate the verified architecture analysis, research, prioritized proposal, and independent review verdict into the final deliverable for: ${objective}`,
+            objective: `Consolidate the verified architecture analysis, research evidence, and prioritized proposal into the final executive deliverable for: ${objective}`,
             role: "COORDINATOR",
-            dependsOn: ["independent-review"],
+            dependsOn: ["architect-structure", "researcher-evidence", "analyst-findings"],
+          }),
+          makeNode({
+            key: "independent-review",
+            title: "Independent Critical Review",
+            objective: `Critically evaluate the consolidated final deliverable for risks, missing evidence, and governance compliance for: ${objective}`,
+            role: "REVIEWER",
+            dependsOn: ["coordinator-consolidation"],
           }),
         ];
     }
@@ -1267,15 +1419,21 @@ export class MultiAgentOrchestrator {
           `Could not resolve agent for custom node '${spec.key}' (role=${spec.role}, agentId=${spec.agentId ?? "auto"})`,
         );
       }
+      if (agent.role !== spec.role) {
+        throw new PolicyDeniedError(
+          `Custom node '${spec.key}' requested role '${spec.role}' but agent '${agent.id}' has role '${agent.role}'`,
+          { details: { taskKey: spec.key, requestedRole: spec.role, agentRole: agent.role } },
+        );
+      }
       return {
         key: spec.key,
         title: spec.title,
         objective: spec.objective,
         assignedAgentId: agent.id,
-        assignedRole: spec.role,
+        assignedRole: agent.role,
         dependsOn: spec.dependsOn,
         parallelGroup: spec.parallelGroup,
-        profile: spec.profile ?? defaultProfileForRole(spec.role),
+        profile: spec.profile ?? defaultProfileForRole(agent.role),
         requiresHumanApproval: spec.requiresHumanApproval || spec.hasSideEffects,
         hasSideEffects: spec.hasSideEffects,
         contextScopes: ["project", "memories", "upstream"],
@@ -1283,7 +1441,7 @@ export class MultiAgentOrchestrator {
         approvalId: null,
         checkpointId: null,
         attemptCount: 0,
-        maxRetries: spec.maxRetries,
+        maxRetries: Math.min(spec.maxRetries, agent.executionLimits.maxRetries),
         resultSummary: null,
         resultArtifact: null,
         provenance: null,

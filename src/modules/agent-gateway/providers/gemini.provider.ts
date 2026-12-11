@@ -14,11 +14,7 @@ import type {
   TextContentBlock,
   TokenUsage,
 } from "../types.js";
-import {
-  classifyHttpErrorCode,
-  normalizeProviderError,
-  parseRetryAfterMs,
-} from "./error-normalizer.js";
+import { normalizeProviderError, parseRetryAfterMs } from "./error-normalizer.js";
 
 export interface GeminiInteractionsClient {
   create(
@@ -43,33 +39,12 @@ export interface GeminiRawInteractionResponse {
 }
 
 export interface GeminiProviderOptions {
+  id?: string;
+  displayName?: string;
   apiKey?: string;
   resolveApiKey?: () => string | null;
   hasApiKey?: () => boolean;
   client?: GeminiInteractionsClient;
-}
-
-function isRetryableStatusCode(code: unknown): boolean {
-  const num = typeof code === "number" ? code : Number(code);
-  return num === 408 || num === 429 || num === 500 || num === 502 || num === 503 || num === 504;
-}
-
-function classifyProviderError(error: unknown): { message: string; retryable: boolean } {
-  const rawMessage = error instanceof Error ? error.message : String(error);
-  const sanitized = redactText(rawMessage);
-
-  const statusMatch = /\b(400|401|403|404|408|429|500|502|503|504)\b/.exec(sanitized);
-  const statusFromProp =
-    typeof error === "object" && error !== null && "status" in error
-      ? (error as { status: unknown }).status
-      : undefined;
-
-  const retryable =
-    isRetryableStatusCode(statusFromProp) ||
-    (statusMatch !== null && isRetryableStatusCode(Number(statusMatch[1]))) ||
-    /rate limit|quota|econnreset|econnrefused|unavailable/i.test(sanitized);
-
-  return { message: sanitized, retryable };
 }
 
 function normalizeStatus(
@@ -145,21 +120,9 @@ function serializeStepsForGemini(steps: readonly AgentProtocolStep[]): Record<st
  * `previous_interaction_id`, and opaque `thought` signature translation via `provider_state`).
  */
 export class GeminiProvider implements IAgentProvider {
-  public readonly id = "gemini";
-  public readonly displayName = "Google Gemini (Interactions API)";
-  public readonly metadata: ProviderMetadata = Object.freeze({
-    id: "gemini",
-    displayName: "Google Gemini (Interactions API)",
-    locality: "cloud",
-    costClass: "medium",
-    capabilities: Object.freeze({
-      supportsToolCalling: true,
-      supportsStreaming: false,
-      supportsReasoningState: true,
-      // Model-dependent across gemini-* variants; kept null rather than fabricating a fixed limit
-      maxContextTokens: null,
-    }),
-  });
+  public readonly id: string;
+  public readonly displayName: string;
+  public readonly metadata: ProviderMetadata;
 
   private readonly apiKey?: string;
   private readonly resolveApiKeyFn?: () => string | null;
@@ -169,6 +132,21 @@ export class GeminiProvider implements IAgentProvider {
   private sdkClientKey?: string;
 
   constructor(options: GeminiProviderOptions = {}) {
+    this.id = options.id ?? "gemini";
+    this.displayName = options.displayName ?? "Google Gemini (Interactions API)";
+    this.metadata = Object.freeze({
+      id: this.id,
+      displayName: this.displayName,
+      locality: "cloud",
+      costClass: "medium",
+      capabilities: Object.freeze({
+        supportsToolCalling: true,
+        supportsStreaming: false,
+        supportsReasoningState: true,
+        // Model-dependent across gemini-* variants; kept null rather than fabricating a fixed limit
+        maxContextTokens: null,
+      }),
+    });
     this.apiKey = options.apiKey?.trim() || undefined;
     this.resolveApiKeyFn = options.resolveApiKey;
     this.hasApiKeyFn = options.hasApiKey;
@@ -270,7 +248,6 @@ export class GeminiProvider implements IAgentProvider {
         retries: { strategy: "none" },
       });
     } catch (error) {
-      const { message, retryable } = classifyProviderError(error);
       const norm = normalizeProviderError(error, this.id, request.model);
       const retryAfterHeader =
         typeof error === "object" &&
@@ -281,14 +258,13 @@ export class GeminiProvider implements IAgentProvider {
           ? (error as { headers: { get: (k: string) => string | null } }).headers.get("retry-after")
           : null;
       const retryAfterMs = parseRetryAfterMs(retryAfterHeader) ?? norm.retryAfterMs;
-      const classified = classifyHttpErrorCode(norm.httpStatus, message);
-      throw new AgentProviderError(`Gemini Interactions API request failed: ${message}`, {
+      throw new AgentProviderError(`Gemini Interactions API request failed: ${norm.message}`, {
         details: {
           provider: this.id,
           model: request.model,
           httpStatus: norm.httpStatus,
-          normalizedCode: classified.code,
-          retryable: retryable || norm.retryable,
+          normalizedCode: norm.code,
+          retryable: norm.retryable,
           retryAfterMs,
         },
         cause: error,

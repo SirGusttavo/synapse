@@ -50,7 +50,9 @@ function extractScope(payload: unknown): {
       ? obj.workItemId.trim()
       : typeof obj.workId === "string" && obj.workId.trim().length > 0
         ? obj.workId.trim()
-        : null;
+        : typeof obj.rootWorkId === "string" && obj.rootWorkId.trim().length > 0
+          ? obj.rootWorkId.trim()
+          : null;
   return { projectId, workOrderId, workItemId };
 }
 
@@ -87,7 +89,7 @@ export class SseBroker {
   constructor(eventBus: SynapseEventBus, maxBufferSize = DEFAULT_REPLAY_BUFFER_SIZE) {
     this.maxBufferSize = Math.max(10, maxBufferSize);
     const forward = (eventName: string) => (payload: unknown) => {
-      this.broadcast(eventName, redactValue(payload));
+      this.broadcast(eventName, payload);
     };
 
     this.unsubscribers.push(

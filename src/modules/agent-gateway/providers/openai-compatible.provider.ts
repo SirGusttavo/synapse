@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import { AgentProviderError } from "../../../kernel/errors.js";
 import type { ProviderHealthReport, ProviderModelInfo } from "../../../kernel/stage3-types.js";
+import type { ModelCatalogEntry } from "../../../kernel/stage7-types.js";
+import { redactText } from "../../security/redactor.js";
 import type {
   AgentProtocolStep,
   IAgentProvider,
@@ -10,6 +12,7 @@ import type {
   ProviderTurnResponse,
   TokenUsage,
 } from "../types.js";
+import { classifyHttpErrorCode, parseRetryAfterMs } from "./error-normalizer.js";
 import { fetchJsonWithTimeout, isLoopbackUrl, validateProviderBaseUrl } from "./local-http.js";
 
 export interface OpenAICompatibleProviderOptions {
@@ -65,30 +68,40 @@ function mapStepsToOpenAiMessages(
       case "user_input":
         messages.push({ role: "user", content: step.content.map((c) => c.text).join("\n") });
         break;
-      case "model_output":
-        messages.push({ role: "assistant", content: step.content.map((c) => c.text).join("\n") });
+      case "model_output": {
+        const text = step.content.map((c) => c.text).join("\n");
+        const prev = messages[messages.length - 1];
+        if (prev && prev.role === "assistant" && !Array.isArray(prev.tool_calls)) {
+          prev.content = prev.content ? `${String(prev.content)}\n${text}` : text;
+        } else {
+          messages.push({ role: "assistant", content: text });
+        }
         break;
-      case "function_call":
-        messages.push({
-          role: "assistant",
-          content: null,
-          tool_calls: [
-            {
-              id: step.id,
-              type: "function",
-              function: {
-                name: step.name,
-                arguments: JSON.stringify(step.arguments),
-              },
-            },
-          ],
-        });
+      }
+      case "function_call": {
+        const tc = {
+          id: step.id,
+          type: "function",
+          function: {
+            name: step.name,
+            arguments: JSON.stringify(step.arguments),
+          },
+        };
+        const prev = messages[messages.length - 1];
+        if (prev && prev.role === "assistant") {
+          const list = Array.isArray(prev.tool_calls) ? (prev.tool_calls as unknown[]) : [];
+          list.push(tc);
+          prev.tool_calls = list;
+        } else {
+          messages.push({ role: "assistant", content: null, tool_calls: [tc] });
+        }
         break;
+      }
       case "function_result":
         messages.push({
           role: "tool",
           tool_call_id: step.call_id,
-          content: JSON.stringify(step.result),
+          content: typeof step.result === "string" ? step.result : JSON.stringify(step.result),
         });
         break;
       default:
@@ -262,6 +275,13 @@ export class OpenAICompatibleProvider implements IAgentProvider {
     const toolCalls: ProviderToolCallRequest[] = [];
     const outputSteps: AgentProtocolStep[] = [];
 
+    if (outputText.length > 0) {
+      outputSteps.push({
+        type: "model_output",
+        content: [{ type: "text", text: outputText }],
+      });
+    }
+
     if (Array.isArray(message.tool_calls)) {
       for (const tc of message.tool_calls) {
         const fnName = tc.function?.name;
@@ -293,7 +313,7 @@ export class OpenAICompatibleProvider implements IAgentProvider {
       }
     }
 
-    if (outputText.length > 0 || outputSteps.length === 0) {
+    if (outputSteps.length === 0) {
       outputSteps.push({
         type: "model_output",
         content: [{ type: "text", text: outputText }],
@@ -353,7 +373,7 @@ export class OpenAICompatibleProvider implements IAgentProvider {
       }
       messages.push({ role: "user", content: params.prompt });
 
-      const response = await fetch(this.endpoint("/v1/chat/completions"), {
+      const response = await fetch(this.endpoint("/chat/completions"), {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -366,60 +386,102 @@ export class OpenAICompatibleProvider implements IAgentProvider {
       });
 
       if (!response.ok || !response.body) {
-        const errBody = await response.text().catch(() => "");
-        throw new AgentProviderError(
-          `OpenAI-compatible streaming HTTP ${response.status}: ${errBody.slice(0, 240)}`,
-          { details: { providerId: this.id, status: response.status, model: params.model } },
-        );
+        const errBody = redactText(await response.text().catch(() => "")).slice(0, 240);
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        const msg = `OpenAI-compatible streaming HTTP ${response.status}: ${errBody}`;
+        const classified = classifyHttpErrorCode(response.status, msg);
+        throw new AgentProviderError(msg, {
+          details: {
+            providerId: this.id,
+            status: response.status,
+            httpStatus: response.status,
+            normalizedCode: classified.code,
+            retryable: classified.retryable,
+            retryAfterMs,
+            model: params.model,
+          },
+        });
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       let outputText = "";
+      let inputTokens = 0;
+      let outputTokens = 0;
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nl = buffer.indexOf("\n");
-        while (nl >= 0) {
-          const line = buffer.slice(0, nl).trim();
-          buffer = buffer.slice(nl + 1);
-          if (line.startsWith("data:")) {
-            const payload = line.slice(5).trim();
-            if (payload && payload !== "[DONE]") {
-              try {
-                const parsed = JSON.parse(payload) as {
-                  choices?: Array<{ delta?: { content?: string } }>;
-                };
-                const delta = parsed.choices?.[0]?.delta?.content ?? "";
-                if (delta.length > 0) {
-                  outputText += delta;
-                  params.onDelta?.(delta);
-                }
-              } catch {
-                // ignore malformed SSE chunk
-              }
-            }
+      const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) return;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") return;
+        try {
+          const parsed = JSON.parse(payload) as {
+            choices?: Array<{ delta?: { content?: string } }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number };
+          };
+          const delta = parsed.choices?.[0]?.delta?.content ?? "";
+          if (delta.length > 0) {
+            outputText += delta;
+            params.onDelta?.(delta);
           }
-          nl = buffer.indexOf("\n");
+          if (typeof parsed.usage?.prompt_tokens === "number") {
+            inputTokens = parsed.usage.prompt_tokens;
+          }
+          if (typeof parsed.usage?.completion_tokens === "number") {
+            outputTokens = parsed.usage.completion_tokens;
+          }
+        } catch {
+          // ignore malformed SSE chunk
         }
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const rawLine of lines) {
+            processLine(rawLine);
+          }
+        }
+        // Flush trailing UTF-8 bytes and final SSE line without trailing newline
+        buffer += decoder.decode();
+        if (buffer.trim().length > 0) {
+          for (const rawLine of buffer.split("\n")) {
+            processLine(rawLine);
+          }
+        }
+      } finally {
+        reader.releaseLock();
       }
 
+      // Report real server-provided tokens (0 when omitted so accounting classifies unknown rather than fabricating)
       return {
         outputText,
-        inputTokens: Math.ceil((params.systemInstruction.length + params.prompt.length) / 4),
-        outputTokens: Math.ceil(outputText.length / 4),
+        inputTokens,
+        outputTokens,
       };
     } catch (error) {
       if (error instanceof AgentProviderError) throw error;
       const aborted = controller.signal.aborted;
+      const safeErr = redactText(error instanceof Error ? error.message : String(error));
       throw new AgentProviderError(
         aborted
           ? `OpenAI-compatible stream cancelled or timed out for model '${params.model}'`
-          : `OpenAI-compatible stream failed: ${error instanceof Error ? error.message : String(error)}`,
-        { details: { providerId: this.id, model: params.model, cancelled: aborted }, cause: error },
+          : `OpenAI-compatible stream failed: ${safeErr}`,
+        {
+          details: {
+            providerId: this.id,
+            model: params.model,
+            cancelled: aborted,
+            normalizedCode: aborted ? "CANCELLED" : "NETWORK",
+            retryable: !aborted,
+          },
+          cause: error,
+        },
       );
     } finally {
       clearTimeout(timer);
@@ -433,13 +495,13 @@ export class OpenAICompatibleProvider implements IAgentProvider {
     signal?: AbortSignal,
   ): Promise<number[][]> {
     if (inputs.length === 0) return [];
-    const apiKey = this.resolveApiKey?.();
+    const apiKey = this.resolveApiKey?.()?.trim();
     const headers: Record<string, string> = {};
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
     const { data } = await fetchJsonWithTimeout<{
       data?: Array<{ embedding?: number[]; index?: number }>;
-    }>(this.endpoint("/v1/embeddings"), {
+    }>(this.endpoint("/embeddings"), {
       method: "POST",
       headers,
       body: { model, input: inputs },
@@ -514,5 +576,58 @@ export class OpenAICompatibleProvider implements IAgentProvider {
       ],
       usage,
     };
+  }
+
+  public async listAvailableModels(signal?: AbortSignal): Promise<ModelCatalogEntry[]> {
+    const models = await this.listModels(signal);
+    const isLocal = this.metadata.locality === "local";
+    const now = new Date().toISOString();
+    return models.map((m) => {
+      const lower = m.id.toLowerCase();
+      const isEmbed = /embed|bge|e5-/.test(lower);
+      return {
+        id: m.id,
+        providerId: this.id,
+        providerKind: "openai-compatible" as const,
+        displayName: m.name,
+        family: m.family ?? "openai-compatible",
+        qualityTier: "STANDARD",
+        speedTier: isLocal ? "FAST" : "BALANCED",
+        privacyClass: isLocal ? ("LOCAL_PRIVATE" as const) : ("CLOUD_STANDARD" as const),
+        isPaid: !isLocal,
+        capabilities: {
+          supportsToolCalling: m.capabilities.toolCalling,
+          supportsStreaming: !isEmbed,
+          supportsStructuredOutput: m.capabilities.structuredOutput,
+          supportsReasoning: /r1|reason|think/.test(lower),
+          supportsVision: m.capabilities.multimodal,
+          supportsAudio: false,
+          supportsEmbeddings: isEmbed,
+          contextWindowTokens: m.capabilities.contextWindow ?? 8_192,
+          maxOutputTokens: null,
+        },
+        pricing: isLocal
+          ? {
+              currency: "USD" as const,
+              inputPerMillionUsd: 0,
+              outputPerMillionUsd: 0,
+              source: "local-openai-compatible-runtime",
+              verifiedAt: now,
+              verified: true,
+            }
+          : {
+              currency: "USD" as const,
+              inputPerMillionUsd: null,
+              outputPerMillionUsd: null,
+              source: "remote-openai-compatible-unverified",
+              verifiedAt: null,
+              verified: false,
+            },
+        enabled: true,
+        deprecated: false,
+        source: "LIVE_DISCOVERY" as const,
+        updatedAt: now,
+      };
+    });
   }
 }
