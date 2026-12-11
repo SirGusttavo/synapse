@@ -57,6 +57,11 @@ export {
 } from "./providers/gemini.provider.js";
 export { isLoopbackUrl, validateProviderBaseUrl } from "./providers/local-http.js";
 export {
+  DEFAULT_META_BASE_URL,
+  MetaProvider,
+  type MetaProviderOptions,
+} from "./providers/meta.provider.js";
+export {
   DEFAULT_OLLAMA_BASE_URL,
   OllamaProvider,
   type OllamaProviderOptions,

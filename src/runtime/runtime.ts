@@ -16,6 +16,7 @@ import {
   ContextManager,
   GeminiProvider,
   type IAgentProvider,
+  MetaProvider,
   OpenAIProvider,
   ProviderCredentialResolver,
   ProviderManager,
@@ -553,6 +554,14 @@ export class SynapseRuntime {
         new AnthropicProvider({
           resolveApiKey: providerCredentialResolver.createKeyAccessor("anthropic"),
           hasApiKey: providerCredentialResolver.createConfiguredChecker("anthropic"),
+          timeoutMs: config.agent.requestTimeoutMs,
+          fetchImpl: options.fetchImpl,
+        }),
+      );
+      agentGateway.registerProvider(
+        new MetaProvider({
+          resolveApiKey: providerCredentialResolver.createKeyAccessor("meta"),
+          hasApiKey: providerCredentialResolver.createConfiguredChecker("meta"),
           timeoutMs: config.agent.requestTimeoutMs,
           fetchImpl: options.fetchImpl,
         }),

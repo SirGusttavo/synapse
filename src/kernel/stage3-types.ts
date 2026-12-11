@@ -6,6 +6,7 @@ export type ConfiguredProviderType =
   | "gemini"
   | "openai"
   | "anthropic"
+  | "meta"
   | "ollama"
   | "openai-compatible";
 

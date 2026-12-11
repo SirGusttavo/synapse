@@ -288,7 +288,14 @@ export class ProviderRouter {
   }
 
   private isPaidProvider(cfg: ProviderConfigRecord, live: IAgentProvider | undefined): boolean {
-    if (cfg.type === "gemini" || cfg.type === "openai" || cfg.type === "anthropic") return true;
+    if (
+      cfg.type === "gemini" ||
+      cfg.type === "openai" ||
+      cfg.type === "anthropic" ||
+      cfg.type === "meta"
+    ) {
+      return true;
+    }
     if (live && (live.metadata.locality !== "local" || live.metadata.costClass !== "free")) {
       return true;
     }

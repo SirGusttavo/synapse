@@ -31,6 +31,7 @@ export function inferProviderKind(
   if (provider.id === "gemini") return "gemini";
   if (provider.id === "openai") return "openai";
   if (provider.id === "anthropic") return "anthropic";
+  if (provider.id === "meta") return "meta";
   if (provider.id === "ollama" || provider.id.startsWith("ollama")) return "ollama";
   return "openai-compatible";
 }
@@ -110,7 +111,12 @@ export class ProviderRegistry {
     }
     const cfg = this.providerManager?.getProviderConfig(providerId);
     if (!cfg) return true;
-    return cfg.type === "gemini" || cfg.type === "openai" || cfg.type === "anthropic";
+    return (
+      cfg.type === "gemini" ||
+      cfg.type === "openai" ||
+      cfg.type === "anthropic" ||
+      cfg.type === "meta"
+    );
   }
 
   public recordOutcome(outcome: {

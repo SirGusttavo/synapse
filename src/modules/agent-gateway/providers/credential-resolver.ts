@@ -5,12 +5,14 @@ const DEFAULT_PROVIDER_ENV_VARS: Readonly<Partial<Record<ProviderKind, readonly 
   gemini: ["GEMINI_API_KEY"],
   openai: ["OPENAI_API_KEY"],
   anthropic: ["ANTHROPIC_API_KEY"],
+  meta: ["META_MODEL_API_KEY", "MODEL_API_KEY", "META_API_KEY"],
 };
 
 const DEFAULT_PROVIDER_VAULT_KEYS: Readonly<Partial<Record<ProviderKind, string>>> = {
   gemini: "provider.gemini.api_key",
   openai: "provider.openai.api_key",
   anthropic: "provider.anthropic.api_key",
+  meta: "provider.meta.api_key",
 };
 
 const SAFE_CREDENTIAL_KEY_PATTERN = /^[a-zA-Z0-9._:-]{1,96}$/;
