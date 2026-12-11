@@ -27,6 +27,7 @@ This directory provides self-contained operational continuity so any agent or en
 | [MCP_TOOLS_AUDIT.md](MCP_TOOLS_AUDIT.md) | Complete security and capability audit of all 17 governed MCP tools |
 | [MCP_ANTIGRAVITY_CONFIG.md](MCP_ANTIGRAVITY_CONFIG.md) | Safe Antigravity local MCP STDIO client configuration template |
 | [CHATGPT_HANDOFF_GUIDE.md](CHATGPT_HANDOFF_GUIDE.md) | Portable Handoff Package format (v2.0.0 Ed25519 signed & v1.0.0 legacy) |
+| [Validation Reports (`docs/validation/`)](../validation/CONTINUOUS_VALIDATION_ARCHITECTURE.md) | Stage 7.2 Meta Model API assessment, Provider Compatibility Matrix, Benchmark Methodology, Multi-Agent Stress, Memory, Autonomy/Recovery, Security, and Continuous Validation reports |
 
 ## Quick Start for Incoming Agents
 

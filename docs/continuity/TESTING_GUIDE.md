@@ -5,12 +5,16 @@
 ```powershell
 npm run typecheck
 npm run lint
-npm test
+npm run audit:deps
+npm run test:unit
+npm run test:integration
+npm run test:security
+npm run test:e2e
+npx vitest run --maxWorkers=2
 npm run build
-node scripts/audit-deps.mjs
 ```
 
-> **Timeout & Multi-OS CI Guidance:** The full `vitest run` suite runs **58 test files (192 passing + 1 opt-in skipped)** — including SQLite migrations (`001`–`017`), HTTP/SSE server, MCP STDIO child processes, Ed25519 crypto & HMAC trust store, Ledger CAS concurrency, Stage 6.3 P0/P1 regressions, Stage 6.4 20-scenario WorkOrder ↔ WorkItem operational E2E integration, and UI E2E flows — and completes in ~95–135 seconds locally on Windows (0 timeouts). GitHub Actions CI (`.github/workflows/ci.yml`) runs a `static-quality` job followed by a cross-platform `verify-matrix` across `ubuntu-latest` and `windows-latest` (`fail-fast: false`, `timeout-minutes: 20`) so Windows PowerShell/NTFS/Credential Manager behavior and Linux POSIX behavior are both validated continuously.
+> **Timeout, Windows Parallelism & Multi-OS CI Guidance:** The full Vitest suite runs **70 test files (228 passing + 2 opt-in live-cloud skipped = 230 total)** — covering SQLite migrations (`001`–`018`), 6 AI provider adapters (including `MetaProvider`), `ModelBenchmarkEngine`, Multi-Agent Stress (5 strategies, 2–10 agents), Memory/Knowledge validation, Autonomy/Recovery & Adversarial Security suites, HTTP/SSE server, MCP STDIO child processes, Ed25519 crypto & HMAC trust store, and Long-Horizon E2E evaluations. On Windows, running all 70 files with unbounded worker concurrency can cause child-process spawn contention (`git`, `powershell`, `tsx`); use `npx vitest run --maxWorkers=2` (or run the explicit `test:unit`, `test:integration`, `test:security`, `test:e2e` tiers) without inflating test timeouts. GitHub Actions CI (`.github/workflows/ci.yml`) runs `static-quality` followed by `verify-matrix` across `ubuntu-latest` and `windows-latest` (`fail-fast: false`, `timeout-minutes: 20`).
 
 ## 2. Test Layers
 
@@ -24,13 +28,20 @@ node scripts/audit-deps.mjs
 ## 3. Running Targeted Suites
 
 ```powershell
-npx vitest run tests/security/
-npx vitest run tests/security/stage6-3-p0-remediation.test.ts
-npx vitest run tests/integration/stage6-3-p1-remediation.test.ts
-npx vitest run tests/e2e/stage6-4-operational-integration.test.ts
-npx vitest run tests/integration/mcp-stdio.test.ts
-npx vitest run tests/e2e/stage6-ecosystem-handoff.test.ts
+npm run test:unit
+npm run test:integration
+npm run test:security
+npm run test:e2e
+npx vitest run tests/unit/meta-provider.test.ts
+npx vitest run tests/integration/provider-compatibility-matrix.test.ts
+npx vitest run tests/integration/benchmark-engine.test.ts
+npx vitest run tests/integration/multi-agent-stress.test.ts
+npx vitest run tests/integration/memory-knowledge-validation.test.ts
+npx vitest run tests/security/autonomy-recovery-security-validation.test.ts
+npx vitest run tests/e2e/long-horizon-agent-eval.test.ts
 ```
+
+> **Opt-In Live Cloud Smoke Tests (Never Run Automatically):** Set `SYNAPSE_LIVE_GEMINI_TEST=1` (with `GEMINI_API_KEY`) or `SYNAPSE_LIVE_META_TEST=1` (with `META_MODEL_API_KEY`) only when explicitly authorizing live network calls and API spend.
 
 ## 4. Architecture & Hygiene Audits
 
