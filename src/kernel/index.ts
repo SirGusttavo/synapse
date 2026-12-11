@@ -7,5 +7,6 @@ export * from "./stage5-types.js";
 export * from "./stage6-types.js";
 export * from "./stage7-types.js";
 export * from "./types.js";
+export * from "./validation-types.js";
 export * from "./version.js";
 export * from "./work-types.js";

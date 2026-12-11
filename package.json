@@ -20,7 +20,12 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:security": "vitest run tests/security",
+    "test:e2e": "vitest run tests/e2e",
     "test:watch": "vitest",
+    "audit:deps": "node scripts/audit-deps.mjs",
     "verify": "npm run typecheck && npm run lint && npm test"
   },
   "dependencies": {

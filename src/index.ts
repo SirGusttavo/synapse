@@ -31,6 +31,7 @@ export * from "./modules/semantic-knowledge/index.js";
 export * from "./modules/shell-manager/index.js";
 export * from "./modules/system-diagnostics/index.js";
 export * from "./modules/task-manager/index.js";
+export * from "./modules/validation/index.js";
 export * from "./modules/windows-integration/index.js";
 export * from "./modules/work-engine/index.js";
 export * from "./modules/work-order-orchestrator/index.js";
