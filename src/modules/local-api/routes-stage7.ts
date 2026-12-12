@@ -2,8 +2,11 @@ import type http from "node:http";
 import { z } from "zod";
 import { PolicyDeniedError, ValidationError } from "../../kernel/errors.js";
 import type {
+  AgentRole,
+  BenchmarkCategory,
   ModelTaskProfile,
   OrchestrationRunStatus,
+  ProviderLocalityClass,
   RoutingMode,
   TaskComplexityLevel,
 } from "../../kernel/index.js";
@@ -74,6 +77,59 @@ const RoutePreviewBodySchema = z
 const CancelOrchestrationBodySchema = z
   .object({
     reason: z.string().max(400).optional(),
+  })
+  .strict();
+
+const ValidateProvidersBodySchema = z
+  .object({
+    providerIds: z.array(z.string().trim().min(1).max(64)).max(12).optional(),
+    optInLivePaid: z.boolean().optional().default(false),
+    optInLiveLocal: z.boolean().optional().default(false),
+    maxCostUsd: z.number().positive().max(5).optional(),
+    maxTokens: z.number().int().min(200).max(20_000).optional(),
+    maxRequests: z.number().int().min(1).max(20).optional(),
+    maxConcurrency: z.number().int().min(1).max(2).optional(),
+    modelOverrides: z.record(z.string(), z.string().trim().min(1).max(120)).optional(),
+  })
+  .strict();
+
+const BenchmarkCategorySchema = z.enum([
+  "REASONING",
+  "CODING",
+  "AGENTIC",
+  "KNOWLEDGE",
+  "SECURITY",
+  "STRUCTURED_OUTPUT",
+]);
+
+const RecommendModelBodySchema = z
+  .object({
+    category: BenchmarkCategorySchema,
+    benchmarkVersion: z.string().trim().min(1).max(80).optional(),
+    localOnly: z.boolean().optional(),
+    preferLowLatency: z.boolean().optional(),
+    preferLowCost: z.boolean().optional(),
+  })
+  .strict();
+
+const SelectAgentBodySchema = z
+  .object({
+    requiredRole: z.enum([
+      "ARCHITECT",
+      "DEVELOPER",
+      "RESEARCHER",
+      "ANALYST",
+      "REVIEWER",
+      "COORDINATOR",
+    ]),
+    requiredCapabilities: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+    requiredScopes: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+    benchmarkCategory: BenchmarkCategorySchema.optional(),
+    preferLowLatency: z.boolean().optional(),
+    preferLowCost: z.boolean().optional(),
+    requireKnowledgeContext: z.boolean().optional(),
+    requireProjectMemories: z.boolean().optional(),
+    excludeAgentIds: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
   })
   .strict();
 
@@ -309,6 +365,127 @@ export async function handleStage7ApiRoute(
       });
       return true;
     }
+  }
+
+  // --- Stage 7.3: Provider Compatibility Matrix, Validation & Model Intelligence ---
+  if (method === "GET" && pathname === "/api/ai/compatibility") {
+    const providerId = url.searchParams.get("providerId") ?? undefined;
+    const localityRaw = url.searchParams.get("locality") ?? undefined;
+    const locality =
+      localityRaw === "LOCAL" || localityRaw === "CLOUD" || localityRaw === "UNKNOWN"
+        ? (localityRaw as ProviderLocalityClass)
+        : undefined;
+    sendJson(res, 200, {
+      allowPaidProviders: runtime.resourceManager.getLimits().allowPaidProviders,
+      records: runtime.providerValidation.listCompatibilityMatrix({ providerId, locality }),
+    });
+    return true;
+  }
+
+  if (method === "POST" && pathname === "/api/ai/providers/validate") {
+    const raw = await readJsonBody(req);
+    const parsed = ValidateProvidersBodySchema.safeParse(raw ?? {});
+    if (!parsed.success) {
+      throw new ValidationError("Invalid provider validation request", {
+        details: { issues: parsed.error.issues },
+      });
+    }
+    const policySpec = {
+      operation: "api.ai.providers.validate",
+      category: "system" as const,
+      input: {
+        providerIds: parsed.data.providerIds ?? "all",
+        optInLivePaid: parsed.data.optInLivePaid,
+        optInLiveLocal: parsed.data.optInLiveLocal,
+        maxCostUsd: parsed.data.maxCostUsd ?? null,
+      },
+      requiresHumanHighRisk: parsed.data.optInLivePaid === true,
+    };
+    authorizeApiMutation(runtime, auth, policySpec);
+    const report = await runtime.providerValidation.validateProviders({
+      ...parsed.data,
+      actorId: auth.actorId,
+    });
+    recordApiMutationAudit(runtime, auth, {
+      ...policySpec,
+      input: {
+        runId: report.runId,
+        totalRequestsExecuted: report.totalRequestsExecuted,
+        totalTokensUsed: report.totalTokensUsed,
+        totalKnownCostUsd: report.totalKnownCostUsd,
+      },
+    });
+    sendJson(res, 200, { report });
+    return true;
+  }
+
+  if (method === "GET" && pathname === "/api/ai/intelligence/profiles") {
+    const providerId = url.searchParams.get("providerId") ?? undefined;
+    const modelId = url.searchParams.get("modelId") ?? undefined;
+    const benchmarkVersion = url.searchParams.get("benchmarkVersion") ?? undefined;
+    sendJson(res, 200, {
+      profiles: runtime.modelIntelligence.listPerformanceProfiles({
+        providerId,
+        modelId,
+        benchmarkVersion,
+      }),
+    });
+    return true;
+  }
+
+  if (method === "GET" && pathname === "/api/ai/intelligence/insights") {
+    const providerId = url.searchParams.get("providerId") ?? undefined;
+    const modelId = url.searchParams.get("modelId") ?? undefined;
+    const refresh = url.searchParams.get("refresh") === "true";
+    const insights = refresh
+      ? runtime.modelIntelligence.analyzeInsights({ providerId, modelId, persist: true })
+      : runtime.modelIntelligence.listInsights({ providerId, modelId });
+    sendJson(res, 200, { insights });
+    return true;
+  }
+
+  if (method === "POST" && pathname === "/api/ai/intelligence/recommend") {
+    const raw = await readJsonBody(req);
+    const parsed = RecommendModelBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new ValidationError("Invalid model recommendation request", {
+        details: { issues: parsed.error.issues },
+      });
+    }
+    const recommendation = runtime.modelRouter.recommendForCategory(
+      parsed.data.category as BenchmarkCategory,
+      {
+        benchmarkVersion: parsed.data.benchmarkVersion,
+        localOnly: parsed.data.localOnly,
+        preferLowLatency: parsed.data.preferLowLatency,
+        preferLowCost: parsed.data.preferLowCost,
+      },
+    );
+    sendJson(res, 200, { recommendation });
+    return true;
+  }
+
+  if (method === "POST" && pathname === "/api/ai/agents/select") {
+    const raw = await readJsonBody(req);
+    const parsed = SelectAgentBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new ValidationError("Invalid agent selection request", {
+        details: { issues: parsed.error.issues },
+      });
+    }
+    const assignment = runtime.intelligentAgentSelector.selectAgent({
+      requiredRole: parsed.data.requiredRole as AgentRole,
+      requiredCapabilities: parsed.data.requiredCapabilities,
+      requiredScopes: parsed.data.requiredScopes,
+      benchmarkCategory: parsed.data.benchmarkCategory as BenchmarkCategory | undefined,
+      preferLowLatency: parsed.data.preferLowLatency,
+      preferLowCost: parsed.data.preferLowCost,
+      requireKnowledgeContext: parsed.data.requireKnowledgeContext,
+      requireProjectMemories: parsed.data.requireProjectMemories,
+      excludeAgentIds: parsed.data.excludeAgentIds,
+    });
+    sendJson(res, 200, { assignment });
+    return true;
   }
 
   return false;

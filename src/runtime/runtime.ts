@@ -30,6 +30,7 @@ import {
   AiExecutionEngine,
   AiResourceAccountingService,
   ModelCatalog,
+  ModelIntelligenceService,
   ModelRouter,
 } from "../modules/ai-intelligence/index.js";
 import {
@@ -79,6 +80,7 @@ import {
   AgentRegistry,
   ControlledSharedContextBuilder,
   GovernedAgentRuntime,
+  IntelligentAgentSelector,
   MultiAgentOrchestrator,
 } from "../modules/multi-agent/index.js";
 import { ObsidianBridgeService } from "../modules/obsidian-bridge/index.js";
@@ -110,6 +112,7 @@ import {
 } from "../modules/shell-manager/index.js";
 import { AutonomousDiagnosticsService, GoalManager } from "../modules/system-diagnostics/index.js";
 import { TaskManager, type TaskRunOutcome } from "../modules/task-manager/index.js";
+import { ModelBenchmarkEngine, ProviderValidationService } from "../modules/validation/index.js";
 import { WindowsStartupManager } from "../modules/windows-integration/index.js";
 import {
   AgentLoopTaskExecutor,
@@ -142,6 +145,7 @@ import {
   SqliteSemanticRepository,
   SqliteSessionRepository,
   SqliteStage7Repository,
+  SqliteStage73Repository,
   SqliteTaskRepository,
   SqliteWorkRepository,
   SynapseDatabase,
@@ -253,6 +257,12 @@ export class SynapseRuntime {
   public readonly sharedContextBuilder: ControlledSharedContextBuilder;
   public readonly agentRuntime: GovernedAgentRuntime;
   public readonly multiAgentOrchestrator: MultiAgentOrchestrator;
+  // Stage 7.3: Real Provider Validation, Model Intelligence History & Stage 8.2 Agent Assignment
+  public readonly stage73Repository: SqliteStage73Repository;
+  public readonly modelIntelligence: ModelIntelligenceService;
+  public readonly providerValidation: ProviderValidationService;
+  public readonly modelBenchmarkEngine: ModelBenchmarkEngine;
+  public readonly intelligentAgentSelector: IntelligentAgentSelector;
 
   private readonly database: SynapseDatabase;
   private readonly policyEngine: PolicyEngine;
@@ -326,6 +336,11 @@ export class SynapseRuntime {
     sharedContextBuilder: ControlledSharedContextBuilder;
     agentRuntime: GovernedAgentRuntime;
     multiAgentOrchestrator: MultiAgentOrchestrator;
+    stage73Repository: SqliteStage73Repository;
+    modelIntelligence: ModelIntelligenceService;
+    providerValidation: ProviderValidationService;
+    modelBenchmarkEngine: ModelBenchmarkEngine;
+    intelligentAgentSelector: IntelligentAgentSelector;
   }) {
     this.config = params.config;
     this.configFilePath = params.configFilePath;
@@ -394,6 +409,11 @@ export class SynapseRuntime {
     this.sharedContextBuilder = params.sharedContextBuilder;
     this.agentRuntime = params.agentRuntime;
     this.multiAgentOrchestrator = params.multiAgentOrchestrator;
+    this.stage73Repository = params.stage73Repository;
+    this.modelIntelligence = params.modelIntelligence;
+    this.providerValidation = params.providerValidation;
+    this.modelBenchmarkEngine = params.modelBenchmarkEngine;
+    this.intelligentAgentSelector = params.intelligentAgentSelector;
   }
 
   public static create(options: CreateRuntimeOptions = {}): SynapseRuntime {
@@ -1115,8 +1135,12 @@ export class SynapseRuntime {
       workspaceDir: config.workspaceDir,
     });
 
-    // Stage 7: AI Intelligence, Provider Infrastructure & Multi-Agent Orchestration
+    // Stage 7 & 7.3: AI Intelligence, Provider Infrastructure, Validation & Multi-Agent Orchestration
     const stage7Repository = new SqliteStage7Repository(database);
+    const stage73Repository = new SqliteStage73Repository(database);
+    const modelIntelligence = new ModelIntelligenceService({
+      repository: stage73Repository,
+    });
     const providerRegistry = new ProviderRegistry({
       gateway: agentGateway,
       providerManager,
@@ -1130,6 +1154,7 @@ export class SynapseRuntime {
       isPaidAllowed: () => resourceManager.getLimits().allowPaidProviders,
       allowedProviders: () => resourceManager.getLimits().allowedProviders,
       eventBus,
+      modelIntelligence,
     });
     const aiResourceAccounting = new AiResourceAccountingService({
       resourceManager,
@@ -1144,10 +1169,28 @@ export class SynapseRuntime {
       accounting: aiResourceAccounting,
       auditService,
     });
+    const providerValidation = new ProviderValidationService({
+      providerRegistry,
+      providerManager,
+      gateway: agentGateway,
+      modelCatalog,
+      modelRouter,
+      executionEngine: aiExecutionEngine,
+      accounting: aiResourceAccounting,
+      repository: stage73Repository,
+      auditService,
+    });
+    const modelBenchmarkEngine = new ModelBenchmarkEngine(aiExecutionEngine, modelIntelligence);
     const agentRegistry = new AgentRegistry({
       actorRegistry,
       repository: stage7Repository,
       auditService,
+    });
+    const intelligentAgentSelector = new IntelligentAgentSelector({
+      agentRegistry,
+      actorRegistry,
+      modelRouter,
+      modelIntelligence,
     });
     // Invalidate provider & model health caches immediately whenever provider configuration or credentials change
     eventBus.on("provider:updated", (cfg) => {
@@ -1277,6 +1320,11 @@ export class SynapseRuntime {
       sharedContextBuilder,
       agentRuntime,
       multiAgentOrchestrator,
+      stage73Repository,
+      modelIntelligence,
+      providerValidation,
+      modelBenchmarkEngine,
+      intelligentAgentSelector,
     });
   }
 
@@ -1426,6 +1474,7 @@ export class SynapseRuntime {
     }
     this.scheduler.abortAllRuns("Runtime disposing");
     this.providerRouter.cancelAllStreams("Runtime disposing");
+    this.multiAgentOrchestrator.cancelAllActiveRuns("Runtime disposing");
     this.aiExecutionEngine.cancelAll();
     try {
       await this.computerUseGateway.stopAllSessions("Runtime disposing");
@@ -1447,6 +1496,7 @@ export class SynapseRuntime {
     this.workOrderOrchestrator.dispose();
     this.scheduler.abortAllRuns("Runtime closing");
     this.providerRouter.cancelAllStreams("Runtime closing");
+    this.multiAgentOrchestrator.cancelAllActiveRuns("Runtime closing");
     this.aiExecutionEngine.cancelAll();
     this.computerUseGateway.closeLiveDriversDetached();
     this.projectScopeFactory.clearScopes();

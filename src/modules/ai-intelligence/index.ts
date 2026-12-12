@@ -19,6 +19,11 @@ export {
   ModelRegistry,
 } from "./model-catalog.js";
 export {
+  type AdaptiveRoutingSignal,
+  ModelIntelligenceService,
+  type ModelIntelligenceServiceOptions,
+} from "./model-intelligence.js";
+export {
   estimateCostForModel,
   ModelFallbackEngine,
   ModelRouter,

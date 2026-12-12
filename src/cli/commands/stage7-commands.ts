@@ -364,4 +364,155 @@ export function registerStage7Commands(program: Command, ctx: Stage7CliContext):
         }
       },
     );
+
+  // Stage 7.3: Provider Compatibility & Validation CLI
+  modelsCmd
+    .command("compatibility")
+    .description("List persisted Provider Compatibility Matrix records")
+    .option("--workspace <dir>", "Workspace root directory")
+    .option("-c, --config <path>", "Path to synapse config file")
+    .option("--provider <id>", "Filter by provider ID")
+    .option("--json", "Output JSON")
+    .action(
+      async (opts: { workspace?: string; config?: string; provider?: string; json?: boolean }) => {
+        const runtime = createStage7Runtime(opts);
+        try {
+          const records = runtime.providerValidation.listCompatibilityMatrix({
+            providerId: opts.provider,
+          });
+          if (opts.json) {
+            ctx.stdout(`${JSON.stringify({ records }, null, 2)}\n`);
+          } else if (records.length === 0) {
+            ctx.stdout("No compatibility records persisted yet. Run 'synapse models validate'.\n");
+          } else {
+            for (const r of records) {
+              ctx.stdout(
+                `${r.providerId}/${r.modelId} | ${r.locality} | auth=${r.authentication} | gen=${r.generation} | stream=${r.streaming} | tools=${r.toolCalling} | cost=${r.costStatus} | conf=${r.confidence}\n`,
+              );
+            }
+          }
+          ctx.setExitCode(0);
+        } finally {
+          await runtime.dispose();
+        }
+      },
+    );
+
+  modelsCmd
+    .command("validate")
+    .description(
+      "Run safe provider readiness & compatibility validation (never auto-runs paid APIs)",
+    )
+    .option("--workspace <dir>", "Workspace root directory")
+    .option("-c, --config <path>", "Path to synapse config file")
+    .option("--provider <id>", "Validate a single provider ID")
+    .option("--live-local", "Opt in to probe local loopback providers (e.g. Ollama)", false)
+    .option("--json", "Output JSON")
+    .action(
+      async (opts: {
+        workspace?: string;
+        config?: string;
+        provider?: string;
+        liveLocal?: boolean;
+        json?: boolean;
+      }) => {
+        const runtime = createStage7Runtime(opts);
+        try {
+          const report = await runtime.providerValidation.validateProviders({
+            providerIds: opts.provider ? [opts.provider] : undefined,
+            optInLivePaid: false,
+            optInLiveLocal: Boolean(opts.liveLocal),
+            actorId: "cli-operator",
+          });
+          if (opts.json) {
+            ctx.stdout(`${JSON.stringify(report, null, 2)}\n`);
+          } else {
+            for (const r of report.results) {
+              ctx.stdout(
+                `${r.providerId} (${r.locality}) | cred=${r.credentialStatus} | outcome=${r.outcome} | ${r.summary}\n`,
+              );
+            }
+          }
+          ctx.setExitCode(0);
+        } finally {
+          await runtime.dispose();
+        }
+      },
+    );
+
+  const intelCmd = program
+    .command("intelligence")
+    .description("Inspect persistent Model Intelligence profiles, insights, and recommendations");
+
+  intelCmd
+    .command("profiles")
+    .description("List longitudinal ModelPerformanceProfile summaries")
+    .option("--workspace <dir>", "Workspace root directory")
+    .option("-c, --config <path>", "Path to synapse config file")
+    .option("--provider <id>", "Filter by provider ID")
+    .option("--model <id>", "Filter by model ID")
+    .option("--json", "Output JSON")
+    .action(
+      async (opts: {
+        workspace?: string;
+        config?: string;
+        provider?: string;
+        model?: string;
+        json?: boolean;
+      }) => {
+        const runtime = createStage7Runtime(opts);
+        try {
+          const profiles = runtime.modelIntelligence.listPerformanceProfiles({
+            providerId: opts.provider,
+            modelId: opts.model,
+          });
+          if (opts.json) {
+            ctx.stdout(`${JSON.stringify({ profiles }, null, 2)}\n`);
+          } else if (profiles.length === 0) {
+            ctx.stdout("No evaluation history recorded yet.\n");
+          } else {
+            for (const p of profiles) {
+              ctx.stdout(
+                `${p.providerId}/${p.modelId} [${p.benchmarkVersion}] | n=${p.totalSamples} | score=${p.overallAverageScore} | lat=${p.overallAverageLatencyMs}ms | cost=${p.costStatus} | conf=${p.overallConfidence}\n`,
+              );
+            }
+          }
+          ctx.setExitCode(0);
+        } finally {
+          await runtime.dispose();
+        }
+      },
+    );
+
+  intelCmd
+    .command("insights")
+    .description("Analyze and display verifiable model performance & regression insights")
+    .option("--workspace <dir>", "Workspace root directory")
+    .option("-c, --config <path>", "Path to synapse config file")
+    .option("--refresh", "Re-run insight analysis over evaluation history", false)
+    .option("--json", "Output JSON")
+    .action(
+      async (opts: { workspace?: string; config?: string; refresh?: boolean; json?: boolean }) => {
+        const runtime = createStage7Runtime(opts);
+        try {
+          const insights = opts.refresh
+            ? runtime.modelIntelligence.analyzeInsights({ persist: true })
+            : runtime.modelIntelligence.listInsights();
+          if (opts.json) {
+            ctx.stdout(`${JSON.stringify({ insights }, null, 2)}\n`);
+          } else if (insights.length === 0) {
+            ctx.stdout("No model intelligence insights detected yet.\n");
+          } else {
+            for (const i of insights) {
+              ctx.stdout(
+                `[${i.severity}] ${i.kind} | ${i.providerId}/${i.modelId} (${i.category}) | conf=${i.confidence} | ${i.summary}\n`,
+              );
+            }
+          }
+          ctx.setExitCode(0);
+        } finally {
+          await runtime.dispose();
+        }
+      },
+    );
 }

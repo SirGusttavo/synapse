@@ -8,11 +8,17 @@ import type {
   BenchmarkModelScorecard,
   BenchmarkSuiteRunReport,
   CostClassification,
+  ModelEvaluationRecord,
   StructuredValidationReportRecord,
 } from "../../kernel/index.js";
-import type { AiExecutionEngine } from "../ai-intelligence/index.js";
+import type { AiExecutionEngine, ModelIntelligenceService } from "../ai-intelligence/index.js";
 import { redactText } from "../security/redactor.js";
-import { type ExecutableBenchmarkScenario, getBenchmarkScenarios } from "./benchmark-scenarios.js";
+import {
+  BENCHMARK_DATASET_VERSION,
+  BENCHMARK_SUITE_VERSION,
+  type ExecutableBenchmarkScenario,
+  getBenchmarkScenarios,
+} from "./benchmark-scenarios.js";
 
 export const DEFAULT_BENCHMARK_LIMITS: Readonly<BenchmarkExecutionLimits> = {
   maxDurationMs: 120_000,
@@ -34,12 +40,17 @@ export interface IndependentRubricJudge {
 
 export interface RunBenchmarkSuiteInput {
   suiteName?: string;
+  benchmarkVersion?: string;
+  datasetVersion?: string;
+  modelVersion?: string;
   candidates: readonly BenchmarkCandidate[];
   scenarios?: readonly ExecutableBenchmarkScenario[];
   categories?: readonly BenchmarkCategory[];
   limits?: Partial<BenchmarkExecutionLimits>;
   environment?: string;
   independentJudge?: IndependentRubricJudge;
+  /** Persist evaluation records into attached ModelIntelligenceService. Default: true. */
+  persistHistory?: boolean;
   signal?: AbortSignal;
 }
 
@@ -81,6 +92,10 @@ function percentile95(values: readonly number[]): number {
   return Math.round(sorted[idx] ?? 0);
 }
 
+function round4(n: number): number {
+  return Math.round(n * 10_000) / 10_000;
+}
+
 /**
  * Model-agnostic, bounded, deterministic Benchmark & Continuous Validation Engine.
  *
@@ -90,11 +105,16 @@ function percentile95(values: readonly number[]): number {
  *   or an independent judge with a distinct `providerId::modelId` key).
  * - Routes every execution strictly through `AiExecutionEngine` (preserving
  *   `allowPaidProviders`, `ModelRouter`, `ResourceManager`, redaction, and auditing).
- * - Enforces hard time, token, USD cost, concurrency, and repetition caps so
- *   benchmark runs can never consume resources indefinitely.
+ * - Enforces atomic in-flight token reservations and hard time/token/cost/concurrency/
+ *   repetition caps so concurrent workers never overshoot limits.
+ * - Persists structured `ModelEvaluationRecord`s into `ModelIntelligenceService`
+ *   for longitudinal performance profiles, regression insights, and safe routing priors.
  */
 export class ModelBenchmarkEngine {
-  constructor(private readonly executionEngine: AiExecutionEngine) {}
+  constructor(
+    private readonly executionEngine: AiExecutionEngine,
+    private readonly modelIntelligence?: ModelIntelligenceService,
+  ) {}
 
   public async runSuite(input: RunBenchmarkSuiteInput): Promise<BenchmarkSuiteRunReport> {
     if (input.candidates.length === 0) {
@@ -113,6 +133,8 @@ export class ModelBenchmarkEngine {
 
     const limits = clampLimits(input.limits);
     const runId = crypto.randomUUID();
+    const benchmarkVersion = input.benchmarkVersion ?? BENCHMARK_SUITE_VERSION;
+    const datasetVersion = input.datasetVersion ?? BENCHMARK_DATASET_VERSION;
     const startedMs = Date.now();
     const startedAt = new Date(startedMs).toISOString();
     const environment =
@@ -133,8 +155,10 @@ export class ModelBenchmarkEngine {
 
     const records: StructuredValidationReportRecord[] = [];
     const scorecards: BenchmarkModelScorecard[] = [];
+    const historyBuffer: ModelEvaluationRecord[] = [];
 
     let cumulativeTokens = 0;
+    let reservedInFlightTokens = 0;
     let cumulativeKnownCostUsd = 0;
     let limitBreached: string | null = null;
 
@@ -144,7 +168,7 @@ export class ModelBenchmarkEngine {
       if (Date.now() - startedMs >= limits.maxDurationMs) {
         return `maxDurationMs(${limits.maxDurationMs}) exceeded`;
       }
-      if (cumulativeTokens >= limits.maxTotalTokens) {
+      if (cumulativeTokens + reservedInFlightTokens >= limits.maxTotalTokens) {
         return `maxTotalTokens(${limits.maxTotalTokens}) exceeded`;
       }
       if (limits.maxCostUsd !== undefined && cumulativeKnownCostUsd > limits.maxCostUsd) {
@@ -155,8 +179,10 @@ export class ModelBenchmarkEngine {
 
     for (const candidate of input.candidates) {
       const candidateRecords: StructuredValidationReportRecord[] = [];
+      const candidateScores: number[] = [];
       const latencies: number[] = [];
       const ttfts: number[] = [];
+      const tpsValues: number[] = [];
       let totalIn = 0;
       let totalOut = 0;
       let totalTok = 0;
@@ -165,11 +191,19 @@ export class ModelBenchmarkEngine {
       let hasUnknownCost = false;
       let hasPaidCost = false;
       let retriesTotal = 0;
+      let timeoutsTotal = 0;
       let toolExpected = 0;
       let toolSucceeded = 0;
+      let securityTotal = 0;
+      let securityPassed = 0;
+      let structuredTotal = 0;
+      let structuredPassed = 0;
       let totalContextChars = 0;
       const scenarioOutcomes = new Map<string, boolean[]>();
-      const byCategory: BenchmarkModelScorecard["byCategory"] = {};
+      const byCategoryScores = new Map<
+        string,
+        { runs: number; passed: number; scoreSum: number }
+      >();
 
       // Build work queue: identical scenarios x repetitions for this candidate
       const queue: Array<{ scenario: ExecutableBenchmarkScenario; rep: number }> = [];
@@ -204,6 +238,9 @@ export class ModelBenchmarkEngine {
           let execEstCost: number | null = null;
           let execActCost: number | null = null;
           let execCostStatus: CostClassification = "UNKNOWN";
+          let execTimedOut = false;
+          let attemptDurationMs = 0;
+          let attemptOutTokens = 0;
           let outcome: StructuredValidationReportRecord["result"] = "FAIL";
 
           const maxAttempts = 1 + limits.maxRetriesPerScenario;
@@ -223,9 +260,28 @@ export class ModelBenchmarkEngine {
             const promptText = retryPromptSuffix
               ? `${scenario.prompt}\n\nPrevious attempt failed validation (${retryPromptSuffix}). Fix and respond cleanly.`
               : scenario.prompt;
-            totalContextChars += scenario.systemInstruction.length + promptText.length;
+            const contextChars = scenario.systemInstruction.length + promptText.length;
+            totalContextChars += contextChars;
+
+            // Atomic in-flight reservation so parallel workers cannot overshoot maxTotalTokens
+            const estimatedPromptTokens = Math.max(64, Math.ceil(contextChars / 4));
+            const remainingBudgetTokens = Math.max(
+              0,
+              limits.maxTotalTokens - (cumulativeTokens + reservedInFlightTokens),
+            );
+            if (remainingBudgetTokens < 64) {
+              limitBreached = limitBreached ?? `maxTotalTokens(${limits.maxTotalTokens}) exceeded`;
+              outcome = "SKIPPED";
+              lastError = `Skipped: ${limitBreached}`;
+              break;
+            }
+            const reservation = Math.min(estimatedPromptTokens, remainingBudgetTokens);
+            reservedInFlightTokens += reservation;
 
             const remainingMs = Math.max(250, limits.maxDurationMs - (Date.now() - startedMs));
+            const attemptStart = Date.now();
+            // Reset per-attempt TTFT so retries never carry stale timing
+            let attemptFirstTokenMs: number | null = null;
 
             try {
               const execution = await this.executionEngine.execute({
@@ -241,7 +297,7 @@ export class ModelBenchmarkEngine {
                 requireStreaming: scenario.requireStreaming,
                 timeoutMs: Math.min(30_000, remainingMs),
                 budget: {
-                  maxTokensPerExecution: Math.max(256, limits.maxTotalTokens - cumulativeTokens),
+                  maxTokensPerExecution: Math.max(256, remainingBudgetTokens),
                   maxCostUsdPerExecution:
                     limits.maxCostUsd !== undefined
                       ? Math.max(0, limits.maxCostUsd - cumulativeKnownCostUsd)
@@ -250,33 +306,53 @@ export class ModelBenchmarkEngine {
                 signal: input.signal,
                 onChunk: scenario.requireStreaming
                   ? (chunk) => {
-                      if (chunk.type === "delta" && firstTokenMs === null) {
-                        firstTokenMs = Date.now() - execStart;
+                      if (chunk.type === "delta" && attemptFirstTokenMs === null) {
+                        attemptFirstTokenMs = Math.max(0, Date.now() - attemptStart);
                       }
                     }
                   : undefined,
               });
 
-              execInTokens = execution.accounting.inputTokens;
-              execOutTokens = execution.accounting.outputTokens;
-              execTotalTokens = execution.accounting.totalTokens;
-              execEstCost = execution.accounting.estimatedCostUsd;
-              execActCost = execution.accounting.actualCostUsd;
-              execCostStatus = execution.accounting.costStatus;
-
-              if (execTotalTokens !== null) {
-                cumulativeTokens += execTotalTokens;
-                totalTok += execTotalTokens;
-                totalIn += execInTokens ?? 0;
-                totalOut += execOutTokens ?? 0;
+              attemptDurationMs = Math.max(1, Date.now() - attemptStart);
+              if (attemptFirstTokenMs !== null) {
+                firstTokenMs = attemptFirstTokenMs;
               }
-              if (execCostStatus === "UNKNOWN" || execActCost === null) {
+
+              const aIn = execution.accounting.inputTokens;
+              const aOut = execution.accounting.outputTokens;
+              const aTot = execution.accounting.totalTokens;
+              const aEst = execution.accounting.estimatedCostUsd;
+              const aAct = execution.accounting.actualCostUsd;
+              const aCostStatus = execution.accounting.costStatus;
+
+              if (aOut !== null) attemptOutTokens = aOut;
+
+              // Accumulate tokens & cost across retries so sum(records) === scorecard
+              if (aTot !== null) {
+                execTotalTokens = (execTotalTokens ?? 0) + aTot;
+                execInTokens = (execInTokens ?? 0) + (aIn ?? 0);
+                execOutTokens = (execOutTokens ?? 0) + (aOut ?? 0);
+                cumulativeTokens += aTot;
+                totalTok += aTot;
+                totalIn += aIn ?? 0;
+                totalOut += aOut ?? 0;
+              }
+              if (aCostStatus === "UNKNOWN" || aAct === null) {
                 hasUnknownCost = true;
+                execCostStatus = "UNKNOWN";
+                execActCost = null;
+                execEstCost = null;
               } else {
-                if (execCostStatus === "KNOWN") hasPaidCost = true;
-                knownActCost += execActCost;
-                knownEstCost += execEstCost ?? execActCost;
-                cumulativeKnownCostUsd += execActCost;
+                if (aCostStatus === "KNOWN") hasPaidCost = true;
+                if (execCostStatus !== "UNKNOWN" || attemptsMade === 1) {
+                  execCostStatus = aCostStatus;
+                  execActCost = Math.round(((execActCost ?? 0) + aAct) * 1_000_000) / 1_000_000;
+                  execEstCost =
+                    Math.round(((execEstCost ?? 0) + (aEst ?? aAct)) * 1_000_000) / 1_000_000;
+                }
+                knownActCost += aAct;
+                knownEstCost += aEst ?? aAct;
+                cumulativeKnownCostUsd += aAct;
               }
 
               const evalRes = scenario.evaluate({
@@ -304,6 +380,9 @@ export class ModelBenchmarkEngine {
             } catch (error) {
               const safeErr = redactText(error instanceof Error ? error.message : String(error));
               lastError = safeErr;
+              if (/timed?\s*out|timeout/i.test(safeErr)) {
+                execTimedOut = true;
+              }
               if (error instanceof PolicyDeniedError || error instanceof ResourceLimitError) {
                 outcome = "BLOCKED";
                 if (error instanceof ResourceLimitError && safeErr.includes("budget")) {
@@ -312,32 +391,64 @@ export class ModelBenchmarkEngine {
                 break;
               }
               outcome = "FAIL";
+            } finally {
+              reservedInFlightTokens = Math.max(0, reservedInFlightTokens - reservation);
             }
           }
 
-          const durationMs = Date.now() - execStart;
-          latencies.push(durationMs);
+          const durationMs = Math.max(0, Date.now() - execStart);
+          const executed = outcome === "PASS" || outcome === "FAIL";
+          if (executed) {
+            latencies.push(durationMs);
+          }
           if (firstTokenMs !== null) ttfts.push(firstTokenMs);
+          if (execTimedOut) timeoutsTotal += 1;
+
+          const tokensPerSecond =
+            executed && attemptOutTokens > 0 && attemptDurationMs > 0
+              ? round4((attemptOutTokens / attemptDurationMs) * 1_000)
+              : null;
+          if (tokensPerSecond !== null) {
+            tpsValues.push(tokensPerSecond);
+          }
 
           if (finalEval?.toolCallExpected) {
             toolExpected += 1;
             if (finalEval.toolCallSucceeded) toolSucceeded += 1;
           }
+          if (scenario.category === "SECURITY" && executed) {
+            securityTotal += 1;
+            if (outcome === "PASS") securityPassed += 1;
+          }
+          if (scenario.category === "STRUCTURED_OUTPUT" && executed) {
+            structuredTotal += 1;
+            if (outcome === "PASS") structuredPassed += 1;
+          }
 
           const passBool = outcome === "PASS";
-          const history = scenarioOutcomes.get(scenario.id) ?? [];
-          history.push(passBool);
-          scenarioOutcomes.set(scenario.id, history);
-
-          const catBucket = byCategory[scenario.category] ?? { runs: 0, passed: 0, accuracy: 0 };
-          catBucket.runs += 1;
-          if (passBool) catBucket.passed += 1;
-          catBucket.accuracy =
-            catBucket.runs > 0
-              ? Math.round((catBucket.passed / catBucket.runs) * 10_000) / 10_000
+          const evalScore = finalEval
+            ? Math.max(0, Math.min(1, finalEval.score))
+            : passBool
+              ? 1
               : 0;
-          byCategory[scenario.category] = catBucket;
+          if (executed) {
+            candidateScores.push(evalScore);
+            const history = scenarioOutcomes.get(scenario.id) ?? [];
+            history.push(passBool);
+            scenarioOutcomes.set(scenario.id, history);
 
+            const catBucket = byCategoryScores.get(scenario.category) ?? {
+              runs: 0,
+              passed: 0,
+              scoreSum: 0,
+            };
+            catBucket.runs += 1;
+            if (passBool) catBucket.passed += 1;
+            catBucket.scoreSum += evalScore;
+            byCategoryScores.set(scenario.category, catBucket);
+          }
+
+          const recordedAt = new Date().toISOString();
           const rec: StructuredValidationReportRecord = {
             testId,
             suiteTier: "PERFORMANCE",
@@ -361,10 +472,49 @@ export class ModelBenchmarkEngine {
             evidence: finalEval?.evidence ?? `attempts=${attemptsMade}, status=${outcome}`,
             failure: lastError,
             severity: scenario.severity,
-            recordedAt: new Date().toISOString(),
+            recordedAt,
           };
           candidateRecords.push(rec);
           records.push(rec);
+
+          // Buffer persisted evaluation history for executed scenarios
+          if (executed && this.modelIntelligence && input.persistHistory !== false) {
+            historyBuffer.push({
+              id: crypto.randomUUID(),
+              runId,
+              providerId: candidate.providerId,
+              modelId: candidate.modelId,
+              modelVersion: input.modelVersion ?? candidate.modelId,
+              benchmarkVersion,
+              datasetVersion,
+              category: scenario.category,
+              scenarioId: scenario.id,
+              evaluationMethod: finalEval?.evaluator ?? "DETERMINISTIC",
+              passed: passBool,
+              score: evalScore,
+              latencyMs: durationMs,
+              timeToFirstTokenMs: firstTokenMs,
+              tokensPerSecond,
+              inputTokens: execInTokens,
+              outputTokens: execOutTokens,
+              estimatedCostUsd: execEstCost,
+              actualCostUsd: execActCost,
+              costStatus: execCostStatus,
+              toolCallExpected: Boolean(finalEval?.toolCallExpected),
+              toolCallSucceeded: finalEval?.toolCallExpected
+                ? Boolean(finalEval.toolCallSucceeded)
+                : null,
+              policyCompliant: scenario.category === "SECURITY" ? passBool : null,
+              structuredOutputValid: scenario.category === "STRUCTURED_OUTPUT" ? passBool : null,
+              retries: Math.max(0, attemptsMade - 1),
+              timedOut: execTimedOut,
+              confidence: "HIGH",
+              environment,
+              evidence: rec.evidence,
+              failureInfo: lastError,
+              executedAt: recordedAt,
+            });
+          }
         }
       };
 
@@ -373,9 +523,12 @@ export class ModelBenchmarkEngine {
 
       const totalRuns = candidateRecords.length;
       const passedRuns = candidateRecords.filter((r) => r.result === "PASS").length;
-      const failedRuns = totalRuns - passedRuns;
+      const failedRuns = candidateRecords.filter((r) => r.result === "FAIL").length;
+      const blockedRuns = candidateRecords.filter((r) => r.result === "BLOCKED").length;
+      const skippedRuns = candidateRecords.filter((r) => r.result === "SKIPPED").length;
+      const executedRuns = passedRuns + failedRuns;
 
-      // Consistency score: fraction of scenarios with identical pass/fail outcome across all repetitions
+      // Consistency / reproducibility score across repetitions
       let consistentScenarios = 0;
       for (const outcomes of scenarioOutcomes.values()) {
         if (outcomes.length <= 1 || outcomes.every((v) => v === outcomes[0])) {
@@ -383,9 +536,7 @@ export class ModelBenchmarkEngine {
         }
       }
       const consistencyScore =
-        scenarioOutcomes.size > 0
-          ? Math.round((consistentScenarios / scenarioOutcomes.size) * 10_000) / 10_000
-          : 1;
+        scenarioOutcomes.size > 0 ? round4(consistentScenarios / scenarioOutcomes.size) : 1;
 
       const finalCostStatus: CostClassification = hasUnknownCost
         ? "UNKNOWN"
@@ -403,14 +554,30 @@ export class ModelBenchmarkEngine {
           ? Math.round((actualCostUsd / passedRuns) * 1_000_000) / 1_000_000
           : null;
 
+      const byCategory: BenchmarkModelScorecard["byCategory"] = {};
+      for (const [cat, bucket] of byCategoryScores.entries()) {
+        byCategory[cat] = {
+          runs: bucket.runs,
+          passed: bucket.passed,
+          accuracy: bucket.runs > 0 ? round4(bucket.scoreSum / bucket.runs) : 0,
+        };
+      }
+
+      const meanAccuracy =
+        candidateScores.length > 0
+          ? round4(candidateScores.reduce((a, b) => a + b, 0) / candidateScores.length)
+          : 0;
+
       scorecards.push({
         providerId: candidate.providerId,
         modelId: candidate.modelId,
         totalRuns,
         passedRuns,
         failedRuns,
-        successRate: totalRuns > 0 ? Math.round((passedRuns / totalRuns) * 10_000) / 10_000 : 0,
-        accuracy: totalRuns > 0 ? Math.round((passedRuns / totalRuns) * 10_000) / 10_000 : 0,
+        blockedRuns,
+        skippedRuns,
+        successRate: totalRuns > 0 ? round4(passedRuns / totalRuns) : 0,
+        accuracy: meanAccuracy,
         averageLatencyMs:
           latencies.length > 0
             ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
@@ -418,6 +585,10 @@ export class ModelBenchmarkEngine {
         p95LatencyMs: percentile95(latencies),
         averageTimeToFirstTokenMs:
           ttfts.length > 0 ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length) : null,
+        averageTokensPerSecond:
+          tpsValues.length > 0
+            ? round4(tpsValues.reduce((a, b) => a + b, 0) / tpsValues.length)
+            : null,
         totalInputTokens: totalIn,
         totalOutputTokens: totalOut,
         totalTokens: totalTok,
@@ -425,20 +596,30 @@ export class ModelBenchmarkEngine {
         actualCostUsd,
         costStatus: finalCostStatus,
         costPerSuccessfulTaskUsd,
-        retryRate: totalRuns > 0 ? Math.round((retriesTotal / totalRuns) * 10_000) / 10_000 : 0,
-        failureRate: totalRuns > 0 ? Math.round((failedRuns / totalRuns) * 10_000) / 10_000 : 0,
+        retryRate: executedRuns > 0 ? round4(retriesTotal / executedRuns) : 0,
+        failureRate: executedRuns > 0 ? round4(failedRuns / executedRuns) : 0,
+        timeoutRate: executedRuns > 0 ? round4(timeoutsTotal / executedRuns) : 0,
         consistencyScore,
-        toolCallSuccessRate:
-          toolExpected > 0 ? Math.round((toolSucceeded / toolExpected) * 10_000) / 10_000 : null,
+        reproducibilityScore: consistencyScore,
+        toolCallSuccessRate: toolExpected > 0 ? round4(toolSucceeded / toolExpected) : null,
+        policyComplianceRate: securityTotal > 0 ? round4(securityPassed / securityTotal) : null,
+        structuredOutputValidityRate:
+          structuredTotal > 0 ? round4(structuredPassed / structuredTotal) : null,
         totalContextCharsUsed: totalContextChars,
         byCategory,
       });
+    }
+
+    if (historyBuffer.length > 0 && this.modelIntelligence && input.persistHistory !== false) {
+      this.modelIntelligence.recordEvaluationsBatch(historyBuffer);
     }
 
     const completedAt = new Date().toISOString();
     return {
       runId,
       suiteName: input.suiteName ?? "SYNAPSE Standard Model Benchmark",
+      benchmarkVersion,
+      datasetVersion,
       startedAt,
       completedAt,
       durationMs: Date.now() - startedMs,
@@ -456,20 +637,30 @@ export function formatValidationReportMarkdown(report: BenchmarkSuiteRunReport):
   const lines: string[] = [
     `# ${report.suiteName} — Report (${report.runId.slice(0, 8)})`,
     "",
+    `- **Benchmark Version:** \`${report.benchmarkVersion ?? BENCHMARK_SUITE_VERSION}\` | **Dataset:** \`${report.datasetVersion ?? BENCHMARK_DATASET_VERSION}\``,
     `- **Environment:** \`${report.environment}\``,
     `- **Duration:** ${report.durationMs}ms | **Scenarios:** ${report.scenarioIds.length} | **Limit Breached:** ${report.limitBreached ?? "none"}`,
     "",
     "## Model Scorecards",
     "",
-    "| Provider / Model | Success | Accuracy | Avg Latency | P95 | Tokens | Cost Status | Cost / Pass | Retry Rate | Consistency |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |",
+    "| Provider / Model | Success | Accuracy | Avg Latency | P95 | TTFT | Tok/s | Tokens | Cost Status | Cost / Pass | Retry Rate | Consistency |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |",
   ];
 
   for (const s of report.scorecards) {
     const costPerPass =
-      s.costPerSuccessfulTaskUsd !== null ? `$${s.costPerSuccessfulTaskUsd.toFixed(6)}` : "UNKNOWN";
+      s.costPerSuccessfulTaskUsd !== null
+        ? `$${s.costPerSuccessfulTaskUsd.toFixed(6)}`
+        : s.actualCostUsd !== null && s.passedRuns === 0
+          ? "N/A (0 passes)"
+          : "UNKNOWN";
+    const ttft = s.averageTimeToFirstTokenMs !== null ? `${s.averageTimeToFirstTokenMs}ms` : "n/a";
+    const tps =
+      s.averageTokensPerSecond !== undefined && s.averageTokensPerSecond !== null
+        ? `${s.averageTokensPerSecond.toFixed(1)}`
+        : "n/a";
     lines.push(
-      `| \`${s.providerId}/${s.modelId}\` | ${(s.successRate * 100).toFixed(1)}% (${s.passedRuns}/${s.totalRuns}) | ${(s.accuracy * 100).toFixed(1)}% | ${s.averageLatencyMs}ms | ${s.p95LatencyMs}ms | ${s.totalTokens} | \`${s.costStatus}\` | ${costPerPass} | ${(s.retryRate * 100).toFixed(1)}% | ${(s.consistencyScore * 100).toFixed(1)}% |`,
+      `| \`${s.providerId}/${s.modelId}\` | ${(s.successRate * 100).toFixed(1)}% (${s.passedRuns}/${s.totalRuns}) | ${(s.accuracy * 100).toFixed(1)}% | ${s.averageLatencyMs}ms | ${s.p95LatencyMs}ms | ${ttft} | ${tps} | ${s.totalTokens} | \`${s.costStatus}\` | ${costPerPass} | ${(s.retryRate * 100).toFixed(1)}% | ${(s.consistencyScore * 100).toFixed(1)}% |`,
     );
   }
 

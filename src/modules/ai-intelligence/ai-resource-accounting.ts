@@ -375,7 +375,12 @@ export class AiResourceAccountingService {
     if (this.repository) {
       return this.repository.summarizeUsage(filter);
     }
-    const items = this.listAccounting(filter);
+    const items = this.inMemoryHistory.filter((r) => {
+      if (filter?.projectId && r.projectId !== filter.projectId) return false;
+      if (filter?.workOrderId && r.workOrderId !== filter.workOrderId) return false;
+      if (filter?.sinceIso && r.recordedAt < filter.sinceIso) return false;
+      return true;
+    });
     const byProvider: ProjectAiUsageSummary["byProvider"] = {};
     let totalInputTokens = 0;
     let totalOutputTokens = 0;

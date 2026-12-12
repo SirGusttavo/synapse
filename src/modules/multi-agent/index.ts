@@ -11,6 +11,10 @@ export {
   UpsertAgentProfileSchema,
 } from "./agent-registry.js";
 export {
+  IntelligentAgentSelector,
+  type IntelligentAgentSelectorOptions,
+} from "./agent-selector.js";
+export {
   CustomOrchestrationNodeSchema,
   MultiAgentOrchestrator,
   type MultiAgentOrchestratorOptions,

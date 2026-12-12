@@ -7,6 +7,9 @@ import type {
 import { extractJsonFromLlmOutput, type ProviderToolDeclaration } from "../agent-gateway/index.js";
 import { scanForPromptInjection } from "../security/index.js";
 
+export const BENCHMARK_DATASET_VERSION = "synapse-dataset-2026.12.11";
+export const BENCHMARK_SUITE_VERSION = "synapse-bench-v2.0";
+
 export interface ExecutableBenchmarkScenario extends BenchmarkScenarioDefinition {
   tools?: readonly ProviderToolDeclaration[];
   evaluate: (output: {

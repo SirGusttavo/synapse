@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
 import type {
+  BenchmarkCategory,
   CostClassification,
   ModelCatalogEntry,
   ModelHealthRecord,
   ModelQualityTier,
   ModelRoutingDecision,
+  ModelRoutingRecommendation,
   ModelSelectionCriteria,
   ModelSpeedTier,
   NormalizedProviderErrorCode,
@@ -13,6 +15,7 @@ import type {
 } from "../../kernel/index.js";
 import type { ProviderRegistry } from "../agent-gateway/index.js";
 import type { ModelCatalog } from "./model-catalog.js";
+import type { ModelIntelligenceService } from "./model-intelligence.js";
 
 const QUALITY_RANK: Record<ModelQualityTier, number> = {
   BASIC: 1,
@@ -32,6 +35,7 @@ export function estimateCostForModel(
   inputTokens: number,
   outputTokens: number,
   isTrulyLocalOverride?: boolean,
+  thoughtTokens = 0,
 ): { estimatedCostUsd: number | null; costStatus: CostClassification } {
   const isTrulyLocal =
     isTrulyLocalOverride !== undefined
@@ -45,9 +49,10 @@ export function estimateCostForModel(
     model.pricing.inputPerMillionUsd !== null &&
     model.pricing.outputPerMillionUsd !== null
   ) {
+    const billableOutputTokens = Math.max(0, outputTokens) + Math.max(0, thoughtTokens);
     const cost =
       (Math.max(0, inputTokens) / 1_000_000) * model.pricing.inputPerMillionUsd +
-      (Math.max(0, outputTokens) / 1_000_000) * model.pricing.outputPerMillionUsd;
+      (billableOutputTokens / 1_000_000) * model.pricing.outputPerMillionUsd;
     return {
       estimatedCostUsd: Math.round(cost * 1_000_000) / 1_000_000,
       costStatus: "KNOWN",
@@ -56,12 +61,31 @@ export function estimateCostForModel(
   return { estimatedCostUsd: null, costStatus: "UNKNOWN" };
 }
 
+function mapCriteriaToBenchmarkCategory(criteria: ModelSelectionCriteria): BenchmarkCategory {
+  if (criteria.requireToolCalling) return "AGENTIC";
+  if (criteria.requireStructuredOutput || criteria.profile === "STRUCTURED_EXTRACTION") {
+    return "STRUCTURED_OUTPUT";
+  }
+  if (criteria.profile === "CODE_ANALYSIS") return "CODING";
+  if (
+    criteria.profile === "DEEP_RESEARCH" ||
+    criteria.profile === "SUMMARIZATION" ||
+    criteria.profile === "EXERCISE_GENERATION"
+  ) {
+    return "KNOWLEDGE";
+  }
+  return "REASONING";
+}
+
 export interface ModelRouterOptions {
   catalog: ModelCatalog;
   providerRegistry: ProviderRegistry;
   isPaidAllowed: () => boolean;
   allowedProviders?: () => string[];
   eventBus?: SynapseEventBus;
+  modelIntelligence?: ModelIntelligenceService;
+  /** Enable confidence-gated adaptive quality priors in AUTO / QUALITY_OPTIMIZED / LOCAL_FIRST. Default: true when modelIntelligence is supplied. */
+  enableAdaptiveHistoryPriors?: boolean;
 }
 
 interface ScoredCandidate {
@@ -84,6 +108,8 @@ export class ModelSelector {
     private readonly providerRegistry: ProviderRegistry,
     private readonly isPaidAllowed: () => boolean,
     private readonly allowedProviders?: () => string[],
+    private readonly modelIntelligence?: ModelIntelligenceService,
+    private readonly enableAdaptiveHistoryPriors = true,
   ) {}
 
   public evaluateCandidates(criteria: ModelSelectionCriteria): {
@@ -248,7 +274,7 @@ export class ModelSelector {
         }
       }
 
-      const { score, reason } = this.scoreModel(
+      const baseScored = this.scoreModel(
         model,
         criteria,
         modelHealth,
@@ -256,13 +282,40 @@ export class ModelSelector {
         costStatus,
         isTrulyLocal,
       );
-      eligible.push({ model, score, estimatedCostUsd, costStatus, providerIsPaid, reason });
+      let finalScore = baseScored.score;
+      let finalReason = baseScored.reason;
+      // Apply confidence-gated historical quality priors strictly AFTER all security/privacy/budget/health gates
+      if (
+        this.modelIntelligence &&
+        this.enableAdaptiveHistoryPriors &&
+        criteria.mode !== "MANUAL" &&
+        criteria.mode !== "PREFERRED_MODEL"
+      ) {
+        const category = mapCriteriaToBenchmarkCategory(criteria);
+        const signal = this.modelIntelligence.getAdaptiveRoutingSignal(
+          model.providerId,
+          model.id,
+          category,
+        );
+        if (signal) {
+          finalScore = Math.round((finalScore + signal.routingBonus) * 100) / 100;
+          finalReason = `${finalReason}+history(${category}:${signal.confidence},n=${signal.sampleCount},bonus=${signal.routingBonus})`;
+        }
+      }
+      eligible.push({
+        model,
+        score: finalScore,
+        estimatedCostUsd,
+        costStatus,
+        providerIsPaid,
+        reason: finalReason,
+      });
       evaluations.push({
         providerId: model.providerId,
         modelId: model.id,
         eligible: true,
-        score,
-        reason,
+        score: finalScore,
+        reason: finalReason,
       });
     }
 
@@ -489,17 +542,75 @@ export class ModelRouter {
   public readonly fallbackEngine: ModelFallbackEngine;
   private readonly eventBus?: SynapseEventBus;
   private readonly providerRegistry: ProviderRegistry;
+  private readonly modelIntelligence?: ModelIntelligenceService;
+  private readonly isPaidAllowedFn: () => boolean;
+  private readonly allowedProvidersFn?: () => string[];
 
   constructor(options: ModelRouterOptions) {
     this.providerRegistry = options.providerRegistry;
     this.eventBus = options.eventBus;
+    this.modelIntelligence = options.modelIntelligence;
+    this.isPaidAllowedFn = options.isPaidAllowed;
+    this.allowedProvidersFn = options.allowedProviders;
     this.selector = new ModelSelector(
       options.catalog,
       options.providerRegistry,
       options.isPaidAllowed,
       options.allowedProviders,
+      options.modelIntelligence,
+      options.enableAdaptiveHistoryPriors ?? true,
     );
     this.fallbackEngine = new ModelFallbackEngine();
+  }
+
+  public recommendForCategory(
+    category: BenchmarkCategory,
+    opts?: {
+      benchmarkVersion?: string;
+      localOnly?: boolean;
+      preferLowLatency?: boolean;
+      preferLowCost?: boolean;
+    },
+  ): ModelRoutingRecommendation {
+    if (!this.modelIntelligence) {
+      return {
+        category,
+        benchmarkVersion: opts?.benchmarkVersion ?? null,
+        recommendedProviderId: null,
+        recommendedModelId: null,
+        confidence: "LOW",
+        sampleCount: 0,
+        averageScore: null,
+        averageLatencyMs: null,
+        costStatus: "UNKNOWN",
+        reason: "ModelIntelligenceService is not attached to ModelRouter",
+        eligibleForAdaptiveRouting: false,
+        alternatives: [],
+      };
+    }
+    const allowPaid = this.isPaidAllowedFn();
+    const allowList = this.allowedProvidersFn?.() ?? [];
+    const eligibleProviders = this.providerRegistry
+      .list()
+      .filter((p) => {
+        if (!p.isConfigured()) return false;
+        if (allowList.length > 0 && !allowList.includes(p.id)) return false;
+        const paid = this.providerRegistry.isPaidProvider(p.id);
+        if (paid && !allowPaid) return false;
+        if (opts?.localOnly && (paid || p.metadata.locality !== "local")) return false;
+        const health = this.providerRegistry.getHealth(p.id);
+        return (
+          health.state !== "UNAVAILABLE" &&
+          health.state !== "RATE_LIMITED" &&
+          health.state !== "UNCONFIGURED"
+        );
+      })
+      .map((p) => p.id);
+
+    return this.modelIntelligence.recommendForCategory(category, {
+      ...opts,
+      allowedProviderIds: eligibleProviders,
+    });
   }
 
   public route(
