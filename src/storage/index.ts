@@ -26,6 +26,7 @@ export {
   MIGRATION_016_STAGE6_HANDOFF_LEDGER,
   MIGRATION_017_STAGE6_4_WORKORDER_LINKS,
   MIGRATION_018_STAGE7_AI_ORCHESTRATION,
+  MIGRATION_019_STAGE73_MODEL_INTELLIGENCE,
   type Migration,
 } from "./migrations/index.js";
 export {
@@ -100,6 +101,12 @@ export {
   type AiAccountingFilter,
   SqliteStage7Repository,
 } from "./repositories/stage7-repository.js";
+export {
+  type IStage73Repository,
+  type ModelEvaluationFilter,
+  type ModelInsightFilter,
+  SqliteStage73Repository,
+} from "./repositories/stage73-repository.js";
 export { type ITaskRepository, SqliteTaskRepository } from "./repositories/task-repository.js";
 export {
   type AppendWorkEventResult,

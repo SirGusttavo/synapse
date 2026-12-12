@@ -100,11 +100,14 @@ export interface BenchmarkModelScorecard {
   totalRuns: number;
   passedRuns: number;
   failedRuns: number;
+  blockedRuns?: number;
+  skippedRuns?: number;
   successRate: number;
   accuracy: number;
   averageLatencyMs: number;
   p95LatencyMs: number;
   averageTimeToFirstTokenMs: number | null;
+  averageTokensPerSecond?: number | null;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalTokens: number;
@@ -114,8 +117,12 @@ export interface BenchmarkModelScorecard {
   costPerSuccessfulTaskUsd: number | null;
   retryRate: number;
   failureRate: number;
+  timeoutRate?: number;
   consistencyScore: number;
+  reproducibilityScore?: number;
   toolCallSuccessRate: number | null;
+  policyComplianceRate?: number | null;
+  structuredOutputValidityRate?: number | null;
   totalContextCharsUsed: number;
   byCategory: Record<
     string,
@@ -130,6 +137,8 @@ export interface BenchmarkModelScorecard {
 export interface BenchmarkSuiteRunReport {
   runId: string;
   suiteName: string;
+  benchmarkVersion?: string;
+  datasetVersion?: string;
   startedAt: string;
   completedAt: string;
   durationMs: number;
