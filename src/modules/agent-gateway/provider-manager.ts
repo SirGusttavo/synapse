@@ -7,7 +7,10 @@ import type {
   ProviderModelInfo,
 } from "../../kernel/stage3-types.js";
 import type { IProviderConfigRepository } from "../../storage/index.js";
-import type { CredentialVault } from "../security/credential-vault.js";
+import {
+  type CredentialVault,
+  isReservedInternalCredentialKey,
+} from "../security/credential-vault.js";
 import { redactText } from "../security/redactor.js";
 import type { AgentGateway } from "./gateway.js";
 import { AnthropicProvider, DEFAULT_ANTHROPIC_BASE_URL } from "./providers/anthropic.provider.js";
@@ -220,9 +223,16 @@ export class ProviderManager {
     }
 
     const d = parsed.data;
+    if (d.credentialRef && isReservedInternalCredentialKey(d.credentialRef)) {
+      throw new ValidationError(
+        `Credential reference '${d.credentialRef}' targets a reserved internal vault key and cannot be bound to a provider`,
+      );
+    }
     let normalizedUrl: string | null = null;
     if (d.type === "ollama") {
-      normalizedUrl = validateProviderBaseUrl(d.baseUrl ?? DEFAULT_OLLAMA_BASE_URL, d.allowRemote);
+      normalizedUrl = validateProviderBaseUrl(d.baseUrl ?? DEFAULT_OLLAMA_BASE_URL, d.allowRemote, {
+        requireHttpsForRemote: true,
+      });
     } else if (d.type === "openai") {
       if (!d.baseUrl || d.baseUrl.replace(/\/+$/, "") === DEFAULT_OPENAI_BASE_URL) {
         normalizedUrl = DEFAULT_OPENAI_BASE_URL;

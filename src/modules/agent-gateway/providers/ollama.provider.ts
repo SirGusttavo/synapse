@@ -413,7 +413,11 @@ export class OllamaProvider implements IAgentProvider {
     outputTokens: number;
   }> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("Stream timed out")), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("Stream timed out"));
+    }, this.timeoutMs);
     const onExternalAbort = () => controller.abort(params.signal?.reason ?? new Error("Cancelled"));
     if (params.signal) {
       if (params.signal.aborted) {
@@ -516,17 +520,21 @@ export class OllamaProvider implements IAgentProvider {
       if (error instanceof AgentProviderError) throw error;
       const aborted = controller.signal.aborted;
       const safeErr = redactText(error instanceof Error ? error.message : String(error));
+      const normalizedCode = timedOut ? "TIMEOUT" : aborted ? "CANCELLED" : "NETWORK";
       throw new AgentProviderError(
-        aborted
-          ? `Ollama stream cancelled or timed out for model '${params.model}'`
-          : `Ollama stream failed: ${safeErr}`,
+        timedOut
+          ? `Ollama stream timed out for model '${params.model}'`
+          : aborted
+            ? `Ollama stream cancelled for model '${params.model}'`
+            : `Ollama stream failed: ${safeErr}`,
         {
           details: {
             providerId: this.id,
             model: params.model,
-            cancelled: aborted,
-            normalizedCode: aborted ? "CANCELLED" : "NETWORK",
-            retryable: !aborted,
+            timedOut,
+            cancelled: aborted && !timedOut,
+            normalizedCode,
+            retryable: timedOut || !aborted,
           },
           cause: error,
         },

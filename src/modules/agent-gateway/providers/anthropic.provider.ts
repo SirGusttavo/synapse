@@ -17,6 +17,7 @@ import {
   normalizeProviderError,
   parseRetryAfterMs,
 } from "./error-normalizer.js";
+import { validateProviderBaseUrl } from "./local-http.js";
 
 export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 export const ANTHROPIC_API_VERSION = "2023-06-01";
@@ -123,7 +124,10 @@ export class AnthropicProvider implements IAgentProvider {
   constructor(options: AnthropicProviderOptions = {}) {
     this.id = options.id ?? "anthropic";
     this.displayName = options.displayName ?? "Anthropic Claude (Messages API)";
-    this.baseUrl = (options.baseUrl ?? DEFAULT_ANTHROPIC_BASE_URL).replace(/\/+$/, "");
+    const rawUrl = (options.baseUrl ?? DEFAULT_ANTHROPIC_BASE_URL).trim();
+    this.baseUrl = validateProviderBaseUrl(rawUrl, true, {
+      requireHttpsForRemote: true,
+    }).replace(/\/+$/, "");
     this.staticApiKey = options.apiKey?.trim() || undefined;
     this.resolveApiKeyFn = options.resolveApiKey;
     this.hasApiKeyFn = options.hasApiKey;

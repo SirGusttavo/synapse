@@ -727,11 +727,18 @@ export async function handleApiRoute(
 
   if (method === "POST" && pathname === "/api/providers") {
     const body = parseBody(SaveProviderConfigSchema, await readJsonBody(req));
+    const isCloudOrRemote =
+      body.type === "gemini" ||
+      body.type === "openai" ||
+      body.type === "anthropic" ||
+      body.type === "meta" ||
+      body.allowRemote === true ||
+      Boolean(body.credentialRef);
     const spec = {
       operation: "api.provider.save",
       category: "system" as const,
       input: { id: body.id, type: body.type, enabled: body.enabled ?? true },
-      requiresHumanHighRisk: body.type === "gemini" || body.allowRemote === true,
+      requiresHumanHighRisk: isCloudOrRemote,
     };
     authorizeApiMutation(runtime, auth, spec);
     const provider = runtime.providerManager.saveProvider(body);
@@ -772,11 +779,23 @@ export async function handleApiRoute(
     }
     if (method === "POST" && action === "default") {
       const body = parseBody(SetDefaultProviderBodySchema, await readJsonBody(req));
+      const targetProvider = runtime.providerManager.getProviderConfig(id);
+      const isCloudOrRemoteTarget =
+        id === "gemini" ||
+        id === "openai" ||
+        id === "anthropic" ||
+        id === "meta" ||
+        targetProvider?.type === "gemini" ||
+        targetProvider?.type === "openai" ||
+        targetProvider?.type === "anthropic" ||
+        targetProvider?.type === "meta" ||
+        Boolean(targetProvider?.credentialRef) ||
+        targetProvider?.metadata?.allowRemote === true;
       const spec = {
         operation: "api.provider.set_default",
         category: "system" as const,
         input: { id, defaultModel: body.defaultModel ?? null },
-        requiresHumanHighRisk: id === "gemini",
+        requiresHumanHighRisk: isCloudOrRemoteTarget,
       };
       authorizeApiMutation(runtime, auth, spec);
       const provider = runtime.providerManager.setDefaultProvider(id, body.defaultModel);

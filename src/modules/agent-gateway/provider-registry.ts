@@ -8,6 +8,7 @@ import type {
 import type { AgentGateway } from "./gateway.js";
 import type { ProviderManager } from "./provider-manager.js";
 import { normalizeProviderError } from "./providers/error-normalizer.js";
+import { isLoopbackUrl } from "./providers/local-http.js";
 import type { IAgentProvider } from "./types.js";
 
 export interface ProviderRegistryOptions {
@@ -111,12 +112,18 @@ export class ProviderRegistry {
     }
     const cfg = this.providerManager?.getProviderConfig(providerId);
     if (!cfg) return true;
-    return (
+    if (
       cfg.type === "gemini" ||
       cfg.type === "openai" ||
       cfg.type === "anthropic" ||
       cfg.type === "meta"
-    );
+    ) {
+      return true;
+    }
+    if (cfg.baseUrl && !isLoopbackUrl(cfg.baseUrl)) {
+      return true;
+    }
+    return false;
   }
 
   public recordOutcome(outcome: {
@@ -327,10 +334,19 @@ export class ProviderRegistry {
     }
 
     if (typeof live.checkHealth === "function") {
+      const prev = this.healthByProvider.get(providerId);
       try {
         const res = await live.checkHealth(signal);
         const snap: ProviderHealthSnapshot = isHealthSnapshot(res)
-          ? res
+          ? {
+              ...res,
+              consecutiveFailures: res.available
+                ? 0
+                : Math.max(res.consecutiveFailures, (prev?.consecutiveFailures ?? 0) + 1),
+              rateLimitedUntil: res.available
+                ? null
+                : (res.rateLimitedUntil ?? prev?.rateLimitedUntil ?? null),
+            }
           : {
               providerId,
               providerKind: kind,
@@ -338,8 +354,8 @@ export class ProviderRegistry {
               available: res.available,
               latencyMs: res.latencyMs,
               modelsCount: res.modelsCount,
-              consecutiveFailures: res.available ? 0 : 1,
-              rateLimitedUntil: null,
+              consecutiveFailures: res.available ? 0 : (prev?.consecutiveFailures ?? 0) + 1,
+              rateLimitedUntil: res.available ? null : (prev?.rateLimitedUntil ?? null),
               lastError: res.error,
               checkedAt: res.checkedAt,
             };
@@ -353,11 +369,11 @@ export class ProviderRegistry {
           state: norm.code === "RATE_LIMITED" ? "RATE_LIMITED" : "UNAVAILABLE",
           available: false,
           latencyMs: null,
-          modelsCount: null,
-          consecutiveFailures: 1,
+          modelsCount: prev?.modelsCount ?? null,
+          consecutiveFailures: (prev?.consecutiveFailures ?? 0) + 1,
           rateLimitedUntil: norm.retryAfterMs
             ? new Date(Date.now() + norm.retryAfterMs).toISOString()
-            : null,
+            : (prev?.rateLimitedUntil ?? null),
           lastError: norm.message,
           checkedAt: nowIso,
         };

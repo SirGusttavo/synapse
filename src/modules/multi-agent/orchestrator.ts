@@ -395,6 +395,17 @@ export class MultiAgentOrchestrator {
     return run;
   }
 
+  public cancelAllActiveRuns(reason = "Runtime shutting down"): number {
+    let count = 0;
+    for (const [runId, entry] of this.activeRunControllers.entries()) {
+      entry.cancelled = true;
+      entry.controller.abort(new Error(reason));
+      count += 1;
+      this.activeRunControllers.delete(runId);
+    }
+    return count;
+  }
+
   public async startAndRun(
     rawInput: StartOrchestrationInput,
     opts?: {
@@ -525,7 +536,7 @@ export class MultiAgentOrchestrator {
       priority: classification.complexity === "HIGH" ? "HIGH" : "MEDIUM",
     });
     if (this.workOrderOrchestrator) {
-      this.workOrderOrchestrator.addOrLinkWorkItem({
+      await this.workOrderOrchestrator.addOrLinkWorkItem({
         orderId: workOrderId,
         actorId: coordPrincipal.actorId,
         existingWorkId: rootWork.id,
@@ -1058,14 +1069,20 @@ export class MultiAgentOrchestrator {
         return { ok: true };
       } catch (error) {
         lastError = redactText(error instanceof Error ? error.message : String(error));
-        // Non-retryable governance, identity, approval, validation, resource, or cancellation errors
+        if (opts.signal.aborted) {
+          const cancelledAt = new Date().toISOString();
+          node.status = "CANCELLED";
+          node.error = "Cancelled during execution";
+          node.completedAt = cancelledAt;
+          return { ok: false };
+        }
+        // Non-retryable governance, identity, approval, validation, or resource errors
         if (
           error instanceof PolicyDeniedError ||
           error instanceof IdentityError ||
           error instanceof ApprovalDeniedError ||
           error instanceof ValidationError ||
-          error instanceof ResourceLimitError ||
-          opts.signal.aborted
+          error instanceof ResourceLimitError
         ) {
           break;
         }
@@ -1114,18 +1131,51 @@ export class MultiAgentOrchestrator {
       submitForReview: allCompleted && errors.length === 0,
     });
 
-    // Submit independent ReviewVerdict ONLY when a verified REVIEWER_AGENT actually reviewed upstream deliverables
+    // Submit independent ReviewVerdict ONLY when a verified REVIEWER_AGENT transitively reviewed ALL non-reviewer deliverables
+    // (prevents post-review consolidation or unreviewed parallel branches from altering approved deliverables)
     const reviewerNode = [...run.nodes]
       .reverse()
       .find((n) => n.assignedRole === "REVIEWER" && n.status === "COMPLETED");
 
-    const hasReviewedDeliverable =
+    const collectTransitiveAncestors = (startKey: string): Set<string> => {
+      const visited = new Set<string>();
+      const queue = [startKey];
+      while (queue.length > 0) {
+        const key = queue.shift() as string;
+        const found = run.nodes.find((n) => n.key === key);
+        if (!found) continue;
+        for (const dep of found.dependsOn) {
+          if (!visited.has(dep)) {
+            visited.add(dep);
+            queue.push(dep);
+          }
+        }
+      }
+      return visited;
+    };
+
+    const nonReviewerNodes = run.nodes.filter((n) => n.assignedRole !== "REVIEWER");
+    const reviewerAncestors = reviewerNode
+      ? collectTransitiveAncestors(reviewerNode.key)
+      : new Set<string>();
+    const allDeliverablesReviewed =
       reviewerNode !== undefined &&
-      reviewerNode.dependsOn.length > 0 &&
-      reviewerNode.dependsOn.some((depKey) => {
-        const dep = run.nodes.find((n) => n.key === depKey);
-        return dep !== undefined && dep.status === "COMPLETED" && dep.assignedRole !== "REVIEWER";
-      });
+      nonReviewerNodes.length > 0 &&
+      nonReviewerNodes.every((n) => n.status === "COMPLETED" && reviewerAncestors.has(n.key));
+    // Direct deliverables inspected by the Reviewer (e.g. coordinator-consolidation / final deliverable)
+    // must have clean provenance; earlier quarantined upstream nodes are safe once sanitized downstream.
+    const directReviewedDeliverables = reviewerNode
+      ? reviewerNode.dependsOn
+          .map((depKey) => run.nodes.find((n) => n.key === depKey))
+          .filter((n): n is OrchestrationTaskNode =>
+            Boolean(n && n.status === "COMPLETED" && n.assignedRole !== "REVIEWER"),
+          )
+      : [];
+    const directDeliverablesProvenanceValid =
+      directReviewedDeliverables.length > 0 &&
+      directReviewedDeliverables.every((n) => n.provenance?.validated !== false);
+
+    const hasReviewedDeliverable = allDeliverablesReviewed && directDeliverablesProvenanceValid;
 
     if (reviewerNode && hasReviewedDeliverable && allCompleted && errors.length === 0) {
       const reviewerAgent = this.agentRegistry.getAgent(reviewerNode.assignedAgentId);
@@ -1454,10 +1504,22 @@ export class MultiAgentOrchestrator {
 
   private computeNodeDepth(run: OrchestrationRunRecord, key: string): number {
     const byKey = new Map(run.nodes.map((n) => [n.key, n]));
+    const memo = new Map<string, number>();
+    const visiting = new Set<string>();
     const visit = (k: string): number => {
+      const cached = memo.get(k);
+      if (cached !== undefined) return cached;
+      if (visiting.has(k)) return 0;
       const node = byKey.get(k);
-      if (!node || node.dependsOn.length === 0) return 0;
-      return Math.max(...node.dependsOn.map((d) => visit(d) + 1));
+      if (!node || node.dependsOn.length === 0) {
+        memo.set(k, 0);
+        return 0;
+      }
+      visiting.add(k);
+      const depth = Math.max(...node.dependsOn.map((d) => visit(d) + 1));
+      visiting.delete(k);
+      memo.set(k, depth);
+      return depth;
     };
     return visit(key);
   }

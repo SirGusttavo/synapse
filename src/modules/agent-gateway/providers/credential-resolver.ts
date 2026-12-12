@@ -1,5 +1,8 @@
 import type { ProviderKind } from "../../../kernel/stage7-types.js";
-import type { CredentialVault } from "../../security/credential-vault.js";
+import {
+  type CredentialVault,
+  isReservedInternalCredentialKey,
+} from "../../security/credential-vault.js";
 
 const DEFAULT_PROVIDER_ENV_VARS: Readonly<Partial<Record<ProviderKind, readonly string[]>>> = {
   gemini: ["GEMINI_API_KEY"],
@@ -53,7 +56,11 @@ export class ProviderCredentialResolver {
   }
 
   private safeHasVaultCredential(key: string): boolean {
-    if (!this.vault || !SAFE_CREDENTIAL_KEY_PATTERN.test(key)) {
+    if (
+      !this.vault ||
+      !SAFE_CREDENTIAL_KEY_PATTERN.test(key) ||
+      isReservedInternalCredentialKey(key)
+    ) {
       return false;
     }
     try {
@@ -67,7 +74,7 @@ export class ProviderCredentialResolver {
   }
 
   private safeResolveVaultSecret(key: string): string | null {
-    if (!this.safeHasVaultCredential(key) || !this.vault) {
+    if (isReservedInternalCredentialKey(key) || !this.safeHasVaultCredential(key) || !this.vault) {
       return null;
     }
     try {

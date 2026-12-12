@@ -17,6 +17,7 @@ import {
   normalizeProviderError,
   parseRetryAfterMs,
 } from "./error-normalizer.js";
+import { validateProviderBaseUrl } from "./local-http.js";
 
 export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 
@@ -161,7 +162,10 @@ export class OpenAIProvider implements IAgentProvider {
   constructor(options: OpenAIProviderOptions = {}) {
     this.id = options.id ?? "openai";
     this.displayName = options.displayName ?? "OpenAI (Official API)";
-    this.baseUrl = (options.baseUrl ?? DEFAULT_OPENAI_BASE_URL).replace(/\/+$/, "");
+    const rawUrl = (options.baseUrl ?? DEFAULT_OPENAI_BASE_URL).trim();
+    this.baseUrl = validateProviderBaseUrl(rawUrl, true, {
+      requireHttpsForRemote: true,
+    }).replace(/\/+$/, "");
     this.staticApiKey = options.apiKey?.trim() || undefined;
     this.resolveApiKeyFn = options.resolveApiKey;
     this.hasApiKeyFn = options.hasApiKey;

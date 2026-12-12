@@ -347,7 +347,11 @@ export class OpenAICompatibleProvider implements IAgentProvider {
     onDelta?: (delta: string) => void;
   }): Promise<{ outputText: string; inputTokens: number; outputTokens: number }> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("Stream timed out")), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("Stream timed out"));
+    }, this.timeoutMs);
     const onExternalAbort = () => controller.abort(params.signal?.reason ?? new Error("Cancelled"));
     if (params.signal) {
       if (params.signal.aborted) {
@@ -468,17 +472,21 @@ export class OpenAICompatibleProvider implements IAgentProvider {
       if (error instanceof AgentProviderError) throw error;
       const aborted = controller.signal.aborted;
       const safeErr = redactText(error instanceof Error ? error.message : String(error));
+      const normalizedCode = timedOut ? "TIMEOUT" : aborted ? "CANCELLED" : "NETWORK";
       throw new AgentProviderError(
-        aborted
-          ? `OpenAI-compatible stream cancelled or timed out for model '${params.model}'`
-          : `OpenAI-compatible stream failed: ${safeErr}`,
+        timedOut
+          ? `OpenAI-compatible stream timed out for model '${params.model}'`
+          : aborted
+            ? `OpenAI-compatible stream cancelled for model '${params.model}'`
+            : `OpenAI-compatible stream failed: ${safeErr}`,
         {
           details: {
             providerId: this.id,
             model: params.model,
-            cancelled: aborted,
-            normalizedCode: aborted ? "CANCELLED" : "NETWORK",
-            retryable: !aborted,
+            timedOut,
+            cancelled: aborted && !timedOut,
+            normalizedCode,
+            retryable: timedOut || !aborted,
           },
           cause: error,
         },

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { PolicyDeniedError } from "../../../kernel/errors.js";
 import type { ModelCatalogEntry, ProviderHealthSnapshot } from "../../../kernel/stage7-types.js";
 import { redactText } from "../../security/redactor.js";
 import type {
@@ -38,6 +39,8 @@ export interface MetaProviderOptions {
   hasApiKey?: () => boolean;
   timeoutMs?: number;
   allowRemote?: boolean;
+  /** Explicit opt-in required to invoke Meta `-contributor` variants (which grant training rights). Default: false. */
+  allowContributorModels?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -129,6 +132,7 @@ export class MetaProvider implements IAgentProvider {
   private readonly resolveApiKeyFn?: () => string | null;
   private readonly hasApiKeyFn?: () => boolean;
   private readonly timeoutMs: number;
+  private readonly allowContributorModels: boolean;
   private readonly fetchFn: typeof fetch;
 
   constructor(options: MetaProviderOptions = {}) {
@@ -150,6 +154,7 @@ export class MetaProvider implements IAgentProvider {
     this.resolveApiKeyFn = options.resolveApiKey;
     this.hasApiKeyFn = options.hasApiKey;
     this.timeoutMs = options.timeoutMs ?? 60_000;
+    this.allowContributorModels = options.allowContributorModels ?? false;
     this.fetchFn = options.fetchImpl ?? fetch;
 
     this.metadata = {
@@ -386,7 +391,17 @@ export class MetaProvider implements IAgentProvider {
       });
   }
 
+  private assertModelAllowed(model: string): void {
+    if (!this.allowContributorModels && /-contributor$/i.test(model.trim())) {
+      throw new PolicyDeniedError(
+        `Meta model '${model}' is a Contributor-mode variant that grants training rights on prompts and is blocked by default. Enable allowContributorModels explicitly if authorized.`,
+        { details: { providerId: this.id, model } },
+      );
+    }
+  }
+
   public async generateInteraction(request: ProviderTurnRequest): Promise<ProviderTurnResponse> {
+    this.assertModelAllowed(request.model);
     const apiKey = this.requireApiKey(request.model);
     const body: Record<string, unknown> = {
       model: request.model,
@@ -477,6 +492,7 @@ export class MetaProvider implements IAgentProvider {
     request: ProviderTurnRequest,
     onChunk: ProviderStreamCallback,
   ): Promise<ProviderTurnResponse> {
+    this.assertModelAllowed(request.model);
     const apiKey = this.requireApiKey(request.model);
     const body: Record<string, unknown> = {
       model: request.model,
@@ -515,7 +531,24 @@ export class MetaProvider implements IAgentProvider {
     }
 
     if (!res.body) {
-      return this.generateInteraction(request);
+      const fallback = await this.generateInteraction(request);
+      if (fallback.outputText.length > 0) {
+        onChunk({ type: "delta", textDelta: fallback.outputText });
+      }
+      for (const tc of fallback.toolCalls) {
+        onChunk({
+          type: "tool_call",
+          toolCall: { id: tc.callId, name: tc.apiFunctionName, arguments: tc.rawArguments },
+        });
+      }
+      if (fallback.usage) {
+        onChunk({ type: "usage", usage: fallback.usage });
+      }
+      onChunk({
+        type: "done",
+        finishReason: fallback.toolCalls.length > 0 ? "tool_calls" : "stop",
+      });
+      return fallback;
     }
 
     const reader = res.body.getReader();

@@ -70,11 +70,11 @@ export function classifyHttpErrorCode(
   if (/rate.?limit|too many requests|quota exceeded|resource_exhausted/.test(lower)) {
     return { code: "RATE_LIMITED", retryable: true };
   }
+  if (/timed?\s*out|timeout|deadline exceeded/.test(lower)) {
+    return { code: "TIMEOUT", retryable: true };
+  }
   if (/abort|cancel/.test(lower)) {
     return { code: "CANCELLED", retryable: false };
-  }
-  if (/timed?\s*out|timeout|deadline exceeded/.test(lower)) {
-    return { code: "TIMEOUT", retryable: false };
   }
   if (
     /context.?length|maximum context|too many tokens|prompt is too long|token limit/.test(lower)
@@ -168,8 +168,19 @@ export function normalizeProviderError(
       providerId,
       model: model ?? (typeof details.model === "string" ? details.model : undefined),
       httpStatus,
-      retryable: details.retryable === true || classified.retryable,
+      retryable:
+        details.retryable !== undefined ? details.retryable === true : classified.retryable,
       retryAfterMs,
+    };
+  }
+
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return {
+      code: "TIMEOUT",
+      message: redactText(error.message),
+      providerId,
+      model,
+      retryable: true,
     };
   }
 
