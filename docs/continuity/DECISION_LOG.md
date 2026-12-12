@@ -24,3 +24,4 @@
 | ADR-018 | Portable Handoff Package & Isolated Obsidian Bridge | [ADR-018-portable-handoff-package-and-obsidian-bridge.md](../adr/ADR-018-portable-handoff-package-and-obsidian-bridge.md) | Stage 6 |
 | ADR-019 | Stage 7 AI Intelligence, Multi-Provider Infrastructure & Multi-Agent Orchestration | [ADR-019-stage7-ai-intelligence-and-multi-agent-orchestration.md](../adr/ADR-019-stage7-ai-intelligence-and-multi-agent-orchestration.md) | Stage 7 |
 | ADR-020 | Official Meta Model API Adapter & Continuous Validation Engine | [ADR-020-meta-model-api-and-continuous-validation.md](../adr/ADR-020-meta-model-api-and-continuous-validation.md) | Stage 7.2 |
+| ADR-021 | Real Provider Validation, Persistent Model Intelligence History & Stage 8 Foundation | [ADR-021-real-provider-validation-model-intelligence-and-stage8-foundation.md](../adr/ADR-021-real-provider-validation-model-intelligence-and-stage8-foundation.md) | Stage 7.3 |

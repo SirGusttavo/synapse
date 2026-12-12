@@ -2,7 +2,46 @@
 
 > **Authority Level 5 (Informational Transition Log):** Always verify against `git status`, code, and tests before acting.
 
-## Completed Session Summary (2026-12-11 — Stage 7.2 Continuous Intelligence, Meta Model API & Reliability Validation)
+## Completed Session Summary (2026-12-11 — Stage 7.3 Real Provider Validation, Model Intelligence & Stage 8 Foundation)
+
+- **Active Isolated Branch:** `handoff/synapse-stage7.3-real-provider-validation` (branched cleanly from verified published Stage 7.2 HEAD `26610d54e08895a304548d780d04412d15dbc1a7`; `main`, Stage 6.3, Stage 6.4, Stage 7, and Stage 7.2 branches preserved untouched)
+- **Verified Pre-Stage 7.3 Backup:** `C:\Users\user\Downloads\synapse-backups\pre-stage7.3-20261211\synapse-pre-stage7.3-20261211.bundle` (`git bundle verify` PASS, 12 refs)
+- **Prior Remote CI Confirmed Green:** Stage 7 (`6179db9`, Run `48902240301`) and Stage 7.2 (`26610d5`, Run `48905360013`) both passed `Static Quality`, `ubuntu-latest`, and `windows-latest`.
+- **Stage 7.3 Implemented Capabilities:**
+  1. **Phase A — Targeted Audit & P0/P1 Remediation ([STAGE_7_3_INITIAL_AUDIT.md](../validation/STAGE_7_3_INITIAL_AUDIT.md)):**
+     - **P0-1:** Blocked binding reserved internal vault keys (`handoff.ed25519.*`, `handoff.truststore.*`) in `ProviderCredentialResolver` & `ProviderManager.saveProvider`, and enforced `requiresHumanHighRisk` on `POST /api/providers` & `/default` for all cloud providers (`gemini|openai|anthropic|meta`), remote URLs, and custom `credentialRef`.
+     - **P0-2:** Fixed `AbortSignal.timeout()` / `TimeoutError` misclassification (`TIMEOUT` retryable instead of `CANCELLED`) in `error-normalizer.ts`, `ollama.provider.ts`, and `openai-compatible.provider.ts`, and honored explicit `details.retryable: false`.
+     - **P0-3:** Enforced transitive ancestor post-review immutability lock in `MultiAgentOrchestrator` so post-review consolidation or unreviewed parallel `customNodes` cannot obtain `reviewApproved = true` / `APPROVED`.
+     - **P0-4:** Enforced HTTPS URL validation in `OpenAIProvider`/`AnthropicProvider`/remote `ollama`, and blocked direct invocation of Meta `-contributor` models by default unless `allowContributorModels: true`.
+     - **P1 Fixes:** Fixed `ControlledSharedContextBuilder` `## Relevant Project Memory` strip regex + objective/title injection quarantine; awaited `addOrLinkWorkItem`; added mid-flight `CANCELLED` node status + `cancelAllActiveRuns()` on `SynapseRuntime.dispose()`/`close()`; fixed `ProviderRegistry` remote-URL locality & failure preservation; fixed `estimateCostForModel` `thoughtTokens` & full in-memory accounting summary.
+  2. **Phase B — Real Provider Validation Framework (`ProviderValidationService` + Migration `019`):**
+     - Added `src/kernel/stage73-types.ts`, append-only Migration `019` (`provider_compatibility_matrix`, `model_evaluation_history`, `model_intelligence_insights`), `SqliteStage73Repository`, and `src/modules/validation/provider-validation.ts`.
+     - Enforces fail-closed financial safety (`allowPaidProviders`, explicit `optInLivePaid`, verifiable `maxCostUsd` + `pricing.verified`, hard token/request/concurrency caps, strict `isLoopbackUrl` locality) and persists verifiable compatibility records.
+  3. **Phase C & D — Persistent Model Intelligence History, Smarter Benchmark Engine & Safe `ModelRouter` Integration:**
+     - Implemented `ModelIntelligenceService` (`src/modules/ai-intelligence/model-intelligence.ts`) for parity-enforced `ModelPerformanceProfile`s, automated regression/latency/cost/instability/capability `ModelIntelligenceInsight`s, and confidence-gated routing recommendations.
+     - Integrated `ModelIntelligenceService` into `ModelRouter` strictly AFTER all hard security, `allowPaidProviders`, `PRIVACY_FIRST`, `MANUAL`, health, capability, and USD budget filters.
+     - Upgraded `ModelBenchmarkEngine` with atomic in-flight token reservations, per-attempt TTFT & `tokensPerSecond`, cumulative retry accounting, mean score `accuracy`, dataset/benchmark versioning, and automatic persistence into `ModelIntelligenceService`.
+  4. **Phase E — Stage 8 Architecture Foundation:**
+     - Implemented Stage 8.2 foundation `IntelligentAgentSelector` (`src/modules/multi-agent/agent-selector.ts`) with read-only `ActorRegistry` scope verification.
+     - Wired all Stage 7.3 services into `SynapseRuntime`, `LocalApiServer` (`/api/ai/compatibility`, `/api/ai/providers/validate`, `/api/ai/intelligence/*`, `/api/ai/agents/select`), and CLI (`synapse models compatibility|validate`, `synapse intelligence profiles|insights`).
+     - Authored [STAGE_8_ARCHITECTURE.md](../STAGE_8_ARCHITECTURE.md), [STAGE_8_ROADMAP.md](../STAGE_8_ROADMAP.md), [STAGE_8_ACCEPTANCE_CRITERIA.md](../STAGE_8_ACCEPTANCE_CRITERIA.md), and [ADR-021](../adr/ADR-021-real-provider-validation-model-intelligence-and-stage8-foundation.md).
+
+## Verified Local Results (2026-12-11)
+
+- `npm run typecheck`: PASS (`0` errors)
+- `npm run lint`: PASS (`0` errors, `0` warnings)
+- `node scripts/audit-deps.mjs`: PASS (`244` files, `0` file cycles, `0` module cycles, `0` kernel outgoing)
+- `npm run build`: PASS
+- Full Test Suite (`72/72` test files, `235` passed | `2` opt-in live-cloud skipped (`237` total), `0` failures): PASS
+
+## Exact Next Recommended Step
+
+1. Review the published Stage 7.3 branch (`handoff/synapse-stage7.3-real-provider-validation`) and green Linux + Windows GitHub Actions results.
+2. When ready to proceed to Stage 8, begin Phase 8.1 (`ProviderRouter` unification onto `ModelRouter` + `WorkItem` closure sync) per [STAGE_8_ROADMAP.md](../STAGE_8_ROADMAP.md).
+
+---
+
+## Previous Session Summary (2026-12-11 — Stage 7.2 Continuous Intelligence, Meta Model API & Reliability Validation)
 
 - **Active Isolated Branch (Local, Unpushed per Scope Control):** `handoff/synapse-stage7.2-continuous-validation-20261211` (branched cleanly from verified Stage 7 HEAD `6179db9a6771cac3c77c07dd9c55aebafae19854`; `main`, `handoff/synapse-continuity-20261204`, `handoff/synapse-stage6.4-20261209`, and `handoff/synapse-stage7-ai-orchestration` untouched)
 - **Verified Pre-Stage 7.2 Backup:** `C:\Users\user\Downloads\synapse-backups\pre-stage7.2-20261211\synapse-pre-stage7.2-20261211.bundle` (`git bundle verify` PASS)
