@@ -1,0 +1,24 @@
+SYNAPSE — Intellectual Property & Copyright Notice
+
+Copyright (c) 2026 Gustavo Morais (SirGusttavo). All rights reserved.
+
+This repository (SirGusttavo/synapse) is the official public showcase,
+conceptual architecture documentation, and demonstration hub for the SYNAPSE
+Autonomous AI Workspace.
+
+1. Proprietary Software:
+   The SYNAPSE core runtime, source code, execution engine, governance modules,
+   and internal documentation are proprietary software maintained privately in
+   a separate repository (synapse-core).
+
+2. No License Granted:
+   No license—express, implied, or otherwise—is granted to copy, modify,
+   redistribute, sublicense, or commercially exploit SYNAPSE, its architecture
+   specifications, visual assets, or brand materials beyond standard viewing
+   permitted by the GitHub Terms of Service.
+
+3. Future Public Contracts or Adapters:
+   Any future public integration contract, schema, or thin adapter explicitly
+   released for third-party use will carry its own dedicated license notice
+   scoped strictly to those specific files and will never grant rights over
+   the proprietary SYNAPSE core.

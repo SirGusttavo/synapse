@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 264" width="960" height="264" role="img" aria-label="Synapse — Plataforma de Execução Governada para Agentes de IA">
+  <defs>
+    <linearGradient id="syn-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#050914"/>
+      <stop offset="55%" stop-color="#0B1326"/>
+      <stop offset="100%" stop-color="#131534"/>
+    </linearGradient>
+    <radialGradient id="syn-glow-c" cx="79%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="syn-glow-v" cx="62%" cy="82%" r="32%">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="syn-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="syn-scan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#22D3EE" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="syn-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.9" fill="#334155" opacity="0.5"/>
+    </pattern>
+  </defs>
+
+  <rect width="960" height="264" rx="14" fill="url(#syn-bg)"/>
+  <rect width="960" height="264" rx="14" fill="url(#syn-dots)"/>
+  <rect width="960" height="264" rx="14" fill="url(#syn-glow-c)"/>
+  <rect width="960" height="264" rx="14" fill="url(#syn-glow-v)"/>
+
+  <!-- Subtle animated telemetry scan beam -->
+  <rect x="0" y="-40" width="960" height="36" fill="url(#syn-scan)">
+    <animate attributeName="y" values="-40;280" dur="5.5s" repeatCount="indefinite"/>
+  </rect>
+
+  <!-- Corner brackets -->
+  <g stroke="#22D3EE" stroke-width="1.4" fill="none" opacity="0.55">
+    <path d="M 14 28 L 14 14 L 28 14"/>
+    <path d="M 946 28 L 946 14 L 932 14"/>
+    <path d="M 14 236 L 14 250 L 28 250"/>
+    <path d="M 946 236 L 946 250 L 932 250"/>
+  </g>
+  <rect x="0.75" y="0.75" width="958.5" height="262.5" rx="13.5" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="0" y="0" width="960" height="3.5" rx="2" fill="url(#syn-accent)"/>
+
+  <!-- Left Content -->
+  <g transform="translate(40, 34)">
+    <rect x="0" y="0" width="298" height="24" rx="12" fill="#0F1D36" stroke="#1E3A5F" stroke-width="1"/>
+    <circle cx="14" cy="12" r="4" fill="#22D3EE">
+      <animate attributeName="opacity" values="1;0.25;1" dur="1.8s" repeatCount="indefinite"/>
+    </circle>
+    <text x="26" y="16" fill="#67E8F9" font-family="Consolas, monospace" font-size="10.8" font-weight="700" letter-spacing="1.4">AI SYSTEMS · GOVERNED RUNTIME</text>
+
+    <text x="0" y="78" fill="#F8FAFC" font-family="'Segoe UI', Inter, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1">Synapse<tspan fill="#22D3EE">.</tspan></text>
+
+    <text x="0" y="108" fill="#CBD5E1" font-family="'Segoe UI', Inter, Arial, sans-serif" font-size="15.5">Plataforma de execução governada para agentes de IA.</text>
+    <text x="0" y="130" fill="#94A3B8" font-family="'Segoe UI', Inter, Arial, sans-serif" font-size="13.2">Políticas default-deny, ferramentas tipadas e auditoria SQLite.</text>
+
+    <!-- Verified Status Pills -->
+    <g transform="translate(0, 152)" font-family="Consolas, monospace" font-size="11">
+      <rect x="0" y="0" width="132" height="26" rx="6" fill="#0E2238" stroke="#0891B2"/>
+      <text x="66" y="17" text-anchor="middle" fill="#67E8F9" font-weight="700">21 FERRAMENTAS</text>
+
+      <rect x="142" y="0" width="124" height="26" rx="6" fill="#1B163A" stroke="#7C3AED"/>
+      <text x="204" y="17" text-anchor="middle" fill="#C4B5FD" font-weight="700">DEFAULT-DENY</text>
+
+      <rect x="276" y="0" width="126" height="26" rx="6" fill="#0F1B2E" stroke="#334155"/>
+      <text x="339" y="17" text-anchor="middle" fill="#CBD5E1">12 SUÍTES TEST</text>
+
+      <rect x="412" y="0" width="132" height="26" rx="6" fill="#0F1B2E" stroke="#334155"/>
+      <text x="478" y="17" text-anchor="middle" fill="#CBD5E1">FASES 1–2 ATIVAS</text>
+    </g>
+
+    <!-- Mini live telemetry bar -->
+    <g transform="translate(0, 194)" font-family="Consolas, monospace" font-size="9.5" fill="#64748B">
+      <text x="0" y="10">RUNTIME: NODE 22+ · STORAGE: node:sqlite · LOGGER: PINO · LOCK: FIFO RWLOCK</text>
+    </g>
+  </g>
+
+  <!-- Right Animated Topological Orchestration Graph -->
+  <g transform="translate(646, 36)">
+    <!-- Rotating Orbital Rings -->
+    <g>
+      <circle cx="148" cy="96" r="88" fill="none" stroke="#1E3A5F" stroke-width="1.2" stroke-dasharray="6 6"/>
+      <animateTransform attributeName="transform" type="rotate" from="0 148 96" to="360 148 96" dur="28s" repeatCount="indefinite"/>
+    </g>
+    <g>
+      <circle cx="148" cy="96" r="62" fill="none" stroke="#4C1D95" stroke-width="1.2" stroke-dasharray="10 8" opacity="0.8"/>
+      <animateTransform attributeName="transform" type="rotate" from="360 148 96" to="0 148 96" dur="18s" repeatCount="indefinite"/>
+    </g>
+
+    <!-- Connection Lines -->
+    <g stroke="#1E3A5F" stroke-width="1.6">
+      <line x1="58" y1="44" x2="148" y2="96"/>
+      <line x1="238" y1="44" x2="148" y2="96"/>
+      <line x1="58" y1="148" x2="148" y2="96"/>
+      <line x1="238" y1="148" x2="148" y2="96"/>
+      <line x1="148" y1="12" x2="148" y2="96" stroke="#5B21B6"/>
+      <line x1="148" y1="180" x2="148" y2="96" stroke="#5B21B6"/>
+    </g>
+
+    <!-- Animated Data Packets travelling along links -->
+    <circle r="3.2" fill="#22D3EE">
+      <animateMotion dur="2.2s" repeatCount="indefinite" path="M 148 12 L 148 96"/>
+    </circle>
+    <circle r="3.2" fill="#A78BFA">
+      <animateMotion dur="2.2s" begin="0.7s" repeatCount="indefinite" path="M 148 96 L 148 180"/>
+    </circle>
+    <circle r="2.8" fill="#22D3EE">
+      <animateMotion dur="2.4s" begin="0.3s" repeatCount="indefinite" path="M 148 96 L 58 44"/>
+    </circle>
+    <circle r="2.8" fill="#22D3EE">
+      <animateMotion dur="2.4s" begin="1.1s" repeatCount="indefinite" path="M 148 96 L 238 44"/>
+    </circle>
+    <circle r="2.8" fill="#38BDF8">
+      <animateMotion dur="2.6s" begin="0.5s" repeatCount="indefinite" path="M 148 96 L 58 148"/>
+    </circle>
+    <circle r="2.8" fill="#38BDF8">
+      <animateMotion dur="2.6s" begin="1.5s" repeatCount="indefinite" path="M 238 148 L 148 96"/>
+    </circle>
+
+    <!-- Satellite Nodes -->
+    <g font-family="Consolas, monospace" font-size="9.5" text-anchor="middle" font-weight="700">
+      <rect x="108" y="0" width="80" height="22" rx="11" fill="#171436" stroke="#8B5CF6" stroke-width="1.3"/>
+      <text x="148" y="14" fill="#DDD6FE">POLICY</text>
+
+      <rect x="18" y="33" width="74" height="22" rx="6" fill="#0B1B30" stroke="#06B6D4" stroke-width="1.2"/>
+      <text x="55" y="47" fill="#67E8F9">FILE · 7</text>
+
+      <rect x="204" y="33" width="74" height="22" rx="6" fill="#0B1B30" stroke="#06B6D4" stroke-width="1.2"/>
+      <text x="241" y="47" fill="#67E8F9">GIT · 13</text>
+
+      <rect x="18" y="137" width="74" height="22" rx="6" fill="#0B1B30" stroke="#06B6D4" stroke-width="1.2"/>
+      <text x="55" y="151" fill="#67E8F9">SHELL · 1</text>
+
+      <rect x="204" y="137" width="74" height="22" rx="6" fill="#0B1B30" stroke="#06B6D4" stroke-width="1.2"/>
+      <text x="241" y="151" fill="#67E8F9">RWLOCK</text>
+
+      <rect x="108" y="168" width="80" height="22" rx="11" fill="#171436" stroke="#8B5CF6" stroke-width="1.3"/>
+      <text x="148" y="182" fill="#DDD6FE">AUDIT DB</text>
+    </g>
+
+    <!-- Pulsing Core Hexagon -->
+    <polygon points="148,62 178,79 178,113 148,130 118,113 118,79" fill="#0A192F" stroke="url(#syn-accent)" stroke-width="2.2">
+      <animate attributeName="stroke-opacity" values="1;0.45;1" dur="2.6s" repeatCount="indefinite"/>
+    </polygon>
+    <text x="148" y="93" text-anchor="middle" fill="#F8FAFC" font-family="Consolas, monospace" font-size="11.5" font-weight="700">CORE</text>
+    <text x="148" y="107" text-anchor="middle" fill="#22D3EE" font-family="Consolas, monospace" font-size="9">RUNTIME</text>
+  </g>
+</svg>
